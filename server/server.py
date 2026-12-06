@@ -24,6 +24,7 @@ from auth import (GmailAuth, RefreshConfigError, RefreshRetryable,
                   RefreshScopeError, RefreshTerminal, SCOPES, missing_scopes)
 from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
 from attachments import AttachmentManager
+import sent_log
 from sent_log import SentLog
 from auth_flow import collect_pass as _flow_collect
 from auth_flow import start as _flow_start
@@ -1416,18 +1417,20 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
     `subject` is the log's key for the message (for a reply or forward, the
     message it answers).
 
-    Shielded from cancellation, the lock included: a call cancelled while
+    Shielded from cancellation, the locks included: a call cancelled while
     Google sends (Casa's notifications/cancelled interrupts the handler)
     still records what Google completed, so a retry is answered
-    already_sent. GoogleMcp's timeout bounds the wait."""
+    already_sent. GoogleMcp's timeout bounds the wait.
+
+    The whole of it, the wait behind an earlier send with this request_id
+    included, holds the sends lock: an erase meanwhile, here or in another
+    process, does nothing and reports incomplete (erasure.py)."""
     with anyio.CancelScope(shield=True):
-        async with _one_send_at_a_time(request_id):
-            mark = None
+        async with sent_log.sending(_log.path), _one_send_at_a_time(request_id):
             if request_id:
                 existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
                 if existing is not None:
                     return _ok({"message_id": existing, "already_sent": True})
-                mark = _log.erase_mark()
             try:
                 message_id = await send()
             except GoogleSentUnconfirmed as exc:
@@ -1438,10 +1441,7 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
             result = {"message_id": message_id, "already_sent": False}
             if request_id:
                 try:
-                    if not _log.record(request_id, message_id, to, subject, cc=cc,
-                                       bcc=bcc, mark=mark):
-                        result["note"] = ("Sent. Gmail's data was erased while it was "
-                                          "sending, so it is not in the sent log.")
+                    _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
                 except OSError as exc:
                     # Sent all the same: say so, and that a retry would send again.
                     result["note"] = (

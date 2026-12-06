@@ -3,9 +3,11 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+import anyio
 
 from token_store import _durable_write
 
@@ -34,22 +36,49 @@ def _lock_path(path: str) -> str:
     return os.path.join(directory, LOCK_NAME)
 
 
-def erase_mark(path: str) -> str:
-    """What the last erase wrote in the lock file of the log at `path` ('' if
-    none). The caller holds `log_lock`."""
+# Every send holds this file shared, from before it waits its turn for its
+# request_id until its receipt is written; an erase must hold it exclusively,
+# and only tries (see erasure.py). Never deleted: a new file would be a second,
+# separate lock.
+SENDS_LOCK_NAME = "sends.lock"
+
+
+def _sends_lock_fd(path: str) -> int:
+    """A descriptor of its own on the sends lock beside the log at `path`: a
+    flock belongs to the open file, so each holder needs its own."""
+    directory = os.path.dirname(_lock_path(path))
+    os.makedirs(directory, exist_ok=True)
+    return os.open(os.path.join(directory, SENDS_LOCK_NAME), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+@asynccontextmanager
+async def sending(path: str):
+    """Held by a send over the log at `path` while it may still write a
+    receipt, in any process. Waits (off the event loop) only while an erase
+    holds it, which is a file walk plus at most Google's revocation."""
+    fd = _sends_lock_fd(path)
     try:
-        with open(_lock_path(path)) as f:
-            return f.read()
-    except FileNotFoundError:
-        return ""
+        await anyio.to_thread.run_sync(fcntl.flock, fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
 
 
-def mark_erased(path: str) -> None:
-    """Record an erase of the log at `path`, in its lock file (which no erase
-    deletes), so a send that began before it does not write its receipt
-    after it. The caller holds `log_lock`."""
-    with open(_lock_path(path), "w") as f:
-        f.write(os.urandom(8).hex())
+@contextmanager
+def no_send_running(path: str):
+    """Yield True holding the sends lock exclusively, so no send over the log
+    at `path` starts, waits or records until this ends; False at once if any
+    send in any process holds it."""
+    fd = _sends_lock_fd(path)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -218,24 +247,17 @@ class SentLog:
                     return entry["message_id"]
             return None
 
-    def erase_mark(self) -> str:
-        """Taken before a send; `record` compares it to tell whether the log
-        was erased while the send ran."""
-        with log_lock(self._path):
-            return erase_mark(self._path)
+    @property
+    def path(self) -> str:
+        return self._path
 
     def record(self, request_id: str, message_id: str, to, subject: str,
-               cc=None, bcc=None, *, mark: str | None = None) -> bool:
+               cc=None, bcc=None):
         """Add this send's receipt under `request_id`, keeping the receipts of
         the other recipients and subjects sent with it: a reused request_id
-        must not make an earlier send look unsent.
-
-        With `mark` (from `erase_mark` before the send), nothing is written if
-        the log was erased since: the erase reported it gone. False then."""
+        must not make an earlier send look unsent."""
         to_set, cc_set, bcc_set = _address_set(to), _address_set(cc), _address_set(bcc)
         with log_lock(self._path):
-            if mark is not None and erase_mark(self._path) != mark:
-                return False
             # The file is the record, not this process's copy: another server
             # process, or an erase, may have changed it since this one read it,
             # and writing a stale copy back would restore what was erased.
@@ -255,7 +277,6 @@ class SentLog:
             })
             self._data[request_id] = _entry(receipts)
             self._save()
-            return True
 
     def forget(self):
         """Drop every record, in memory and on disk. Holding the lock keeps a

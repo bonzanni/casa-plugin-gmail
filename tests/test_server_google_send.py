@@ -619,36 +619,141 @@ def test_a_send_cancelled_while_google_sends_is_still_recorded(served, google):
     assert google.sent == ["send_message"]
 
 
+# ── Erasure waits out sends (final review A5, rounds 1 and 2) ─────────────
+#
+# Every send holds the sends lock from before its duplicate check (its wait
+# behind an earlier send with the same request_id included) through its
+# receipt. An erase meanwhile does nothing and reports incomplete; run again
+# once the sends are done, it completes and nothing comes back.
+
+async def _until_held(google):
+    deadline = time.monotonic() + 10
+    while not google.holding.is_set():
+        assert time.monotonic() < deadline, "the send never reached Google"
+        await asyncio.sleep(0.01)
+
+
+def _erase_and_check_nothing_comes_back(served, google, log, eraser):
+    erased = call(eraser, {})
+    assert erased["erasure"] == "complete", erased["report"]
+    assert not log.exists()
+    return erased
+
+
 @pytest.mark.parametrize("eraser", ["erase_gmail_data", "erase_gmail"])
-def test_a_send_at_google_during_an_erase_leaves_no_record(served, google, tmp_path,
-                                                         monkeypatch, eraser):
-    """Final review A5: the erase reports complete while a send is held at
-    Google; when the send finishes it must not write the erased log back."""
+def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path,
+                                                       monkeypatch, eraser):
+    """Round 2, Terra S1: the erase used to complete under a held send and
+    drop its receipt, so the retry delivered twice."""
     monkeypatch.setattr("erasure.revoke_token", lambda token: ("revoked", ""))
     log = tmp_path / "sent_log.json"
-    call("send_message", SEND | {"request_id": "r-0", "to": ["earlier@example.org"]})
-    assert log.exists()
+    arguments = SEND | {"request_id": "r-1"}
     google.hold = threading.Event()
 
     async def scenario():
-        send = asyncio.create_task(served.mcp.call_tool(
-            "send_message", SEND | {"request_id": "r-1"}))
-        deadline = time.monotonic() + 10
-        while not google.holding.is_set():
-            assert time.monotonic() < deadline, "the send never reached Google"
-            await asyncio.sleep(0.01)
+        send = asyncio.create_task(served.mcp.call_tool("send_message", arguments))
+        await _until_held(google)
         erased = await served.mcp.call_tool(eraser, {})
         google.hold.set()
-        return json.loads(erased.content[0].text), await send
+        return json.loads(erased.content[0].text), json.loads((await send).content[0].text)
 
     erased, sent = asyncio.run(scenario())
-    assert erased["erasure"] == "complete", erased["report"]
-    out = json.loads(sent.content[0].text)
-    assert out["message_id"] == "sent-2" and out["already_sent"] is False
-    assert "erased" in out["note"]
-    assert not log.exists()
-    assert google.sent == ["send_message", "send_message"]
-    assert len(google.calls("send_message")) == 4
+    assert erased["erasure"] == "incomplete" and "being sent" in erased["report"]
+    assert sent == {"message_id": "sent-1", "already_sent": False}
+    assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": True}
+    assert google.sent == ["send_message"]
+    assert len(google.calls("send_message")) == 2
+    google.hold = None
+    _erase_and_check_nothing_comes_back(served, google, log, eraser)
+
+
+def test_a_retry_queued_behind_a_send_also_stops_the_erase(served, google, tmp_path):
+    """Round 2, Astra S1: the same request_id waiting on the first send's
+    per-request lock is a send too; it must neither deliver again nor let
+    the erase complete."""
+    log = tmp_path / "sent_log.json"
+    arguments = SEND | {"request_id": "r-1"}
+    google.hold = threading.Event()
+
+    async def scenario():
+        first = asyncio.create_task(served.mcp.call_tool("send_message", arguments))
+        await _until_held(google)
+        queued = asyncio.create_task(served.mcp.call_tool("send_message", arguments))
+        await asyncio.sleep(0.3)          # the retry waits on the first send's lock
+        erased = await served.mcp.call_tool("erase_gmail_data", {})
+        google.hold.set()
+        return (json.loads(erased.content[0].text),
+                [json.loads(r.content[0].text) for r in await asyncio.gather(first, queued)])
+
+    erased, outs = asyncio.run(scenario())
+    assert erased["erasure"] == "incomplete"
+    assert outs == [{"message_id": "sent-1", "already_sent": False},
+                    {"message_id": "sent-1", "already_sent": True}]
+    assert google.sent == ["send_message"]
+    assert len(google.calls("send_message")) == 2
+    google.hold = None
+    _erase_and_check_nothing_comes_back(served, google, log, "erase_gmail_data")
+    # A send after a complete erase is recorded as usual.
+    assert call("send_message", SEND | {"request_id": "r-2"})["already_sent"] is False
+    assert call("send_message", SEND | {"request_id": "r-2"})["already_sent"] is True
+    assert "r-2" in json.loads(log.read_text())
+
+
+def test_an_erase_between_the_check_and_the_send_is_incomplete(served, google, tmp_path,
+                                                              monkeypatch):
+    """Round 2, Terra S2: an erase run right after the duplicate check (as
+    another process could) used to complete, and the send then wrote the
+    erased log back."""
+    log = tmp_path / "sent_log.json"
+    erased = []
+    check = served._log.check
+
+    def check_then_erase(*args, **kwargs):
+        found = check(*args, **kwargs)
+        erased.append(json.loads(served.erase_gmail_data()))
+        return found
+    monkeypatch.setattr(served._log, "check", check_then_erase)
+    out = call("send_message", SEND | {"request_id": "r-1"})
+    assert [e["erasure"] for e in erased] == ["incomplete"]
+    assert out == {"message_id": "sent-1", "already_sent": False}
+    assert call("send_message", SEND | {"request_id": "r-1"})["already_sent"] is True
+    assert google.sent == ["send_message"] and len(google.calls("send_message")) == 2
+    monkeypatch.setattr(served._log, "check", check)
+    _erase_and_check_nothing_comes_back(served, google, log, "erase_gmail_data")
+
+
+def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, tmp_path):
+    """The from_address send (REST) takes the same lock."""
+    log = tmp_path / "sent_log.json"
+    erased = []
+
+    def send_email(*args, **kwargs):
+        erased.append(json.loads(served.erase_gmail_data()))
+        return "rest-1"
+    served._client.send_email.side_effect = send_email
+    arguments = SEND | {"request_id": "r-1", "from_address": "alias@example.com"}
+    assert call("send_message", arguments) == {"message_id": "rest-1", "already_sent": False}
+    assert [e["erasure"] for e in erased] == ["incomplete"]
+    assert call("send_message", arguments)["already_sent"] is True
+    assert served._client.send_email.call_count == 1 and google.calls() == []
+    _erase_and_check_nothing_comes_back(served, google, log, "erase_gmail_data")
+
+
+def test_a_send_holds_the_sends_lock_before_it_waits_its_turn(served, google, monkeypatch):
+    """The lock is taken before the wait behind an earlier send with the same
+    request_id, not after: a retry queued there is a send in progress, and an
+    erase between the first send's end and the retry's turn must not run."""
+    import sent_log
+    seen = []
+    real = served._one_send_at_a_time
+
+    def observed(request_id):
+        with sent_log.no_send_running(served._log.path) as free:
+            seen.append(free)
+        return real(request_id)
+    monkeypatch.setattr(served, "_one_send_at_a_time", observed)
+    call("send_message", SEND | {"request_id": "r-1"})
+    assert seen == [False]
 
 
 def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeypatch):

@@ -73,7 +73,7 @@ def _setup_authenticated(monkeypatch):
     monkeypatch.setattr(server, "_authenticated", True)
 
 
-def _send_mocks(monkeypatch):
+def _send_mocks(monkeypatch, tmp_path):
     """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
@@ -81,6 +81,8 @@ def _send_mocks(monkeypatch):
     mock_client.reply_to_message.return_value = "reply-cc"
     mock_log = MagicMock()
     mock_log.check.return_value = None
+    # A real place for the sends lock beside the mocked log.
+    mock_log.path = str(tmp_path / "sent_log.json")
     google = MagicMock()
 
     async def google_call(tool, arguments, **kwargs):
@@ -99,9 +101,9 @@ def _run(coro):
     return json.loads(asyncio.run(coro))
 
 
-def test_send_message_passes_from_address_to_client(monkeypatch):
+def test_send_message_passes_from_address_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, _, google = _send_mocks(monkeypatch)
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
     _run(server.send_message(to=["to@b.com"], subject="Hi", body="body",
                              from_address="alias@workspace.example.com"))
     mock_client.send_email.assert_called_once_with(
@@ -110,9 +112,9 @@ def test_send_message_passes_from_address_to_client(monkeypatch):
     google.assert_not_called()
 
 
-def test_send_message_without_from_address_goes_to_google(monkeypatch):
+def test_send_message_without_from_address_goes_to_google(monkeypatch, tmp_path):
     import server
-    mock_client, _, google = _send_mocks(monkeypatch)
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
     out = _run(server.send_message(to=["to@b.com"], subject="Hi", body="body"))
     assert out == {"message_id": "google-send_message", "already_sent": False}
     google.assert_called_once_with(
@@ -120,9 +122,9 @@ def test_send_message_without_from_address_goes_to_google(monkeypatch):
     mock_client.send_email.assert_not_called()
 
 
-def test_reply_passes_from_address_to_client(monkeypatch):
+def test_reply_passes_from_address_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, _, google = _send_mocks(monkeypatch)
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
     _run(server.reply(messageId="msg1", to=["a@b.com"], body="body",
                       from_address="alias@workspace.example.com"))
     mock_client.reply_to_message.assert_called_once_with(
@@ -131,18 +133,18 @@ def test_reply_passes_from_address_to_client(monkeypatch):
     google.assert_not_called()
 
 
-def test_reply_without_from_address_goes_to_google(monkeypatch):
+def test_reply_without_from_address_goes_to_google(monkeypatch, tmp_path):
     import server
-    mock_client, _, google = _send_mocks(monkeypatch)
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
     _run(server.reply(messageId="msg1", to=["a@b.com"], body="body"))
     google.assert_called_once_with(
         "reply", {"messageId": "msg1", "to": ["a@b.com"], "body": "body"}, confirm="once")
     mock_client.reply_to_message.assert_not_called()
 
 
-def test_send_message_passes_cc_bcc_to_client(monkeypatch):
+def test_send_message_passes_cc_bcc_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, mock_log, _ = _send_mocks(monkeypatch)
+    mock_client, mock_log, _ = _send_mocks(monkeypatch, tmp_path)
     _run(server.send_message(to=["to@b.com"], subject="Invoice 7", body="body", request_id="rid-1",
                              cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
                              from_address="alias@b.com"))
@@ -155,13 +157,12 @@ def test_send_message_passes_cc_bcc_to_client(monkeypatch):
                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
                                            reply=False)
     mock_log.record.assert_called_once_with("rid-1", "sent-cc", ["to@b.com"], "Invoice 7",
-                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
-                                            mark=mock_log.erase_mark.return_value)
+                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"])
 
 
-def test_reply_passes_cc_bcc_to_client(monkeypatch):
+def test_reply_passes_cc_bcc_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, mock_log, _ = _send_mocks(monkeypatch)
+    mock_client, mock_log, _ = _send_mocks(monkeypatch, tmp_path)
     _run(server.reply(messageId="msg1", to=["a@b.com"], body="body", request_id="rid-2",
                       cc=["acct@b.com"], bcc=["archive@b.com"], from_address="alias@b.com"))
     mock_client.reply_to_message.assert_called_once_with(
@@ -171,8 +172,7 @@ def test_reply_passes_cc_bcc_to_client(monkeypatch):
     mock_log.check.assert_called_once_with("rid-2", ["a@b.com"], "reply to msg1",
                                            cc=["acct@b.com"], bcc=["archive@b.com"], reply=True)
     mock_log.record.assert_called_once_with("rid-2", "reply-cc", ["a@b.com"], "reply to msg1",
-                                            cc=["acct@b.com"], bcc=["archive@b.com"],
-                                            mark=mock_log.erase_mark.return_value)
+                                            cc=["acct@b.com"], bcc=["archive@b.com"])
 
 
 def test_unauthenticated_tools_raise(monkeypatch):
@@ -1531,7 +1531,8 @@ def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeyp
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
     mc.send_email.return_value = "sent"
-    monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None)))
+    monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None),
+                                                  path=str(tmp_path / "sent_log.json")))
     google = MagicMock()
     monkeypatch.setattr(server, "_google", google)
     zip_path = casa_handoff.publish("accounting", "q3.zip", data=b"PK")["path"]

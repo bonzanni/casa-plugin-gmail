@@ -20,10 +20,17 @@ Two kinds, one walk over the data directory:
   sign-in files (the token store), so a reinstall carries on without
   authorizing again.
 
-Both kinds leave the two lock files (the collect lock and the sent log's):
-other server processes may be holding or waiting on them. The sent log's
-holds only a random mark each erase rewrites, so that a send that was at
-Google during the erase does not write its receipt afterwards.
+Both kinds leave the three lock files (the collect lock, the sent log's and
+the sends lock): they are empty, and other server processes may be holding
+or waiting on them.
+
+Neither runs while an email is being sent, in any server process: every
+send holds the sends lock (shared) from before its duplicate check, its
+wait for an earlier send with the same request_id included, until its
+receipt is written. An erase only tries the lock exclusively; while a send
+holds it the erase does nothing and reports ``incomplete``. Erasing under a
+send instead would either lose the receipt that stops its retry from
+sending twice, or let the receipt come back after "complete".
 
 Deletion is by an allowlist of what to keep, never a list of what to delete: a
 file a future version adds is erased by default.
@@ -49,8 +56,8 @@ PERMISSIONS_PAGE = "https://myaccount.google.com/permissions"
 # signed in, plus the notices that report a sign-in's outcome.
 SIGN_IN_FILES = frozenset({ACTIVE_NAME, STAGED_NAME, NOTICE_NAME})
 
-# What no erase deletes: the collect lock and the sent log's lock.
-LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME})
+# What no erase deletes: the collect lock, the sent log's lock and the sends lock.
+LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME})
 
 # The sent log, as the server names it. Its lock is found from its place in
 # the data directory, so the erase needs the path and no log object.
@@ -123,6 +130,15 @@ def erase(store, *, keep_sign_in: bool, revoke=revoke_token,
     data_dir = store.dir
     if not data_dir.exists():
         return _result(True, "Gmail held no data here. " + _HANDOFF_NOTE)
+    with sent_log.no_send_running(str(data_dir / _SENT_LOG_NAME)) as free:
+        if not free:
+            return _result(False, (
+                "Nothing was erased: an email is being sent right now. Run the "
+                "erase again in a moment."))
+        return _erase(store, data_dir, keep_sign_in, revoke, before_delete)
+
+
+def _erase(store, data_dir: Path, keep_sign_in: bool, revoke, before_delete) -> dict:
     with collect_lock(data_dir) as held:
         if not held:
             return _result(False, (
@@ -150,17 +166,11 @@ def erase(store, *, keep_sign_in: bool, revoke=revoke_token,
                     failed.append(detail)
             if tokens and not failed:
                 lines.append("Revoked Gmail's access at Google.")
-        log_path = str(data_dir / _SENT_LOG_NAME)
-        with sent_log.log_lock(log_path):
-            removed = []
-            errors = []
-            try:
-                # A send still at Google then writes no receipt after this.
-                sent_log.mark_erased(log_path)
-            except OSError as exc:
-                errors.append(f"{sent_log.LOCK_NAME} ({exc.strerror or exc})")
+        with sent_log.log_lock(str(data_dir / _SENT_LOG_NAME)):
             if before_delete is not None:
                 before_delete()
+            removed = []
+            errors = []
             for entry in sorted(data_dir.iterdir()):
                 if entry.name in LOCK_FILES or entry.name in keep:
                     continue
