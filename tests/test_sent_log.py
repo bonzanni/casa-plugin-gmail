@@ -73,6 +73,51 @@ def test_persistence_across_instances(tmp_path):
 
 
 
+# --- final review A1: one request_id, a receipt per recipients and subject ---
+
+def test_a_reused_request_id_keeps_the_earlier_receipt(tmp_path):
+    """Send to A, then to B with the same request_id: a retry to A is still
+    answered already sent."""
+    log = make_log(tmp_path)
+    log.record("r", "msg-a", ["a@x.com"], "S")
+    assert log.check("r", ["b@x.com"], "S") is None
+    log.record("r", "msg-b", ["b@x.com"], "S")
+    assert log.check("r", ["a@x.com"], "S") == "msg-a"
+    assert log.check("r", ["b@x.com"], "S") == "msg-b"
+    log.record("r", "msg-a2", ["a@x.com"], "S")          # the same send again
+    receipts = json.loads((tmp_path / "sent_log.json").read_text())["r"]
+    assert [r["message_id"] for r in receipts] == ["msg-b", "msg-a2"]
+
+
+def test_a_legacy_record_survives_a_reused_request_id(tmp_path):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": {
+        "message_id": "old", "timestamp": "2026-11-15T10:00:00+00:00",
+        "to": "a@b.com", "subject": "S"}}))
+    log = make_log(tmp_path)
+    log.record("r", "new", ["c@b.com"], "S")
+    assert log.check("r", ["a@b.com"], "S") == "old"
+    assert log.check("r", ["c@b.com"], "S") == "new"
+
+
+def test_cleanup_drops_old_receipts_one_by_one(tmp_path):
+    from datetime import datetime, timezone, timedelta
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "sent_log.json").write_text(json.dumps({
+        "mixed": [{"message_id": "m-old", "timestamp": old, "to": ["a@b.com"], "subject": "S"},
+                  {"message_id": "m-new", "timestamp": now, "to": ["b@b.com"], "subject": "S"}],
+        "gone": [{"message_id": "g", "timestamp": old, "to": ["a@b.com"], "subject": "S"}],
+        "legacy": {"message_id": "l", "timestamp": old, "to": "a@b.com", "subject": "S"},
+    }))
+    log = make_log(tmp_path)
+    log.cleanup()
+    on_disk = json.loads((tmp_path / "sent_log.json").read_text())
+    assert set(on_disk) == {"mixed"}
+    assert [r["message_id"] for r in on_disk["mixed"]] == ["m-new"]
+    assert log.check("mixed", ["b@b.com"], "S") == "m-new"
+    assert log.check("mixed", ["a@b.com"], "S") is None
+
+
 # --- cc and bcc are part of the key (post-cap fix) ---
 
 def test_cc_and_bcc_are_compared_as_address_sets(tmp_path):
@@ -87,7 +132,7 @@ def test_cc_and_bcc_are_compared_as_address_sets(tmp_path):
 def test_record_stores_the_address_sets(tmp_path):
     log = make_log(tmp_path)
     log.record("r", "m", "a@b.com", "S", cc="Z <z@X.com>, a@x.com")
-    entry = json.loads((tmp_path / "sent_log.json").read_text())["r"]
+    [entry] = json.loads((tmp_path / "sent_log.json").read_text())["r"]
     assert entry["cc"] == ["a@x.com", "z@x.com"] and entry["bcc"] == []
 
 
@@ -108,7 +153,7 @@ def test_lists_and_comma_strings_compare_as_address_sets(tmp_path):
     assert log.check("r", "a@b.com, b@x.com", "S", cc="C <c@X.com>") == "m"
     assert log.check("r", ["b@x.com", "a@b.com"], "S", cc=["c@x.com"], bcc=None) == "m"
     assert log.check("r", ["a@b.com"], "S", cc=["c@x.com"]) is None
-    entry = json.loads((tmp_path / "sent_log.json").read_text())["r"]
+    [entry] = json.loads((tmp_path / "sent_log.json").read_text())["r"]
     assert entry["to"] == ["a@b.com", "b@x.com"] and entry["cc"] == ["c@x.com"]
 
 

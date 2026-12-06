@@ -463,6 +463,19 @@ def test_retry_with_cc_bcc_is_already_sent(served, google, tool):
     assert changed == {"message_id": "sent-2", "already_sent": False}
 
 
+def test_a_reused_request_id_still_stops_the_first_sends_retry(served, google):
+    """Final review A1: send to A, then to B with the same request_id and
+    subject; retrying the send to A must not deliver it again."""
+    to_a = SEND | {"request_id": "r-1", "to": ["a@example.org"]}
+    to_b = SEND | {"request_id": "r-1", "to": ["b@example.org"]}
+    assert call("send_message", to_a) == {"message_id": "sent-1", "already_sent": False}
+    assert call("send_message", to_b) == {"message_id": "sent-2", "already_sent": False}
+    assert call("send_message", to_a) == {"message_id": "sent-1", "already_sent": True}
+    assert call("send_message", to_b) == {"message_id": "sent-2", "already_sent": True}
+    assert google.sent == ["send_message", "send_message"]
+    assert len(google.calls("send_message")) == 4       # two prompts, two answers
+
+
 def test_a_reply_to_another_message_is_a_new_send(served, google):
     call("reply", REPLY | {"request_id": "r-1"})
     out = call("reply", REPLY | {"request_id": "r-1", "messageId": "msg-2"})
@@ -603,6 +616,38 @@ def test_a_send_cancelled_while_google_sends_is_still_recorded(served, google):
     retry = anyio.run(scenario)
     assert json.loads(retry.content[0].text) == {"message_id": "sent-1", "already_sent": True}
     assert google.sent == ["send_message"]
+
+
+@pytest.mark.parametrize("eraser", ["erase_gmail_data", "erase_gmail"])
+def test_a_send_at_google_during_an_erase_leaves_no_record(served, google, tmp_path,
+                                                         monkeypatch, eraser):
+    """Final review A5: the erase reports complete while a send is held at
+    Google; when the send finishes it must not write the erased log back."""
+    monkeypatch.setattr("erasure.revoke_token", lambda token: ("revoked", ""))
+    log = tmp_path / "sent_log.json"
+    call("send_message", SEND | {"request_id": "r-0", "to": ["earlier@example.org"]})
+    assert log.exists()
+    google.hold = threading.Event()
+
+    async def scenario():
+        send = asyncio.create_task(served.mcp.call_tool(
+            "send_message", SEND | {"request_id": "r-1"}))
+        deadline = time.monotonic() + 10
+        while not google.holding.is_set():
+            assert time.monotonic() < deadline, "the send never reached Google"
+            await asyncio.sleep(0.01)
+        erased = await served.mcp.call_tool(eraser, {})
+        google.hold.set()
+        return json.loads(erased.content[0].text), await send
+
+    erased, sent = asyncio.run(scenario())
+    assert erased["erasure"] == "complete", erased["report"]
+    out = json.loads(sent.content[0].text)
+    assert out["message_id"] == "sent-2" and out["already_sent"] is False
+    assert "erased" in out["note"]
+    assert not log.exists()
+    assert google.sent == ["send_message", "send_message"]
+    assert len(google.calls("send_message")) == 4
 
 
 def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeypatch):

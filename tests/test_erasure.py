@@ -266,6 +266,23 @@ def test_erase_spares_the_sent_log_lock_and_still_reports_complete(tmp_path, kee
     assert sent_log.LOCK_NAME not in result["report"]
 
 
+def test_a_send_begun_before_an_erase_in_another_process_writes_nothing(tmp_path):
+    """Final review A5, across processes: the erase knows nothing of the
+    other process's log object, so the mark in the lock file is what stops
+    its late receipt."""
+    store = _populated(tmp_path)
+    other = _timerless_log(tmp_path / "sent_log.json")     # another process's log
+    other.record("r0", "m0", "a@example.com", "hello")
+    mark = other.erase_mark()
+    result = erasure.erase(store, keep_sign_in=True, revoke=_Google())
+    assert result["erasure"] == "complete", result["report"]
+    assert other.record("r1", "m1", "b@example.com", "hello", mark=mark) is False
+    assert not (tmp_path / "sent_log.json").exists()
+    # A send that begins after the erase is recorded as usual.
+    assert other.record("r2", "m2", "b@example.com", "hello", mark=other.erase_mark())
+    assert other.check("r2", "b@example.com", "hello") == "m2"
+
+
 def test_a_send_recorded_while_an_erase_runs_is_not_torn(tmp_path):
     """Another server process keeps recording sends while this one erases,
     again and again. Each erase must leave nothing behind, and the writer must

@@ -21,7 +21,9 @@ Two kinds, one walk over the data directory:
   authorizing again.
 
 Both kinds leave the two lock files (the collect lock and the sent log's):
-they are empty, and other server processes may be holding or waiting on them.
+other server processes may be holding or waiting on them. The sent log's
+holds only a random mark each erase rewrites, so that a send that was at
+Google during the erase does not write its receipt afterwards.
 
 Deletion is by an allowlist of what to keep, never a list of what to delete: a
 file a future version adds is erased by default.
@@ -148,11 +150,17 @@ def erase(store, *, keep_sign_in: bool, revoke=revoke_token,
                     failed.append(detail)
             if tokens and not failed:
                 lines.append("Revoked Gmail's access at Google.")
-        with sent_log.log_lock(str(data_dir / _SENT_LOG_NAME)):
-            if before_delete is not None:
-                before_delete()
+        log_path = str(data_dir / _SENT_LOG_NAME)
+        with sent_log.log_lock(log_path):
             removed = []
             errors = []
+            try:
+                # A send still at Google then writes no receipt after this.
+                sent_log.mark_erased(log_path)
+            except OSError as exc:
+                errors.append(f"{sent_log.LOCK_NAME} ({exc.strerror or exc})")
+            if before_delete is not None:
+                before_delete()
             for entry in sorted(data_dir.iterdir()):
                 if entry.name in LOCK_FILES or entry.name in keep:
                     continue

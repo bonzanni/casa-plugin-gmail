@@ -29,6 +29,29 @@ _held: dict[str, _Held] = {}
 _held_guard = threading.Lock()
 
 
+def _lock_path(path: str) -> str:
+    directory = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    return os.path.join(directory, LOCK_NAME)
+
+
+def erase_mark(path: str) -> str:
+    """What the last erase wrote in the lock file of the log at `path` ('' if
+    none). The caller holds `log_lock`."""
+    try:
+        with open(_lock_path(path)) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def mark_erased(path: str) -> None:
+    """Record an erase of the log at `path`, in its lock file (which no erase
+    deletes), so a send that began before it does not write its receipt
+    after it. The caller holds `log_lock`."""
+    with open(_lock_path(path), "w") as f:
+        f.write(os.urandom(8).hex())
+
+
 @contextmanager
 def log_lock(path: str):
     """Hold the lock that guards the sent log at `path`, waiting for it.
@@ -47,8 +70,8 @@ def log_lock(path: str):
 
     Whoever also needs the collect lock takes that one first.
     """
-    directory = os.path.realpath(os.path.dirname(os.path.abspath(path)))
-    lock_path = os.path.join(directory, LOCK_NAME)
+    lock_path = _lock_path(path)
+    directory = os.path.dirname(lock_path)
     with _held_guard:
         held = _held.setdefault(lock_path, _Held())
     with held.thread:
@@ -113,6 +136,22 @@ def _is_reply_record(entry: dict) -> bool:
     return False
 
 
+def _receipts(value) -> list[dict]:
+    """The receipts kept under one request_id: a list of them (0.17.0), or
+    the single record 0.15.0/0.16.0 kept there."""
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [r for r in value if isinstance(r, dict)]
+    return []
+
+
+def _same_send(entry: dict, key: tuple, subject: str) -> bool:
+    stored = (_address_set(entry.get("to")), _address_set(entry.get("cc")),
+              _address_set(entry.get("bcc")))
+    return entry.get("subject") == subject and stored == key
+
+
 class SentLog:
     """The record of what was sent, kept in one JSON file.
 
@@ -152,44 +191,58 @@ class SentLog:
         a new send; an entry from before cc/bcc were recorded matches only
         none. With `reply`, a reply_to_thread record (0.15.0/0.16.0, which kept
         the thread ID in `to`) with this request_id counts as sent whatever it
-        says: it cannot be compared, and a new reply needs a new request_id."""
+        says: it cannot be compared, and a new reply needs a new request_id.
+
+        One request_id can hold several receipts, one per recipients and
+        subject it was sent with; any of them answers."""
         key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
-            entry = self._data.get(request_id)
-            if not entry:
-                return None
-            if reply and _is_reply_record(entry):
-                return entry["message_id"]
-            stored = (_address_set(entry.get("to")), _address_set(entry.get("cc")),
-                      _address_set(entry.get("bcc")))
-            if entry.get("subject") == subject and stored == key:
-                return entry["message_id"]
+            for entry in _receipts(self._data.get(request_id)):
+                if reply and _is_reply_record(entry):
+                    return entry["message_id"]
+                if _same_send(entry, key, subject):
+                    return entry["message_id"]
             return None
 
+    def erase_mark(self) -> str:
+        """Taken before a send; `record` compares it to tell whether the log
+        was erased while the send ran."""
+        with log_lock(self._path):
+            return erase_mark(self._path)
+
     def record(self, request_id: str, message_id: str, to, subject: str,
-               cc=None, bcc=None):
+               cc=None, bcc=None, *, mark: str | None = None) -> bool:
+        """Add this send's receipt under `request_id`, keeping the receipts of
+        the other recipients and subjects sent with it: a reused request_id
+        must not make an earlier send look unsent.
+
+        With `mark` (from `erase_mark` before the send), nothing is written if
+        the log was erased since: the erase reported it gone. False then."""
         to_set, cc_set, bcc_set = _address_set(to), _address_set(cc), _address_set(bcc)
         with log_lock(self._path):
+            if mark is not None and erase_mark(self._path) != mark:
+                return False
             # The file is the record, not this process's copy: another server
             # process, or an erase, may have changed it since this one read it,
             # and writing a stale copy back would restore what was erased.
             self._data = self._load()
-            existing = self._data.get(request_id)
-            if existing and (_address_set(existing.get("to")) != to_set
-                             or existing.get("subject") != subject
-                             or _address_set(existing.get("cc")) != cc_set
-                             or _address_set(existing.get("bcc")) != bcc_set):
-                print(f"WARNING: request_id '{request_id}' collision — proceeding with new send.", flush=True)
-            self._data[request_id] = {
+            receipts = [r for r in _receipts(self._data.get(request_id))
+                        if not _same_send(r, (to_set, cc_set, bcc_set), subject)]
+            if receipts:
+                print(f"WARNING: request_id '{request_id}' reused for other recipients "
+                      "or subject — recorded as a new send.", flush=True)
+            receipts.append({
                 "message_id": message_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "to": to_set,
                 "subject": subject,
                 "cc": cc_set,
                 "bcc": bcc_set,
-            }
+            })
+            self._data[request_id] = receipts
             self._save()
+            return True
 
     def forget(self):
         """Drop every record, in memory and on disk. Holding the lock keeps a
@@ -206,12 +259,13 @@ class SentLog:
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
         with log_lock(self._path):
             self._data = self._load()
-            before = len(self._data)
-            self._data = {
-                k: v for k, v in self._data.items()
-                if datetime.fromisoformat(v["timestamp"]) > cutoff
-            }
-            if len(self._data) < before:
+            before = sum(len(_receipts(v)) for v in self._data.values())
+            kept = {k: [r for r in _receipts(v)
+                        if datetime.fromisoformat(r["timestamp"]) > cutoff]
+                    for k, v in self._data.items()}
+            kept = {k: v for k, v in kept.items() if v}
+            if sum(len(v) for v in kept.values()) < before:
+                self._data = kept
                 self._save()
 
     def _cleanup_loop(self):

@@ -1409,10 +1409,12 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
     already_sent. GoogleMcp's timeout bounds the wait."""
     with anyio.CancelScope(shield=True):
         async with _one_send_at_a_time(request_id):
+            mark = None
             if request_id:
                 existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
                 if existing is not None:
                     return _ok({"message_id": existing, "already_sent": True})
+                mark = _log.erase_mark()
             try:
                 message_id = await send()
             except GoogleSentUnconfirmed as exc:
@@ -1423,7 +1425,10 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
             result = {"message_id": message_id, "already_sent": False}
             if request_id:
                 try:
-                    _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
+                    if not _log.record(request_id, message_id, to, subject, cc=cc,
+                                       bcc=bcc, mark=mark):
+                        result["note"] = ("Sent. Gmail's data was erased while it was "
+                                          "sending, so it is not in the sent log.")
                 except OSError as exc:
                     # Sent all the same: say so, and that a retry would send again.
                     result["note"] = (
