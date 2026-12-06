@@ -114,9 +114,10 @@ Use these tools when the user asks to check, search, or read email; send or repl
 
 ### Tool Sequence Rules
 
-- **Before `get_email`:** always call `search_emails` first — never construct a message_id
-- **Acting on a link in a message** (sign-in, confirmation, unsubscribe): take the URL from the `links` field (`{text, href}` pairs from the HTML part) returned by `get_email`/`get_thread` — the plain-text `body` often shows only the link's anchor text, not its target
-- **Reading a message:** a plain-text `body` can be only a stub or a placeholder. `get_email` also returns the HTML part as `html`; read it when the body may not be the whole message. In a thread, open such a message with `get_email`
+- **Before `get_message`:** find the message first (`search_threads` or `search_emails`) — never construct a message ID
+- **Acting on a link in a message** (sign-in, confirmation, unsubscribe): take the URL from `htmlBody` returned by `get_message`/`get_thread` — the plain-text body often shows only the link's anchor text, not its target
+- **Reading a message:** `plaintextBody` can be only a stub or a placeholder; `htmlBody` is the HTML as sent, read it when the plain text may not be the whole message
+- **When Google asks first:** a read can come back with `status` `needs_permission` and a `tool` and `arguments`; nothing was read. Pass them to `allow_reading` (the user approves this one read) or `allow_reading_always` (that kind of read for about 90 days)
 - **Before `reply_to_thread`:** always call `get_thread` to read full context; if `truncated: true`, retry with a higher `max_messages` value to load more history before replying; if still truncated, tell the user how many messages are loaded vs. total
 - **Before `download_attachment`:** always call `list_attachments` first to identify the specific file
 - **Attachments to send:** `attachment_paths` accepts a path in Casa's handoff folder — what `download_attachment` returns, a file another plugin produced for you, or a file the user sent the assistant, once shared with `share_inbound_file` — or a file under this plugin's `saved/`. Any other path is refused.
@@ -163,7 +164,7 @@ These tools are composable for task managers and scheduled agents.
 
 **Batch guidance:** Keep `max_results` ≤ 50. For large date ranges, split into weekly windows (`after:2026-07-01 before:2026-07-08`, then next week, etc.). On 429: back off 30 seconds before retrying. Skip individual failures (log and continue) — do not abort the batch.
 
-**Protected tools in automation:** `send_email` and `reply_to_thread` ALWAYS require the user's tap-approval. Automation workflows must restrict themselves to tools that need no approval: `search_emails`, `get_email`, `get_thread`, `list_attachments`, `download_attachment`, `save_attachment`, `manage_email`, `bulk_manage`, `list_labels`, `create_label`, `update_label`, `list_filters`. `create_filter`, `delete_filter` and `delete_label` also need the user's tap-approval.
+**Protected tools in automation:** `send_email` and `reply_to_thread` ALWAYS require the user's tap-approval. Automation workflows must restrict themselves to tools that need no approval: `search_threads`, `search_emails`, `get_message`, `get_thread`, `get_draft`, `list_attachments`, `download_attachment`, `save_attachment`, `manage_email`, `bulk_manage`, `list_labels`, `create_label`, `update_label`, `list_filters`. `create_filter`, `delete_filter`, `delete_label`, `allow_reading` and `allow_reading_always` also need the user's tap-approval.
 
 ### Reference Pattern: Invoice Monitoring
 

@@ -380,7 +380,8 @@ def test_manifest_result_contract_covers_exactly_the_non_setup_tools():
 # fully qualified tool. A tool left out of provides_tools also drops out of
 # the deny list Casa builds from (provides_tools - profile), so it lists all.
 
-_READ_TOOLS = ["search_emails", "get_email", "get_thread", "list_attachments",
+_READ_TOOLS = ["search_threads", "search_emails", "get_message", "get_thread",
+               "get_draft", "allow_reading", "allow_reading_always", "list_attachments",
                "download_attachment", "send_attachment_to_chat", "list_send_as",
                "list_labels", "list_filters"]
 
@@ -399,7 +400,7 @@ def test_manifest_provides_every_served_tool_fully_qualified():
     for tool in _registered_tool_names():
         expected |= _qualified(tool)
     assert set(declared) == expected
-    assert len(declared) == 23
+    assert len(declared) == 27
 
 
 def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
@@ -585,7 +586,8 @@ def test_the_setup_tool_is_not_protected():
     names = [t["name"] for t in _manifest()["casa"]["protectedTools"]]
     assert "setup_gmail" not in names
     assert names == ["send_email", "reply_to_thread", "erase_gmail", "erase_gmail_data",
-                     "create_filter", "delete_filter", "delete_label"]
+                     "create_filter", "delete_filter", "delete_label", "allow_reading",
+                     "allow_reading_always"]
 
 
 def test_the_setup_tool_exists_and_is_argument_free():
@@ -1597,7 +1599,8 @@ def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
                 continue
             for value in _JSON_SHAPED:
                 kwargs = meta.validate_arguments({field: value} | {
-                    f: "x" for f, i in meta.arg_model.model_fields.items()
+                    f: {} if i.annotation is dict else "x"
+                    for f, i in meta.arg_model.model_fields.items()
                     if f != field and i.is_required()})
                 assert kwargs[field] == value, (tool.name, field, value)
                 checked += 1
@@ -1663,6 +1666,11 @@ def test_new_protected_summaries_are_the_designed_sentences():
     assert summaries["delete_filter"] == "Delete the Gmail filter: {description}"
     assert summaries["delete_label"] == ('Delete the Gmail label "{label}" (mail stays, '
                                          'the label comes off every message)')
+    assert summaries["allow_reading"] == (
+        "Let the assistant read an email from an outside sender ({tool})")
+    assert summaries["allow_reading_always"] == (
+        "Let the assistant read mail from outside senders with {tool} for about 90 "
+        "days (Google keeps this permission; it is not shown in Casa)")
 
 
 # ── v0.14.0: cc and bcc on send_email and reply_to_thread ──────────────────

@@ -192,9 +192,13 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 |---|---|
 | `setup_gmail` | Casa's declared setup tool (`casa.setupTool`), auto-dispatched once the consent DM is approved. When it makes a link it hands it to casa, which posts it in your chat; its result carries only casa's reference in `auth_url`, and `auth_url` is `null` whenever no link was made. Argument-free and idempotent: it decides from the stored credential, not from whether startup happened to succeed, so a restart does not change its answer. It mints an authorization link only when one is actually needed — `reauthorization_needed` when the stored credential is genuinely revoked, or a plain link when there is none — and otherwise reports `link_not_handed_over` (a link was made but casa did not accept it; it stays outstanding until it expires), `already_connected` (verified live, not assumed, and put back into service if a restart left it inactive), `already_pending` (a valid link is already out — it will not issue a second), `configuration_error` (Google rejected the OAuth **client**; the credential is kept and no link is minted, because a new one would fail identically), `retry_later` (the connection could not be checked just now, a completed authorization is waiting to be confirmed, or another Gmail server is finishing its sign-in work; nothing changed), or `unavailable` (setup could not proceed at all — a closed callback route, or a credential that is valid but could not be brought into service; nothing was authorized). Not a protected tool — casa dispatches it unprompted, so an approval prompt would deadlock the setup episode |
 | `gmail_auth_collect` | Collect a pending authorization result delivered by casa's callback facility: returns `{status, messages, promoted}`. Not a protected tool — deliberately callable without the user's tap-approval, since it only checks for and consumes a result the browser step already produced; call it whenever a turn says a result is waiting, and it's safe to call repeatedly |
+| `search_threads` | Find conversations with Gmail search syntax, through Google's Gmail MCP server. When Google's data-protection policy leaves threads out, the result says how many and how to open them by ID |
 | `search_emails` | Search inbox with Gmail query syntax |
-| `get_email` | Read full email content |
-| `get_thread` | Read full email thread |
+| `get_message` | Read one email (HTML as sent, attachment list), through Google's Gmail MCP server |
+| `get_thread` | Read a conversation's newest messages (8 by default; `truncated` and `total_messages` say what was left out). Google leaves drafts out of threads |
+| `get_draft` | Read one draft |
+| `allow_reading` ⚠️ | When Google asks before the assistant reads mail from an outside sender, ask the user and read that one email (requires the user's approval) |
+| `allow_reading_always` ⚠️ | The same, but lets that kind of read through for about 90 days; Google keeps that permission, and Casa does not show it (requires the user's approval) |
 | `manage_email` | Archive, trash, label, mark read/unread (`label` takes a name or an ID) |
 | `bulk_manage` | Archive, trash, label or mark read/unread every email matching a Gmail search (500 by default, at most 5000 per call; only mail that still needs the change is selected, so calling again continues) |
 | `list_labels` | List labels (id, name, user/system, colour) |
@@ -224,20 +228,21 @@ passes through the agent, and never lands in a task topic. `send_attachment_to_c
 sends only files in Casa's plugin outbox, not the handoff folder `download_attachment` writes
 to, so this tool stages the attachment in the outbox and Casa claims and posts it.
 
-The manifest declares one access profile, `read`: `search_emails`,
-`get_email`, `get_thread`, `list_attachments`, `download_attachment`,
-`send_attachment_to_chat`, `list_send_as`, `list_labels` and `list_filters`.
+The manifest declares one access profile, `read`: `search_threads`, `search_emails`,
+`get_message`, `get_thread`, `get_draft`, `allow_reading`, `allow_reading_always`,
+`list_attachments`, `download_attachment`, `send_attachment_to_chat`, `list_send_as`,
+`list_labels` and `list_filters`.
 An agent assigned Gmail with that profile can search and read mail, list labels and filters,
 download attachments and send one to the chat, and Casa denies it the other fourteen tools: sending, replying,
 archiving, trashing, marking or labelling mail (one at a time or in bulk), changing labels or
 filters, saving attachments, the erasers, and sign-in setup. An assignment without a
 profile gets every tool, as before. Casa sets a profile only on a new assignment, so
 narrowing an existing one means unassigning and assigning again with `profile="read"`.
-`casa.provides_tools` lists all twenty-three tools by their full names. Casa requires the list
+`casa.provides_tools` lists all twenty-seven tools by their full names. Casa requires the list
 once a profile is declared and checks that it names every tool the profile lists, but it
 does not check that the list is complete. The completeness matters, though: the tools Casa
 hides from a read-profiled agent are the ones in this list and not in the profile, and the
-plugin's own tests pin all twenty-three.
+plugin's own tests pin all twenty-seven.
 
 ⚠️ Protected tools — require tap-approval from the user before execution.
 

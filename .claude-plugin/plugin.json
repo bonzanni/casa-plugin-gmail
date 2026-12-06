@@ -13,9 +13,13 @@
     "provides_tools": [
       "mcp__plugin_gmail_gmail__setup_gmail",
       "mcp__plugin_gmail_gmail__gmail_auth_collect",
+      "mcp__plugin_gmail_gmail__search_threads",
       "mcp__plugin_gmail_gmail__search_emails",
-      "mcp__plugin_gmail_gmail__get_email",
+      "mcp__plugin_gmail_gmail__get_message",
       "mcp__plugin_gmail_gmail__get_thread",
+      "mcp__plugin_gmail_gmail__get_draft",
+      "mcp__plugin_gmail_gmail__allow_reading",
+      "mcp__plugin_gmail_gmail__allow_reading_always",
       "mcp__plugin_gmail_gmail__manage_email",
       "mcp__plugin_gmail_gmail__list_attachments",
       "mcp__plugin_gmail_gmail__download_attachment",
@@ -36,7 +40,7 @@
       "mcp__plugin_gmail_gmail__delete_filter"
     ],
     "profiles": {
-      "read": ["search_emails", "get_email", "get_thread", "list_attachments", "download_attachment", "send_attachment_to_chat", "list_send_as", "list_labels", "list_filters"]
+      "read": ["search_threads", "search_emails", "get_message", "get_thread", "get_draft", "allow_reading", "allow_reading_always", "list_attachments", "download_attachment", "send_attachment_to_chat", "list_send_as", "list_labels", "list_filters"]
     },
     "eraseTool": "erase_gmail",
     "eraseDataOnlyTool": "erase_gmail_data",
@@ -47,7 +51,9 @@
       {"name": "erase_gmail_data", "summary": "Deletes the sent log and saved attachments; keeps the Gmail sign-in, so a reinstall stays connected."},
       {"name": "create_filter", "summary": "Create a Gmail filter for new mail matching: {query}"},
       {"name": "delete_filter", "summary": "Delete the Gmail filter: {description}"},
-      {"name": "delete_label", "summary": "Delete the Gmail label \"{label}\" (mail stays, the label comes off every message)"}
+      {"name": "delete_label", "summary": "Delete the Gmail label \"{label}\" (mail stays, the label comes off every message)"},
+      {"name": "allow_reading", "summary": "Let the assistant read an email from an outside sender ({tool})"},
+      {"name": "allow_reading_always", "summary": "Let the assistant read mail from outside senders with {tool} for about 90 days (Google keeps this permission; it is not shown in Casa)"}
     ],
     "resultContract": {
       "version": 1,
@@ -55,9 +61,13 @@
         "setup_gmail": {"result": "capability", "provides": ["auth_url"],
                         "delivers": {"auth_url": "operator_link"}},
         "gmail_auth_collect": {"result": "safe"},
+        "search_threads": {"result": "safe"},
         "search_emails": {"result": "safe"},
-        "get_email": {"result": "safe"},
+        "get_message": {"result": "safe"},
         "get_thread": {"result": "safe"},
+        "get_draft": {"result": "safe"},
+        "allow_reading": {"result": "safe"},
+        "allow_reading_always": {"result": "safe"},
         "manage_email": {"result": "safe"},
         "list_attachments": {"result": "safe"},
         "download_attachment": {"result": "safe"},
