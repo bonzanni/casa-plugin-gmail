@@ -29,7 +29,7 @@ def test_search_emails_returns_list(tmp_path):
             {"name": "Date", "value": "Thu, 18 Jul 2026 14:30:00 +0000"},
         ]}
     }
-    results = client.search_emails("from:sender@example.com")
+    results = client.search_emails("from:sender@example.com")["messages"]
     assert len(results) == 1
     assert results[0]["message_id"] == "msg1"
     assert results[0]["subject"] == "Test"
@@ -45,7 +45,7 @@ def test_search_emails_missing_from_returns_unknown(tmp_path):
         "id": "msg1", "threadId": "thr1", "snippet": "",
         "payload": {"headers": [{"name": "Subject", "value": "No sender"}]}
     }
-    results = client.search_emails("subject:test")
+    results = client.search_emails("subject:test")["messages"]
     assert results[0]["from"] == "(unknown sender)"
 
 def test_search_emails_caps_at_100():
@@ -59,7 +59,40 @@ def test_search_emails_empty_result():
     client = make_client()
     client._service.users.return_value.messages.return_value.list.return_value.execute.return_value = {}
     results = client.search_emails("noresults")
-    assert results == []
+    assert results == {"messages": [], "more": False}
+
+
+def test_search_reports_more():
+    client = make_client()
+    set_list_pages(client, 30)
+    out = client.search_emails("from:x", max_results=20)
+    assert len(out["messages"]) == 20 and out["more"] is True
+    out = client.search_emails("from:x", max_results=50)
+    assert len(out["messages"]) == 30 and out["more"] is False
+
+
+def test_search_count_only_pages_to_exhaustion():
+    client = make_client()
+    set_list_pages(client, 1234)
+    out = client.search_emails("from:x", count_only=True)
+    assert out == {"count": 1234}
+    calls = _msgs(client).list.call_args_list
+    assert len(calls) == 3                      # 500 + 500 + 234
+    assert [c.kwargs.get("pageToken") for c in calls] == [None, "500", "1000"]
+    _msgs(client).get.assert_not_called()       # IDs only, no message reads
+
+
+@pytest.mark.parametrize("count_only", [False, True])
+def test_search_include_spam_trash_on_every_page(count_only):
+    client = make_client()
+    set_list_pages(client, 1200)
+    client.search_emails("from:x", include_spam_trash=True, count_only=count_only)
+    calls = _msgs(client).list.call_args_list
+    assert calls and all(c.kwargs["includeSpamTrash"] is True for c in calls)
+    client = make_client()
+    set_list_pages(client, 1200)
+    client.search_emails("from:x", count_only=count_only)
+    assert all(c.kwargs["includeSpamTrash"] is False for c in _msgs(client).list.call_args_list)
 
 
 # --- get_email ---
@@ -1072,106 +1105,36 @@ def set_filters(client, filters):
     _filters(client).list.return_value.execute.return_value = {"filter": filters}
 
 
-def test_create_filter_refuses_trash_label():
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [])
-    with pytest.raises(ValueError):
-        client.create_filter("from:x", label="TRASH")
-    with pytest.raises(ValueError):
-        client.create_filter("from:x", label="starred")
-    _filters(client).create.assert_not_called()
+# create_filter itself is served through Google's Gmail MCP since 0.18: its
+# tests are in test_server_google_filters.py. The backfill search is built here.
+
+def test_criteria_to_query():
+    from gmail_client import criteria_to_query as q
+    assert q({"from": "billing@example.org"}) == "from:(billing@example.org)"
+    assert q({"from": "billing@example.org", "query": "has:attachment OR larger:5M"}) == (
+        "from:(billing@example.org) (has:attachment OR larger:5M)")
+    assert q({"subject": "annual report"}) == 'subject:("annual report")'
+    assert q({"to": "Acme Billing"}) == 'to:("Acme Billing")'
+    assert q({"doesNotContainWords": ["annual report", "draft"]}) == '-"annual report" -draft'
+    assert q({"containWords": ["invoice", "due date"]}) == '(invoice OR "due date")'
+    assert q({"size": 5000000, "sizeComparison": "LARGER"}) == "larger:5000000"
+    assert q({"size": 1000, "sizeComparison": "SMALLER"}) == "smaller:1000"
+    assert q({"size": 1000, "sizeComparison": "SIZE_COMPARISON_UNSPECIFIED"}) == ""
+    assert q({"hasAttachment": True, "from": "a@example.org"}) == "from:(a@example.org) has:attachment"
+    assert q({"hasAttachment": False}) == ""
+    # query is Gmail search syntax already: verbatim, in parentheses.
+    assert q({"query": "from:a@example.org OR from:b@example.org"}) == (
+        "(from:a@example.org OR from:b@example.org)")
+    assert q({"query": 'subject:"annual report"'}) == '(subject:"annual report")'
 
 
-def test_create_filter_requires_an_action():
-    client = make_client()
-    with pytest.raises(ValueError):
-        client.create_filter("from:x")
-    _filters(client).create.assert_not_called()
-
-
-def test_create_filter_requires_a_query():
-    client = make_client()
-    with pytest.raises(ValueError):
-        client.create_filter("  ", skip_inbox=True)
-
-
-def test_create_filter_creates_missing_label_then_filter():
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [])
-    log = []
-    _labels_api(client).create.side_effect = lambda **kw: (log.append("label"), MagicMock(
-        execute=MagicMock(return_value={"id": "Label_9", "name": "Receipts", "type": "user"})))[1]
-    _filters(client).create.side_effect = lambda **kw: (log.append("filter"), MagicMock(
-        execute=MagicMock(return_value={"id": "F1"})))[1]
-    out = client.create_filter("from:shop", label="Receipts")
-    assert log == ["label", "filter"]
-    body = _filters(client).create.call_args.kwargs["body"]
-    assert body == {"criteria": {"query": "from:shop"}, "action": {"addLabelIds": ["Label_9"]}}
-    assert out == {"filter_id": "F1", "created": True, "label": "Receipts",
-                   "created_label": True, "applied_to_existing": None}
-
-
-def test_create_filter_duplicate_ignores_gmail_defaults():
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [{"id": "F0", "criteria": {"query": "from:x", "sizeComparison": "unspecified"},
-                          "action": {"addLabelIds": ["Label_1"], "removeLabelIds": ["INBOX"]}}])
-    out = client.create_filter("from:x", label="News", skip_inbox=True)
-    assert out["created"] is False and out["filter_id"] == "F0"
-    _filters(client).create.assert_not_called()
-
-
-def test_create_filter_duplicate_needs_full_match():
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [{"id": "F0", "criteria": {"query": "from:x", "hasAttachment": True},
-                          "action": {"addLabelIds": ["Label_1"]}}])
-    _filters(client).create.return_value.execute.return_value = {"id": "F1"}
-    out = client.create_filter("from:x", label="News")
-    assert out["created"] is True and out["filter_id"] == "F1"
-
-
-def test_create_filter_apply_runs_once_with_all_changes(monkeypatch):
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [])
-    _filters(client).create.return_value.execute.return_value = {"id": "F1"}
-    calls = []
-    monkeypatch.setattr(client, "apply_to_matching",
-                        lambda *a, **kw: (calls.append((a, kw)), {"matched": 3, "processed": 3,
-                                                                   "more_remaining": False})[1])
-    out = client.create_filter("from:x", label="News", star=True, mark_read=True,
-                               skip_inbox=True, apply_to_existing=True)
-    assert len(calls) == 1
-    (query, add_ids, remove_ids, needs, cap), _ = calls[0]
-    assert query == "from:x" and cap == 5000
-    assert sorted(add_ids) == ["Label_1", "STARRED"] and sorted(remove_ids) == ["INBOX", "UNREAD"]
-    assert sorted(needs) == sorted(["-label:news", "-is:starred", "is:unread", "in:inbox"])
-    assert out["applied_to_existing"]["processed"] == 3
-
-
-def test_create_filter_apply_error_is_reported_not_raised(monkeypatch):
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [])
-    _filters(client).create.return_value.execute.return_value = {"id": "F1"}
-    monkeypatch.setattr(client, "apply_to_matching", lambda *a, **kw: {
-        "matched": 5, "processed": 0, "more_remaining": False, "error": "rate limit"})
-    out = client.create_filter("from:x", skip_inbox=True, apply_to_existing=True)
-    assert out["created"] is True and out["applied_to_existing"]["error"] == "rate limit"
-
-
-def test_create_filter_duplicate_still_applies_to_existing(monkeypatch):
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [{"id": "F0", "criteria": {"query": "from:x"}, "action": {"removeLabelIds": ["INBOX"]}}])
-    called = []
-    monkeypatch.setattr(client, "apply_to_matching", lambda *a, **kw: (called.append(1), {
-        "matched": 0, "processed": 0, "more_remaining": False})[1])
-    out = client.create_filter("from:x", skip_inbox=True, apply_to_existing=True)
-    assert out["created"] is False and called == [1]
+@pytest.mark.parametrize("criteria", [
+    {"from": 'say "hi"'}, {"subject": 'a"b'}, {"containWords": ['x"']},
+    {"doesNotContainWords": ['"quoted"']}])
+def test_criteria_to_query_refuses_a_double_quote(criteria):
+    from gmail_client import criteria_to_query
+    with pytest.raises(ValueError, match="double quote"):
+        criteria_to_query(criteria)
 
 
 _STORED = {"id": "F5", "criteria": {"from": "news@x.com"},
@@ -1218,29 +1181,6 @@ def test_delete_filter_404_returns_not_found():
 
 
 # --- code review r1 (Astra) ---
-
-def test_create_filter_reports_filter_when_existing_mail_search_fails():
-    """The real apply path: the filter exists even when the search after it fails."""
-    client = make_client()
-    set_labels(client)
-    set_filters(client, [])
-    _filters(client).create.return_value.execute.return_value = {"id": "F1"}
-    _msgs(client).list.return_value.execute.side_effect = _http_error(429)
-    out = client.create_filter("from:x", skip_inbox=True, apply_to_existing=True)
-    assert out["filter_id"] == "F1" and out["created"] is True
-    assert out["applied_to_existing"]["processed"] == 0 and "error" in out["applied_to_existing"]
-    _msgs(client).batchModify.assert_not_called()
-
-
-def test_create_filter_refuses_label_resolving_to_trash():
-    client = make_client()
-    set_labels(client, _LABELS + [{"id": "TRASH", "name": "TRASH", "type": "system"}])
-    set_filters(client, [])
-    with pytest.raises(ValueError):
-        client.create_filter("from:x", label=" TRASH ")
-    _filters(client).create.assert_not_called()
-    _labels_api(client).create.assert_not_called()
-
 
 def test_delete_label_already_gone_returns_not_deleted():
     client = make_client()

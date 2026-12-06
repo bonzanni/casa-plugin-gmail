@@ -338,6 +338,40 @@ def _label_term(label: dict) -> str:
     return "label:" + hygiene.label_search_term(label["name"])
 
 
+def _search_operand(value) -> str:
+    """One literal value as a search operand: a phrase when it has whitespace.
+    A double quote cannot be put inside a phrase, so it is refused."""
+    text = str(value).strip()
+    if '"' in text:
+        raise ValueError(
+            f"The criterion {text!r} holds a double quote (\"), which a Gmail search "
+            "cannot match exactly, so mail already there was left unchanged. The "
+            "filter acts on new mail; for the mail already there, use bulk_manage "
+            "with a search you have checked with search_emails.")
+    return f'"{text}"' if any(c.isspace() for c in text) else text
+
+
+def criteria_to_query(criteria: dict) -> str:
+    """A filter's criteria as the Gmail search for the same mail, every part
+    combined (AND). `query` is search syntax already and goes in as it is."""
+    parts = [f"{key}:({_search_operand(criteria[key])})"
+             for key in ("from", "to", "subject") if str(criteria.get(key) or "").strip()]
+    if str(criteria.get("query") or "").strip():
+        parts.append(f"({criteria['query'].strip()})")
+    if criteria.get("hasAttachment") is True:
+        parts.append("has:attachment")
+    words = [_search_operand(w) for w in criteria.get("containWords") or [] if str(w).strip()]
+    if words:
+        parts.append(f"({' OR '.join(words)})")
+    parts += [f"-{_search_operand(w)}"
+              for w in criteria.get("doesNotContainWords") or [] if str(w).strip()]
+    comparison = {"LARGER": "larger", "SMALLER": "smaller"}.get(
+        str(criteria.get("sizeComparison") or "").upper())
+    if comparison and criteria.get("size"):
+        parts.append(f"{comparison}:{int(criteria['size'])}")
+    return " ".join(parts)
+
+
 def _refuse_system_label(label: str) -> None:
     upper = label.upper()
     if upper in SYSTEM_LABELS:
@@ -381,19 +415,37 @@ class GmailClient:
 
     # ── Search / Read ──────────────────────────────────────────────────────
 
-    def search_emails(self, query: str, max_results: int = 20) -> list[dict]:
+    def search_emails(self, query: str, max_results: int = 20,
+                      include_spam_trash: bool = False, count_only: bool = False) -> dict:
+        """Up to max_results (at most 100) messages and whether more match; or,
+        with count_only, the exact number of matching messages (IDs paged to
+        the end, nothing read)."""
+        msgs = self._service.users().messages()
+        if count_only:
+            count, token = 0, None
+            try:
+                while True:
+                    kw = {"userId": "me", "q": query, "maxResults": 500,
+                          "includeSpamTrash": include_spam_trash}
+                    if token:
+                        kw["pageToken"] = token
+                    resp = msgs.list(**kw).execute()
+                    count += len(resp.get("messages", []))
+                    token = resp.get("nextPageToken")
+                    if not token:
+                        return {"count": count}
+            except HttpError as exc:
+                raise _translate_error(exc)
         max_results = min(max_results, 100)
         try:
-            resp = self._service.users().messages().list(
-                userId="me", q=query, maxResults=max_results
-            ).execute()
+            resp = msgs.list(userId="me", q=query, maxResults=max_results,
+                             includeSpamTrash=include_spam_trash).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        messages = resp.get("messages", [])
         results = []
-        for msg in messages:
+        for msg in resp.get("messages", []):
             try:
-                detail = self._service.users().messages().get(
+                detail = msgs.get(
                     userId="me", id=msg["id"], format="metadata",
                     metadataHeaders=["Subject", "From", "Date"]
                 ).execute()
@@ -408,7 +460,7 @@ class GmailClient:
                 "date": _parse_date(_get_header(headers, "Date")),
                 "snippet": detail.get("snippet", ""),
             })
-        return results
+        return {"messages": results, "more": bool(resp.get("nextPageToken"))}
 
     def _get_message(self, message_id: str) -> dict:
         try:
@@ -728,58 +780,6 @@ class GmailClient:
             out.append({"id": f["id"], "description": hygiene.filter_description(criteria, action, names),
                         "criteria": criteria, "action": shown})
         return out
-
-    def create_filter(self, query: str, label: str = "", skip_inbox: bool = False,
-                      mark_read: bool = False, star: bool = False,
-                      apply_to_existing: bool = False) -> dict:
-        if not query or not query.strip():
-            raise ValueError("A search query is required for the filter.")
-        if not (label or skip_inbox or mark_read or star):
-            raise ValueError("Give the filter at least one action: label, skip_inbox, mark_read or star.")
-        add_ids, remove_ids, needs = [], [], []
-        label_name, created_label = None, False
-        if label:
-            _refuse_system_label(label)
-            labels = self._raw_labels()
-            try:
-                target = self.resolve_label(label, labels)
-            except LabelNotFound:
-                made = self.create_label(label)
-                target, created_label = made, made["created"]
-            _refuse_system_label(target["id"])
-            add_ids.append(target["id"])
-            needs.append(f"-{_label_term(target)}")
-            label_name = target["name"]
-        if star:
-            add_ids.append("STARRED")
-            needs.append(hygiene.NEEDS["star"])
-        if mark_read:
-            remove_ids.append("UNREAD")
-            needs.append(hygiene.NEEDS["mark_read"])
-        if skip_inbox:
-            remove_ids.append("INBOX")
-            needs.append(hygiene.NEEDS["skip_inbox"])
-        criteria = {"query": query.strip()}
-        action = {k: v for k, v in (("addLabelIds", add_ids), ("removeLabelIds", remove_ids)) if v}
-
-        want = (hygiene.normalize_criteria(criteria), hygiene.normalize_action(action))
-        existing = next((f for f in self._raw_filters()
-                         if (hygiene.normalize_criteria(f.get("criteria", {})),
-                             hygiene.normalize_action(f.get("action", {}))) == want), None)
-        if existing:
-            filter_id, created = existing["id"], False
-        else:
-            try:
-                made = self._service.users().settings().filters().create(
-                    userId="me", body={"criteria": criteria, "action": action}).execute()
-            except HttpError as exc:
-                raise _translate_error(exc)
-            filter_id, created = made["id"], True
-        applied = None
-        if apply_to_existing:
-            applied = self.apply_to_matching(criteria["query"], add_ids, remove_ids, needs, BULK_CEILING)
-        return {"filter_id": filter_id, "created": created, "label": label_name,
-                "created_label": created_label, "applied_to_existing": applied}
 
     def delete_filter(self, filter_id: str, description: str) -> dict:
         api = self._service.users().settings().filters()

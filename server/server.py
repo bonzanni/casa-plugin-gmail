@@ -21,18 +21,20 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from auth import (GmailAuth, RefreshConfigError, RefreshRetryable,
                   RefreshScopeError, RefreshTerminal, SCOPES, missing_scopes)
-from gmail_client import GmailClient
+from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
 from attachments import AttachmentManager
 from sent_log import SentLog
 from auth_flow import collect_pass as _flow_collect
 from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
 from casa_callback import CallbackUnavailable, CasaCallback
-from google_args import ARGUMENTS as GOOGLE_ARGUMENTS, Attachment
-from google_mcp import ConfirmationRequired, GoogleMcp, GoogleSentUnconfirmed
+from google_args import ARGUMENTS as GOOGLE_ARGUMENTS, Attachment, FilterAction, FilterCriteria
+from google_mcp import (ConfirmationRequired, GoogleMcp, GoogleSentUnconfirmed,
+                        GoogleToolError)
 import casa_broker
 import casa_handoff
 import erasure
+import hygiene
 
 PLUGIN_DATA = os.environ.get("CLAUDE_PLUGIN_DATA", "/tmp/gmail-plugin-data")
 PLUGIN_ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or str(
@@ -809,10 +811,12 @@ async def search_threads(query: str = "", pageSize: int = 20, pageToken: str = "
 
 
 @_tool
-def search_emails(query: str, max_results: int = 20) -> str:
-    """Search Gmail inbox using Gmail query syntax. Returns list of matching emails."""
+def search_emails(query: str, max_results: int = 20, include_spam_trash: bool = False,
+                  count_only: bool = False) -> str:
+    """Search messages with Gmail search syntax. Returns messages (message_id, thread_id, subject, from, date, snippet), up to max_results (at most 100), and more (true when further messages match). count_only=true returns only the exact number of matching messages ({"count": n}), however many there are. include_spam_trash=true also searches Spam and Trash."""
     _require_auth()
-    return _ok(_client.search_emails(query, max_results))
+    found = _client.search_emails(query, max_results, include_spam_trash, count_only)
+    return _ok(found if count_only else _marked(found))
 
 
 @_tool
@@ -1088,12 +1092,72 @@ def list_filters() -> str:
     return _ok(_client.list_filters())
 
 
+async def _filter_label(name: str) -> tuple[dict, dict[str, str]]:
+    """The user label called `name` (by name, else ignoring case), created if
+    missing, and every label's name by ID."""
+    labels = (await _google.call("list_labels", {}, confirm="none")).get("labels") or []
+    names = {l.get("labelId"): l.get("name", "") for l in labels}
+    for same in (lambda l: l.get("name") == name,
+                 lambda l: str(l.get("name", "")).casefold() == name.casefold()):
+        hit = next((l for l in labels if same(l)), None)
+        if hit is not None:
+            return {"labelId": hit["labelId"], "name": hit["name"], "created": False}, names
+    made = await _google.call("create_label", {"displayName": name}, confirm="none")
+    names[made["labelId"]] = made.get("name", name)
+    return {"labelId": made["labelId"], "name": made.get("name", name), "created": True}, names
+
+
+def _backfill(criteria: dict, add_ids: list[str], remove_ids: list[str],
+              names: dict[str, str]) -> dict:
+    try:
+        query = criteria_to_query(criteria)
+    except ValueError as exc:
+        return {"matched": 0, "processed": 0, "more_remaining": False, "error": str(exc)}
+    return _client.apply_to_matching(query, add_ids, remove_ids,
+                                     hygiene.backfill_needs(add_ids, remove_ids, names),
+                                     BULK_CEILING)
+
+
 @_tool
-def create_filter(query: str, label: str = "", skip_inbox: bool = False, mark_read: bool = False,
-                  star: bool = False, apply_to_existing: bool = False) -> str:
-    """Create a Gmail filter that acts on ALL FUTURE mail matching query (Gmail search syntax): add a label (created if missing), skip the inbox (archive), mark read, and/or star. It cannot trash or forward. Before calling, run search_emails with the same query and tell the user how much it matches and from whom — the approval prompt cannot show that. apply_to_existing=true also applies the same actions to matching mail already there (up to 5000; more_remaining says if more is left — run bulk_manage to continue). An identical filter is not created twice (created=false). Protected: requires the user's tap-approval."""
+@_google_described
+async def create_filter(criteria: FilterCriteria, action: FilterAction,
+                        apply_to_existing: bool = False, label_name: str = "") -> str:
+    """Creates a new email filter in the user's Gmail account: an `action` for all future mail matching `criteria`. All criteria that are set are combined with AND. Prefer the dedicated criteria fields; use `containWords` for plain keywords that are OR-matched, and `query` (Gmail search box syntax) only for what the other fields cannot express, such as `from:(a@example.com OR b@example.com)`, `-from:`, `list:`, `category:` or exact phrases; `query` cannot be combined with `containWords` or `doesNotContainWords`. Actions: label or star with `action.addLabelIds` (label IDs from list_labels, not names; system labels such as STARRED; at most one user label and one CATEGORY_* label), skip the inbox with 'INBOX' in `action.removeLabelIds`, mark read with 'UNREAD' there. It cannot trash or mark as spam. label_name: a user label by name, created if missing, which the filter adds. Before calling, check list_filters, then run search_emails with the same conditions (count_only for the number) and tell the user how much it matches and from whom. apply_to_existing=true also applies the action to matching mail already there (up to 5000; more_remaining says if more is left; run bulk_manage to continue). An identical filter is not created twice: created=false, and list_filters gives its id. Protected: requires the user's tap-approval."""
+    add_ids = list(action.get("addLabelIds") or [])
+    remove_ids = list(action.get("removeLabelIds") or [])
+    refused = [i for i in add_ids if i.strip().upper() in ("TRASH", "SPAM")]
+    if refused:
+        raise ValueError(f"A filter here cannot add {refused[0]}: it does not trash mail "
+                         "or mark it as spam. Nothing was created.")
+    if label_name:
+        _refuse_system_label(label_name.strip())
+    if not any(v.strip() if isinstance(v, str) else v for v in criteria.values()):
+        raise ValueError("Give the filter at least one criterion (from, to, subject, "
+                         "query, ...). Nothing was created.")
+    if not (add_ids or remove_ids or label_name.strip()):
+        raise ValueError("Give the filter an action: action.addLabelIds, "
+                         "action.removeLabelIds or label_name. Nothing was created.")
     _require_auth()
-    return _ok(_client.create_filter(query, label, skip_inbox, mark_read, star, apply_to_existing))
+    result, names = {}, {}
+    if label_name.strip():
+        label, names = await _filter_label(label_name.strip())
+        if label["labelId"] not in add_ids:
+            add_ids.append(label["labelId"])
+        action = {**action, "addLabelIds": add_ids}
+    try:
+        made = await _google.call("create_filter", {"criteria": criteria, "action": action},
+                                  confirm="once")
+        result = {"created": True, "filter_id": made.get("id", "")}
+    except GoogleToolError as exc:
+        if "Filter already exists" not in str(exc):
+            raise
+        result = {"created": False,
+                  "note": "An identical filter already exists; list_filters gives its id."}
+    if label_name.strip():
+        result["label"] = label
+    result["applied_to_existing"] = (
+        _backfill(criteria, add_ids, remove_ids, names) if apply_to_existing else None)
+    return _ok(result)
 
 
 @_tool
@@ -1130,14 +1194,14 @@ def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10
             "gmail", casa_handoff.clean_filename(att_meta["filename"], fallback), data=data)
     except casa_handoff.HandoffError as exc:
         raise ValueError(str(exc)) from None
-    return _ok({
+    return _ok(_marked({
         "path": out["path"],
         "filename": att_meta["filename"],
         "saved_as": out["filename"],
         "mime_type": att_meta["mime_type"],
         "size_bytes": out["size_bytes"],
         "expires_at": out["expires_at"],
-    })
+    }))
 
 
 @_tool

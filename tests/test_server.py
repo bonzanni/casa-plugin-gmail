@@ -1595,7 +1595,7 @@ def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
                 continue
             for value in _JSON_SHAPED:
                 kwargs = meta.validate_arguments({field: value} | {
-                    f: {} if i.annotation is dict
+                    f: {} if isinstance(i.annotation, type) and issubclass(i.annotation, dict)
                     else [] if typing.get_origin(i.annotation) is list else "x"
                     for f, i in meta.arg_model.model_fields.items()
                     if f != field and i.is_required()})
@@ -1659,7 +1659,7 @@ def test_protected_summaries_use_only_required_args():
 
 def test_new_protected_summaries_are_the_designed_sentences():
     summaries = {e["name"]: e.get("summary") for e in _manifest()["casa"]["protectedTools"]}
-    assert summaries["create_filter"] == "Create a Gmail filter for new mail matching: {query}"
+    assert summaries["create_filter"] == "Create a Gmail filter (see the criteria)"
     assert summaries["delete_filter"] == "Delete the Gmail filter: {description}"
     assert summaries["delete_label"] == ('Delete the Gmail label "{label}" (mail stays, '
                                          'the label comes off every message)')

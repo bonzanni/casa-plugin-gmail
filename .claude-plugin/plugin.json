@@ -66,7 +66,7 @@
       {"name": "forward", "summary": "Forward an email"},
       {"name": "erase_gmail", "summary": "Revokes Gmail's access at Google and deletes the stored sign-in, the sent log and saved attachments. Reconnecting needs a new sign-in."},
       {"name": "erase_gmail_data", "summary": "Deletes the sent log and saved attachments; keeps the Gmail sign-in, so a reinstall stays connected."},
-      {"name": "create_filter", "summary": "Create a Gmail filter for new mail matching: {query}"},
+      {"name": "create_filter", "summary": "Create a Gmail filter (see the criteria)"},
       {"name": "delete_filter", "summary": "Delete the Gmail filter: {description}"},
       {"name": "delete_label", "summary": "Delete the Gmail label \"{label}\" (mail stays, the label comes off every message)"},
       {"name": "allow_reading", "summary": "Let the assistant read an email from an outside sender ({tool})"},

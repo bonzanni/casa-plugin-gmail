@@ -1,7 +1,7 @@
 import pytest
 
-from hygiene import (NEEDS, build_selector, filter_description, label_search_term,
-                     normalize_action, normalize_criteria)
+from hygiene import (NEEDS, backfill_needs, build_selector, filter_description,
+                     label_search_term, normalize_action, normalize_criteria)
 
 
 # --- build_selector ---
@@ -33,6 +33,22 @@ def test_selector_drops_empty_and_duplicate_needs():
 def test_needs_table():
     assert NEEDS == {"archive": "in:inbox", "skip_inbox": "in:inbox", "mark_read": "is:unread",
                      "mark_unread": "is:read", "star": "-is:starred", "trash": ""}
+
+
+# --- backfill_needs: a filter's action as the terms of mail still needing it ---
+
+def test_backfill_needs_every_change():
+    needs = backfill_needs(["Label_1", "STARRED", "CATEGORY_UPDATES"], ["INBOX", "UNREAD"],
+                           {"Label_1": "News"})
+    assert needs == ["-label:news", "-is:starred", "-category:updates", "in:inbox", "is:unread"]
+    assert backfill_needs(["IMPORTANT", "UNREAD"], ["STARRED"], {}) == [
+        "-is:important", "is:read", "is:starred"]
+
+
+def test_backfill_needs_unknown_label_selects_all_matching_mail():
+    # Leaving one change's term out would skip mail that needs only that change.
+    assert backfill_needs(["STARRED", "Label_9"], ["INBOX"], {}) == []
+    assert backfill_needs([], ["Label_9"], {}) == []
 
 
 # --- label_search_term (live form from Task 0) ---

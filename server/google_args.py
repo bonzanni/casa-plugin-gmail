@@ -1,5 +1,6 @@
 """Google's per-argument descriptions for the tools named after Google's
-Gmail MCP tools, and the shape of a draft attachment.
+Gmail MCP tools, the shape of a draft attachment, and the shapes of
+create_filter's criteria and action.
 
 Generated from Google's tools/list (captured 2026-12-06); whitespace
 normalised. Edits: messageFormat states this plugin's default
@@ -10,7 +11,7 @@ send_message's `draftId`; reply's `replyAll`), mark `to` (and send_message's
 `subject`) Required as the plugin requires them, and reply's `to` and `cc`
 say the reply goes to exactly those recipients.
 """
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 from typing_extensions import Required, TypedDict
@@ -22,6 +23,28 @@ class Attachment(TypedDict, total=False):
     filename: Annotated[str, Field(description='Optional. The name of the file to be attached, e.g. "invoice.pdf". Email clients show this name to recipients for both regular and inline attachments. If not provided, the attachment may be received with no name.')]
     mimeType: Annotated[str, Field(description='Optional. The field representing a content or media type must use IANA MIME type, https://www.iana.org/assignments/media-types/media-types.xhtml. If not provided, defaults to "application/octet-stream".')]
     inline: Annotated[bool, Field(description='Optional. If `true`, this attachment is handled as inline. An inline attachment is content, such as an image, that is displayed within the body of an HTML email instead of being listed as a separate file for download. To display an inline attachment, add an `img` element to `htmlBody` whose `src` is `cid:attN`, where N is the attachment\'s zero-based position in `attachments`, counting all attachments. For example, if `attachments` contains a PDF followed by an inline PNG, set `src="cid:att1"` on the PNG\'s `img` element. Don\'t reference inline attachments by `filename`. Other images in `htmlBody` are removed. If `false` or absent, defaults to `false`, and it\'s treated as a regular attachment.')]
+
+
+# create_filter's criteria and action, as Google defines them. FilterCriteria
+# is built with the functional form because `from` is a Python keyword.
+FilterCriteria = TypedDict("FilterCriteria", {
+    'from': Annotated[str, Field(description='Optional. The sender\'s display name or email address. Combining a display name with a bracketed email address (the RFC 5322 "Name" plus angle-bracketed address format) is NOT supported by this tool.')],
+    'to': Annotated[str, Field(description='Optional. The recipient\'s display name or email address. Combining a display name with a bracketed email address (the RFC 5322 "Name" plus angle-bracketed address format) is NOT supported by this tool.')],
+    'subject': Annotated[str, Field(description="Optional. Case-insensitive phrase found in the message's subject.")],
+    'query': Annotated[str, Field(description='Optional. A Gmail search query, in the same syntax as the Gmail search box, that messages must match. Use it only for conditions that the other criteria cannot express, such as boolean `AND` across words (e.g. `hello world` or `hello AND world`), multi-sender or multi-recipient `OR` matching (e.g. `from:(a@example.com OR b@example.com)`), search operators like `filename:`, `list:`, `deliveredto:`, `rfc822msgid:`, `category:`, or `-from:`, exact phrases in double quotes, or cross-field `OR` expressions (e.g. `from:a@example.com OR subject:hello`). For plain keywords that are OR-matched, use `containWords` instead. Mutually exclusive with `containWords` and `doesNotContainWords` (cannot be set together with either field). Can be combined with the other criteria fields (`from`, `to`, `subject`, `hasAttachment`, `size`, and `sizeComparison`), in which case all specified criteria are combined using AND.')],
+    'containWords': Annotated[list[str], Field(description='Optional. Words that the message must contain. Cannot be set when `query` is set.')],
+    'doesNotContainWords': Annotated[list[str], Field(description='Optional. Words that the message must not contain. Cannot be set when `query` is set.')],
+    'hasAttachment': Annotated[bool, Field(description='Optional. Whether the message has any attachment.')],
+    'size': Annotated[int, Field(description='Optional. The size of the entire RFC822 message in bytes. Must be specified together with `sizeComparison`.')],
+    'sizeComparison': Annotated[Literal["SIZE_COMPARISON_UNSPECIFIED", "SMALLER", "LARGER"], Field(description='Optional. How the message size in bytes should be in relation to the `size` field. Must be specified together with `size`.')],
+}, total=False)
+FilterCriteria.__doc__ = 'Matching criteria for the filter.'
+
+
+class FilterAction(TypedDict, total=False):
+    """A set of actions to perform on a message."""
+    addLabelIds: Annotated[list[str], Field(description="List of label IDs to add to the message (e.g. user label IDs or system labels such as 'STARRED'). Use label IDs, not label names. A filter can add at most one user label and one CATEGORY_* label; use separate filters for more labels.")]
+    removeLabelIds: Annotated[list[str], Field(description="List of labels to remove from the message (e.g. 'INBOX' to auto-archive / skip the inbox).")]
 
 
 # tool -> argument -> Google's description
@@ -409,6 +432,10 @@ ARGUMENTS: dict[str, dict[str, str]] = {
     'unmark_thread_spam': {
         'threadId':
             'Required. The ID of the thread to unmark as Spam.',
+    },
+    'create_filter': {
+        'criteria': 'Required. The criteria for matching messages.',
+        'action': 'Required. The action to perform on matching messages.',
     },
     'send_message': {
         'bcc':
