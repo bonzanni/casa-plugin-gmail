@@ -1,6 +1,6 @@
 {
   "name": "gmail",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Gmail integration for the agent — read, search, send, manage the user's inbox via per-user OAuth 2.0. Consent completes through casa's authorization-callback endpoint; the refresh token is persisted in plugin data.",
   "author": {"name": "Nicola Bonzanni", "url": "https://github.com/bonzanni"},
   "homepage": "https://github.com/bonzanni/casa-plugin-gmail",
@@ -68,7 +68,7 @@
       {"name": "erase_gmail_data", "summary": "Deletes the sent log and saved attachments; keeps the Gmail sign-in, so a reinstall stays connected."},
       {"name": "create_filter", "summary": "Create a Gmail filter (see the criteria)"},
       {"name": "delete_filter", "summary": "Delete the Gmail filter: {description}"},
-      {"name": "delete_label", "summary": "Delete the Gmail label \"{label}\" (mail stays, the label comes off every message)"},
+      {"name": "delete_label", "summary": "Delete the Gmail label \"{name}\" (mail stays, the label comes off every message)"},
       {"name": "allow_reading", "summary": "Let the assistant read an email from an outside sender ({tool})"},
       {"name": "allow_reading_always", "summary": "Let the assistant read mail from outside senders with {tool} for about 90 days (Google keeps this permission; it is not shown in Casa)"}
     ],

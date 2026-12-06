@@ -1091,10 +1091,10 @@ def unmark_thread_spam(threadId: str) -> str:
 # ── Labels the Gmail API keeps ────────────────────────────────────────────
 
 @_tool
-def delete_label(label: str) -> str:
-    """Delete a user label (name or ID). The mail is kept, but the label comes off every message, which cannot be undone in bulk. Protected: requires the user's tap-approval."""
+def delete_label(name: str) -> str:
+    """Delete a user label, given its name as list_labels shows it (not its ID: the user's approval card shows this name). The mail is kept, but the label comes off every message, which cannot be undone in bulk. Protected: requires the user's tap-approval."""
     _require_auth()
-    return _ok(_client.delete_label(label))
+    return _ok(_client.delete_label(name))
 
 
 # ── Filters ────────────────────────────────────────────────────────────────

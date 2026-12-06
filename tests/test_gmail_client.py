@@ -1742,3 +1742,21 @@ def test_reply_to_a_from_with_a_comment_reaches_exactly_the_sender(attachments, 
     assert _recipients(raw, "To") == [pair]
     assert _recipients(raw, "Cc") == [("", "acct@b.com")]
     assert b"(" not in _unfolded_header(raw, "To")
+
+
+# --- 0.17.1: delete_label takes the name, so the approval card shows it ---
+
+def test_delete_label_by_name_deletes_that_label():
+    client = make_client()
+    set_labels(client)
+    out = client.delete_label("news")
+    assert out == {"deleted": True, "name": "News"}
+    _labels_api(client).delete.assert_called_once_with(userId="me", id="Label_1")
+
+
+def test_delete_label_refuses_an_id_and_says_to_pass_the_name():
+    client = make_client()
+    set_labels(client)
+    with pytest.raises(ValueError, match="label's name"):
+        client.delete_label("Label_1")
+    _labels_api(client).delete.assert_not_called()

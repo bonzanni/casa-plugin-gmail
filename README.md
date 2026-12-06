@@ -237,7 +237,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `list_drafts` | List drafts, optionally filtered with Gmail search syntax |
 | `create_draft` | Create a draft (or a reply draft) for the user to review and send in Gmail |
 | `update_draft` | Change a draft; fields left out keep their value, attachments are replaced |
-| `delete_label` ⚠️ | Delete a user label; the mail stays, the label comes off every message (requires the user's approval) |
+| `delete_label` ⚠️ | Delete a user label by its name (the approval card shows it); the mail stays, the label comes off every message (requires the user's approval) |
 | `list_filters` | List Gmail filters, each with a one-line description and Gmail's full criteria and action |
 | `create_filter` ⚠️ | Create a filter for future mail with Google's criteria (from, to, subject, words, a Gmail search, attachment, size): add labels (a label named by `label_name` is created if missing), star, skip the inbox and/or mark read; optionally apply the same to matching mail already there. It cannot trash, mark spam or forward. An identical filter is not created twice (requires the user's approval) |
 | `delete_filter` ⚠️ | Delete a filter; the description from `list_filters` must match it, or nothing is deleted (requires the user's approval) |

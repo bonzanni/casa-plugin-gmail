@@ -149,7 +149,7 @@ Use these tools when the user asks to check, search, or read email; send or repl
 - One filter per sender or pattern keeps them easy to remove later.
 - `bulk_manage` changes at most `max_messages` per call; while `more_remaining` is true, call it again with the same arguments.
 - `delete_filter` needs the filter's `description` exactly as `list_filters` returned it.
-- `create_label` names nest with `/` (`Receipts/2026`); the other label tools take the label's ID from `list_labels`, while `delete_label` and `bulk_manage` take a name or an ID. `create_filter` may name a label with `label_name` and creates it if missing.
+- `create_label` names nest with `/` (`Receipts/2026`); the other label tools take the label's ID from `list_labels`, `delete_label` takes the label's name (its approval card shows it), and `bulk_manage` takes a name or an ID. `create_filter` may name a label with `label_name` and creates it if missing.
 
 ### Rate Limit Handling
 

@@ -328,7 +328,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.17.0"
+    assert manifest["version"] == "0.17.1"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -1673,7 +1673,7 @@ def test_new_protected_summaries_are_the_designed_sentences():
     summaries = {e["name"]: e.get("summary") for e in _manifest()["casa"]["protectedTools"]}
     assert summaries["create_filter"] == "Create a Gmail filter (see the criteria)"
     assert summaries["delete_filter"] == "Delete the Gmail filter: {description}"
-    assert summaries["delete_label"] == ('Delete the Gmail label "{label}" (mail stays, '
+    assert summaries["delete_label"] == ('Delete the Gmail label "{name}" (mail stays, '
                                          'the label comes off every message)')
     assert summaries["allow_reading"] == (
         "Let the assistant read an email from an outside sender ({tool})")

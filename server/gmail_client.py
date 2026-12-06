@@ -598,14 +598,18 @@ class GmailClient:
     def list_labels(self) -> list[dict]:
         return [_label_view(l) for l in self._raw_labels()]
 
-    def resolve_label(self, label: str, labels: list[dict] | None = None) -> dict:
-        """A label by ID, else by exact name, else by name ignoring case."""
+    def resolve_label(self, label: str, labels: list[dict] | None = None,
+                      by_id: bool = True) -> dict:
+        """A label by ID (unless `by_id` is False), else by exact name, else by
+        name ignoring case."""
         if not label or not label.strip():
             raise ValueError("A label name or ID is required.")
         labels = self._raw_labels() if labels is None else labels
-        for test in (lambda l: l["id"] == label,
-                     lambda l: l["name"] == label,
-                     lambda l: l["name"].casefold() == label.casefold()):
+        tests = [lambda l: l["name"] == label,
+                 lambda l: l["name"].casefold() == label.casefold()]
+        if by_id:
+            tests.insert(0, lambda l: l["id"] == label)
+        for test in tests:
             hits = [l for l in labels if test(l)]
             if len(hits) == 1:
                 return _label_view(hits[0])
@@ -661,17 +665,26 @@ class GmailClient:
             raise _label_error(exc, label)
         return _label_view(updated)
 
-    def delete_label(self, label: str) -> dict:
+    def delete_label(self, name: str) -> dict:
+        """Deletes by name only, so the approval card names the label the user
+        knows rather than an ID."""
+        _refuse_system_label(name)
+        labels = self._raw_labels()
         try:
-            target = self._user_label(label)
+            target = self.resolve_label(name, labels, by_id=False)
         except LabelNotFound:
+            if any(l["id"] == name for l in labels):
+                raise ValueError(f"'{name}' is a label ID; delete_label takes the label's "
+                                 "name, as list_labels shows it, so the approval names it.")
             return {"deleted": False, "reason": "not found (already deleted?)"}
+        if target["type"] == "system":
+            raise ValueError(f"Label {target['name']} is a system label and cannot be changed by this plugin.")
         try:
             self._service.users().labels().delete(userId="me", id=target["id"]).execute()
         except HttpError as exc:
             if exc.resp.status == 404:
                 return {"deleted": False, "reason": "not found (already deleted?)"}
-            raise _label_error(exc, label)
+            raise _label_error(exc, name)
         return {"deleted": True, "name": target["name"]}
 
     def _user_label(self, label: str) -> dict:
