@@ -10,6 +10,14 @@ from unittest.mock import MagicMock, patch
 
 GOOGLE_URL = "https://accounts.google.com/o?state=s"
 _REF_RE = re.compile(r"^casa-cap-[0-9a-f]{32}$")
+# Every permission the plugin asks for, as a credential granted since Task 2
+# records them. A credential without it is a pre-migration (legacy) grant.
+FULL_GRANT = (
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+)
 
 
 class _Broker:
@@ -820,7 +828,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     mock_auth.subject_email = "user@example.com"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
     _spool(monkeypatch)
@@ -851,7 +859,7 @@ def _connected_auth(monkeypatch, probe_error=None):
     mock_auth.subject_email = "user@example.com"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
     monkeypatch.setattr(server, "_auth", mock_auth)
@@ -882,6 +890,227 @@ def test_setup_gmail_mints_a_recovery_link_when_the_stored_token_is_revoked(monk
     assert "invalid_grant" in result["instructions"]
     # Never destroy a credential here — reaping is load_active's job.
     mock_auth.store.remove_active.assert_not_called()
+
+
+# ── Re-consent: a grant from before gmail.compose was requested ──────────
+
+def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
+    """A credential stored before the plugin asked for gmail.compose records no
+    scopes. It still refreshes, so the REST tools keep working on it, but the
+    new permission has to be granted once: setup_gmail hands over a re-consent
+    link and leaves the working credential exactly where it is."""
+    import server
+    from token_store import Credential
+
+    legacy = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
+                        account="user@example.com")
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.store.load_active.return_value = legacy
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    calls = []
+    monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert len(calls) == 1, "a legacy grant produced no re-consent link"
+    _assert_handed_over(result)
+    assert result["redirect_uri"].endswith("/callback/plg-gmail--oauth")
+    assert result["missing_permissions"] == [
+        "gmail.modify", "gmail.compose", "gmail.send", "gmail.settings.basic"]
+    assert mock_auth.probe_refresh.call_count == 1
+    # The working credential is untouched: not removed, not replaced, and the
+    # runtime already in service is left alone.
+    mock_auth.store.remove_active.assert_not_called()
+    mock_auth.store.write_active.assert_not_called()
+    mock_auth.activate.assert_not_called()
+
+
+def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
+    import server
+    from token_store import Credential
+
+    partial = tuple(s for s in FULL_GRANT if not s.endswith("gmail.compose"))
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com", scopes=partial)
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert result["missing_permissions"] == ["gmail.compose"]
+    assert "gmail.compose" in result["instructions"]
+
+
+def test_setup_with_full_grant_is_already_connected(monkeypatch):
+    import server
+
+    _connected_auth(monkeypatch)                    # FULL_GRANT, probe live
+    _spool(monkeypatch)
+
+    def must_not_mint(auth, cb):
+        raise AssertionError("a full grant minted a re-consent link")
+    monkeypatch.setattr(server, "_flow_start", must_not_mint)
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "already_connected"
+    assert result["auth_url"] is None
+    assert "missing_permissions" not in result
+
+
+def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
+    """The re-consent link is issued once: while it is outstanding a
+    re-dispatch reports it instead of minting a second live sign-in."""
+    import server
+    from token_store import Credential
+
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com")
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch, pending=[time.time() - 60])
+
+    def must_not_mint(auth, cb):
+        raise AssertionError("minted a second re-consent link")
+    monkeypatch.setattr(server, "_flow_start", must_not_mint)
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "already_pending"
+    assert result["auth_url"] is None
+
+
+def test_refresh_invalid_scope_issues_link(monkeypatch):
+    """`invalid_scope` at refresh is a grant short of a permission, not a
+    rejected client: a re-consent fixes it, so a link is issued — unlike
+    `configuration_error`, which must not mint."""
+    import server
+    from auth import RefreshScopeError
+
+    mock_auth = _connected_auth(
+        monkeypatch, RefreshScopeError("invalid_scope: Bad Request"))
+    _spool(monkeypatch)
+    calls = []
+    monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert len(calls) == 1
+    _assert_handed_over(result)
+    assert result["missing_permissions"]
+    assert "redirect_uri" in result
+    mock_auth.store.remove_active.assert_not_called()
+
+
+def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
+    import server
+    from token_store import Credential
+
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com")
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+    broker.refuse = "deposit_refused"
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "link_not_handed_over"
+    assert result["auth_url"] is None
+    assert "gmail.compose" in result["instructions"]
+
+
+def test_rest_tools_work_on_old_grant(monkeypatch, tmp_path):
+    """A v2 credential file, as every install before this release has it, on
+    the real store, the real GmailAuth and real google-auth Credentials. Only
+    the wire is replaced: the token endpoint and Gmail's REST endpoint.
+
+    The refresh must carry no `scope` parameter (asking for the new scope on
+    an old grant fails `invalid_scope`), and list_send_as must reach Gmail's
+    REST API with the access token that refresh returned."""
+    import server
+    import auth_flow
+    import httplib2
+    from auth import GmailAuth
+    from google.auth.transport import requests as ga_requests
+
+    for key, val in {"GMAIL_CLIENT_ID": "client-id",
+                     "GMAIL_CLIENT_SECRET": "client-secret",
+                     "GMAIL_USER_EMAIL": "user@example.com"}.items():
+        monkeypatch.setenv(key, val)
+    (tmp_path / "oauth_token.json").write_text(json.dumps({
+        "v": 2, "refresh_token": "rt-v2", "flow": "a" * 64,
+        "generation": 5.0, "account": "user@example.com",
+        "committed_ts": 1.0}))
+
+    auth = GmailAuth(str(tmp_path))
+    auth.read_env()
+    auth.on_activate = server._rebuild_runtime
+    monkeypatch.setattr(server, "_auth", auth)
+    monkeypatch.setattr(server, "PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setattr(server, "_authenticated", False)
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_att", None)
+    monkeypatch.setattr(server, "_log", None)
+    monkeypatch.setattr(server, "AttachmentManager", MagicMock())
+    monkeypatch.setattr(server, "SentLog", MagicMock())
+    monkeypatch.setattr(server, "_flow_recover", auth_flow.recover)
+    monkeypatch.setattr(server, "_cb", MagicMock())
+
+    token_requests = []
+
+    class _TokenResponse:
+        status = 200
+        headers = {"content-type": "application/json"}
+        data = json.dumps({"access_token": "at-legacy", "expires_in": 3600,
+                           "token_type": "Bearer"}).encode()
+
+    def token_endpoint(self, url, method="GET", body=None, headers=None, **kw):
+        token_requests.append(body if isinstance(body, str) else body.decode())
+        return _TokenResponse()
+    monkeypatch.setattr(ga_requests.Request, "__call__", token_endpoint)
+
+    rest_requests = []
+
+    def gmail_rest(self, uri, method="GET", body=None, headers=None, **kw):
+        rest_requests.append((uri, dict(headers or {})))
+        payload = {"sendAs": [{"sendAsEmail": "user@example.com",
+                               "isPrimary": True,
+                               "verificationStatus": "accepted"}]}
+        return (httplib2.Response({"status": "200",
+                                   "content-type": "application/json"}),
+                json.dumps(payload).encode())
+    monkeypatch.setattr(httplib2.Http, "request", gmail_rest)
+
+    aliases = json.loads(server.list_send_as())
+
+    assert token_requests, "the stored credential was never refreshed"
+    assert all("scope" not in body for body in token_requests), \
+        "an old grant was refreshed asking for scopes it does not carry"
+    assert len(rest_requests) == 1
+    uri, headers = rest_requests[0]
+    assert "/gmail/v1/users/me/settings/sendAs" in uri
+    assert headers.get("authorization") == "Bearer at-legacy"
+    assert aliases and aliases[0]["send_as_email"] == "user@example.com"
+    assert auth.active_scopes == ()
 
 
 def test_setup_gmail_does_not_mint_on_a_transient_refresh_failure(monkeypatch):
@@ -1033,7 +1262,7 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     from token_store import Credential
 
     cred = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
-                      account="user@example.com")
+                      account="user@example.com", scopes=FULL_GRANT)
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
     mock_auth.store.load_active.return_value = cred
@@ -1212,7 +1441,7 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
     mock_auth.subject_email = "user@example.com"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
     _spool(monkeypatch)

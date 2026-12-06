@@ -71,6 +71,11 @@ received" wording above. Its other results have `auth_url` `null` and are not li
 - `status` of `reauthorization_needed` → the stored connection was found revoked, and the
   link handed to casa reconnects Gmail; treat it as a real link, with the delivery wording
   above.
+- `status` of `permissions_update_needed` → Gmail is connected and keeps working, but its
+  authorization predates a permission the plugin now needs (named in
+  `missing_permissions`). The link handed to casa adds it, once; treat it as a real link
+  with the delivery wording above, and ask the user to leave every permission ticked. Do
+  not call the connection broken or revoked.
 - `status` of `link_not_handed_over` → a link was made but casa did not accept it, so
   none reached the user. Relay the `instructions` — they name the code and say how long
   until `setup_gmail` can make a fresh one — and do not describe a link as sent.

@@ -14,7 +14,8 @@ import zipfile
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from auth import GmailAuth, RefreshConfigError, RefreshRetryable, RefreshTerminal
+from auth import (GmailAuth, RefreshConfigError, RefreshRetryable,
+                  RefreshScopeError, RefreshTerminal, SCOPES, missing_scopes)
 from gmail_client import GmailClient
 from attachments import AttachmentManager
 from sent_log import SentLog
@@ -310,7 +311,11 @@ def _bring_into_service(cred) -> str | None:
 
 def _stored_credential_failure(cred) -> tuple[str, str] | None:
     """None when the stored credential still refreshes, else (kind, detail)
-    with kind in {"terminal", "retryable", "configuration"}.
+    with kind in {"terminal", "retryable", "configuration", "scope"}.
+
+    "scope" (`invalid_scope`) is the grant lacking a permission the refresh
+    asked for. The grant is not dead and the client is fine, so unlike
+    "configuration" a re-consent does fix it.
 
     "configuration" is not a dead credential and must not be treated as one:
     the token endpoint refused the CLIENT (a rotated `GMAIL_CLIENT_SECRET`
@@ -337,6 +342,8 @@ def _stored_credential_failure(cred) -> tuple[str, str] | None:
         return "terminal", str(exc)
     except RefreshRetryable as exc:
         return "retryable", str(exc)
+    except RefreshScopeError as exc:            # before its base class
+        return "scope", str(exc)
     except RefreshConfigError as exc:
         return "configuration", str(exc)
     except Exception as exc:
@@ -345,6 +352,11 @@ def _stored_credential_failure(cred) -> tuple[str, str] | None:
         # re-authorization they probably do not need.
         return "retryable", str(exc)
     return None
+
+
+def _permission_names(scopes) -> list[str]:
+    """Short names (`gmail.compose`), as the partial-consent message uses."""
+    return [scope.rsplit("/", 1)[-1] for scope in scopes]
 
 
 # Casa's own pending-state lifetime, read from callback_spool.py
@@ -459,6 +471,11 @@ def setup_gmail() -> str:
             ),
         })
     dead_credential = None
+    # Set when the stored grant works but lacks a permission the plugin now
+    # asks for (a grant from before gmail.compose was requested): the REST
+    # tools keep working on it, and one re-consent link is issued below.
+    missing_permissions = None
+    failure = None
     stored = _stored_credential()
     if stored is not None:
         failure = _stored_credential_failure(stored)
@@ -480,19 +497,26 @@ def setup_gmail() -> str:
                         "restart the plugin, once that is resolved."
                     ),
                 })
-            return _no_link(**{
-                "status": "already_connected",
-                "account": stored.account,
-                "instructions": (
-                    f"Gmail is already connected as {stored.account} — "
-                    "nothing to do. This is not a new authorization; do not "
-                    "report it as one. An update, reload or restart does not "
-                    "change this authorization: the credential is kept in the "
-                    "plugin's data directory, not in the plugin artifact. If "
-                    "something reported that the integration would not be "
-                    "live until setup ran, this result is the answer to it."
-                ),
-            })
+            missing = missing_scopes(stored.scopes)
+            if not missing:
+                return _no_link(**{
+                    "status": "already_connected",
+                    "account": stored.account,
+                    "instructions": (
+                        f"Gmail is already connected as {stored.account} — "
+                        "nothing to do. This is not a new authorization; do not "
+                        "report it as one. An update, reload or restart does not "
+                        "change this authorization: the credential is kept in the "
+                        "plugin's data directory, not in the plugin artifact. If "
+                        "something reported that the integration would not be "
+                        "live until setup ran, this result is the answer to it."
+                    ),
+                })
+            # Live, but granted before the plugin asked for every permission
+            # it now needs. The REST tools keep working on it; fall through
+            # and issue one re-consent link. The credential is not touched.
+            missing_permissions = _permission_names(missing)
+    if failure is not None:
         kind, detail = failure
         if kind == "retryable":
             # Transient: the credential is presumed good and is untouched.
@@ -533,10 +557,17 @@ def setup_gmail() -> str:
                     "the corrected values."
                 ),
             })
-        # Terminal (revoked / invalid_grant): the connection is genuinely
-        # broken, so fall through and mint a recovery link. The credential is
-        # deliberately NOT removed here.
-        dead_credential = detail
+        if kind == "scope":
+            # Google refused a scope this grant does not carry: a re-consent
+            # fixes that. What it lacks is read from the recorded grant (all
+            # of them if it records every one: Google did not say which).
+            missing_permissions = _permission_names(
+                missing_scopes(stored.scopes) or SCOPES)
+        else:
+            # Terminal (revoked / invalid_grant): the connection is genuinely
+            # broken, so fall through and mint a recovery link. The credential
+            # is deliberately NOT removed here.
+            dead_credential = detail
 
     try:
         if _outstanding_authorization():
@@ -583,9 +614,23 @@ def setup_gmail() -> str:
                 "that." + (
                     f" The stored Gmail connection is no longer valid "
                     f"({dead_credential}), so it does need authorizing again."
-                    if dead_credential is not None else "")),
+                    if dead_credential is not None else "") + (
+                    " Gmail still works on the current authorization; the new "
+                    "one adds permissions it lacks ("
+                    f"{', '.join(missing_permissions)})."
+                    if missing_permissions else "")),
         )
     result[AUTH_SLOT] = reference
+    if missing_permissions is not None:
+        result["status"] = "permissions_update_needed"
+        result["missing_permissions"] = missing_permissions
+        result["instructions"] = (
+            "Gmail is connected and keeps working, but it needs a permission "
+            f"this authorization does not include "
+            f"({', '.join(missing_permissions)}). The link handed to Casa asks "
+            "for it once; the user should open it and leave every permission "
+            f"ticked. {result['instructions']}"
+        )
     if dead_credential is not None:
         result["status"] = "reauthorization_needed"
         result["instructions"] = (

@@ -264,6 +264,15 @@ def test_skill_tells_the_agent_already_connected_is_not_a_new_authorization():
     assert "do not report it as a new authorization" in text
 
 
+def test_skill_says_a_permissions_update_keeps_gmail_working():
+    """`permissions_update_needed` is a real link, but nothing is broken: the
+    agent must not report the connection as lost."""
+    text = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "`permissions_update_needed`" in text
+    assert "`missing_permissions`" in text
+    assert "keeps working" in text
+
+
 # ── Google refuses OAuth in an embedded (in-app) browser ──────────────────
 #
 # Confirmed by a controlled bisect on the operator's phone: same device, same
