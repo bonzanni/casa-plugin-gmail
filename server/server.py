@@ -1,4 +1,6 @@
 import contextlib
+import functools
+import inspect
 import io
 import json
 import os
@@ -9,7 +11,8 @@ import tempfile
 import time
 import zipfile
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from auth import GmailAuth, RefreshConfigError, RefreshRetryable, RefreshTerminal
 from gmail_client import GmailClient
@@ -27,7 +30,46 @@ PLUGIN_DATA = os.environ.get("CLAUDE_PLUGIN_DATA", "/tmp/gmail-plugin-data")
 PLUGIN_ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or str(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-mcp = FastMCP("gmail")
+mcp = MCPServer("gmail")
+
+
+def _tool(fn):
+    """Serve `fn` as an MCP tool and return it unchanged.
+
+    mcp 2.x would run a sync tool on a worker thread. The shared Gmail service
+    (httplib2, one connection) and the sent log's check -> send -> record
+    assume one call at a time, as mcp 1.3.0 gave them, so `fn` runs here
+    directly on the event-loop thread: a second call starts only after the
+    first returns.
+
+    2.x also shows the agent only "Error executing tool <name>" for any
+    exception that is not a ToolError. Every failure keeps its text, as in
+    1.3.0: the plugin's own errors carry the way out (setup_gmail,
+    gmail_auth_collect, try again later, overwrite=True), and a refresh,
+    transport or file error says what went wrong. So each is raised as the
+    SDK's ToolError, whose text reaches the agent.
+
+    The SDK hands the call's Context to a parameter annotated Context, here
+    `ctx` (added to the served signature, never shown in the tool's schema);
+    casa_broker reads the call's id from it while `fn` runs.
+
+    Output stays unstructured, the text-only result Casa has always read.
+    """
+    @functools.wraps(fn)
+    async def call(ctx: Context, **kwargs):
+        with casa_broker.serving(ctx):
+            try:
+                return fn(**kwargs)
+            except Exception as exc:
+                raise ToolError(str(exc) or type(exc).__name__) from exc
+
+    signature = inspect.signature(fn)
+    call.__signature__ = signature.replace(parameters=[
+        *signature.parameters.values(),
+        inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)])
+    call.__annotations__ = {**fn.__annotations__, "ctx": Context}
+    mcp.tool(structured_output=False)(call)
+    return fn
 
 _auth = GmailAuth(PLUGIN_DATA)
 _client: GmailClient | None = None
@@ -363,7 +405,7 @@ def _outstanding_authorization(now: float | None = None) -> bool:
     return False
 
 
-@mcp.tool()
+@_tool
 def setup_gmail() -> str:
     """Connect Gmail: hands an authorization link to Casa, which posts it in the user's chat (the result carries only Casa's reference, in auth_url), or reports why no link was needed, with auth_url null. Takes no arguments and is safe to run repeatedly."""
     # Casa auto-runs this once the plugin's trigger-consent episode settles with
@@ -554,7 +596,7 @@ def setup_gmail() -> str:
     return _ok(result)
 
 
-@mcp.tool()
+@_tool
 def gmail_auth_collect() -> str:
     """Collect any waiting Gmail authorization result and finish setup. Call this when casa reports an authorization result is waiting. Safe to call repeatedly."""
     # No rebuild here: activate() ran _rebuild_runtime before the flow was
@@ -568,21 +610,21 @@ def gmail_auth_collect() -> str:
 
 # ── Search / Read ──────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def search_emails(query: str, max_results: int = 20) -> str:
     """Search Gmail inbox using Gmail query syntax. Returns list of matching emails."""
     _require_auth()
     return _ok(_client.search_emails(query, max_results))
 
 
-@mcp.tool()
+@_tool
 def get_email(message_id: str) -> str:
     """Get full email content including headers, body, html, links, and attachment list. body is the plain-text part; html is the HTML part as sent, present when the mail has both. Plain parts are often a stub, a summary or a template placeholder, so read html when there is one and it may say more. Mail with no plain text has its HTML as body. links is the list of {text, href} pairs from the HTML part — use href when asked to act on a link (sign-in, confirmation, unsubscribe); the plain-text body often omits the target URL."""
     _require_auth()
     return _ok(_client.get_email(message_id))
 
 
-@mcp.tool()
+@_tool
 def get_thread(thread_id: str, max_messages: int = 20, include_html: bool = False) -> str:
     """Get all messages in an email thread (oldest first). Includes truncated/total_messages fields; each message carries a links list of {text, href} pairs from its HTML part. Each body is the plain-text part, or the HTML when a message has no plain text. If a body looks like a stub or placeholder, read that message with get_email; include_html=true adds every message's HTML, which can be very large."""
     _require_auth()
@@ -591,14 +633,14 @@ def get_thread(thread_id: str, max_messages: int = 20, include_html: bool = Fals
 
 # ── Manage ─────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def manage_email(message_id: str, action: str, label: str = "") -> str:
     """Manage an email. action: archive|trash|mark_read|mark_unread|add_label|remove_label. label (a label name or ID) required for add/remove_label."""
     _require_auth()
     return _ok(_client.manage_email(message_id, action, label))
 
 
-@mcp.tool()
+@_tool
 def bulk_manage(query: str, action: str, label: str = "", max_messages: int = 500) -> str:
     """Apply one action to every email matching a Gmail search. action: archive|trash|mark_read|mark_unread|add_label|remove_label; label (name or ID) for add/remove_label. Only mail that still needs the change is selected, so calling again continues where a capped run stopped: when more_remaining is true, call again with the same arguments. processed counts messages Gmail accepted the change for. Trashed mail stays in Trash for 30 days. max_messages defaults to 500, at most 5000. The query is required (use in:inbox for the whole inbox)."""
     _require_auth()
@@ -607,28 +649,28 @@ def bulk_manage(query: str, action: str, label: str = "", max_messages: int = 50
 
 # ── Labels ─────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def list_labels() -> str:
     """List the mailbox's labels: id, name, type (user or system) and colour. Nested labels have names like 'Receipts/2026'."""
     _require_auth()
     return _ok(_client.list_labels())
 
 
-@mcp.tool()
+@_tool
 def create_label(name: str, background_color: str = "", text_color: str = "") -> str:
     """Create a label (nest it with '/', e.g. 'Receipts/2026'). If one with that name already exists it is returned with created=false. Colours are optional and must be pairs from Gmail's label palette (hex like '#fb4c2f')."""
     _require_auth()
     return _ok(_client.create_label(name, background_color, text_color))
 
 
-@mcp.tool()
+@_tool
 def update_label(label: str, new_name: str = "", background_color: str = "", text_color: str = "") -> str:
     """Rename or recolour a user label. label is its name or ID. Colours come as a pair from Gmail's label palette."""
     _require_auth()
     return _ok(_client.update_label(label, new_name, background_color, text_color))
 
 
-@mcp.tool()
+@_tool
 def delete_label(label: str) -> str:
     """Delete a user label (name or ID). The mail is kept, but the label comes off every message, which cannot be undone in bulk. Protected: requires the user's tap-approval."""
     _require_auth()
@@ -637,14 +679,14 @@ def delete_label(label: str) -> str:
 
 # ── Filters ────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def list_filters() -> str:
     """List Gmail filters. Each has an id, a one-line description of what it matches and does, and Gmail's full criteria and action. Check here before creating a filter; pass a filter's id and description to delete_filter."""
     _require_auth()
     return _ok(_client.list_filters())
 
 
-@mcp.tool()
+@_tool
 def create_filter(query: str, label: str = "", skip_inbox: bool = False, mark_read: bool = False,
                   star: bool = False, apply_to_existing: bool = False) -> str:
     """Create a Gmail filter that acts on ALL FUTURE mail matching query (Gmail search syntax): add a label (created if missing), skip the inbox (archive), mark read, and/or star. It cannot trash or forward. Before calling, run search_emails with the same query and tell the user how much it matches and from whom — the approval prompt cannot show that. apply_to_existing=true also applies the same actions to matching mail already there (up to 5000; more_remaining says if more is left — run bulk_manage to continue). An identical filter is not created twice (created=false). Protected: requires the user's tap-approval."""
@@ -652,7 +694,7 @@ def create_filter(query: str, label: str = "", skip_inbox: bool = False, mark_re
     return _ok(_client.create_filter(query, label, skip_inbox, mark_read, star, apply_to_existing))
 
 
-@mcp.tool()
+@_tool
 def delete_filter(filter_id: str, description: str) -> str:
     """Delete a Gmail filter. description must be that filter's description exactly as list_filters returned it; if it does not match the filter, nothing is deleted. Protected: requires the user's tap-approval."""
     _require_auth()
@@ -661,7 +703,7 @@ def delete_filter(filter_id: str, description: str) -> str:
 
 # ── Attachments ────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def list_attachments(message_id: str) -> str:
     """List all attachments on an email (attachment_id, name, MIME type, size). Pass attachment_id to download_attachment."""
     _require_auth()
@@ -669,7 +711,7 @@ def list_attachments(message_id: str) -> str:
     return _ok(email["attachments"])
 
 
-@mcp.tool()
+@_tool
 def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10485760) -> str:
     """Download an email attachment into Casa's handoff folder and return its path, under the attachment's own filename. Other plugins can take the file from that path (e.g. to store an invoice), and send_email can attach it. To give the user the file in their chat, call send_attachment_to_chat instead. Kept 7 days. Files over 25 MB are refused whatever max_bytes says."""
     _require_auth()
@@ -696,7 +738,7 @@ def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10
     })
 
 
-@mcp.tool()
+@_tool
 def save_attachment(cached_path: str, destination: str, overwrite: bool = False) -> str:
     """Permanently save a downloaded attachment: cached_path is the path download_attachment returned. destination is a relative path under saved/."""
     _require_auth()
@@ -784,7 +826,7 @@ def _stage_in_outbox(data: bytes, ext: str) -> str:
     return path
 
 
-@mcp.tool()
+@_tool
 def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = "") -> str:
     """Send an email attachment to the user as a file in their chat; Casa posts it. This is the way to hand the user an attachment: Casa's send_media does not take the path download_attachment returns. attachment_id comes from list_attachments. PDFs, JPEG and PNG images, plain-text and zip files arrive as they are; any other type arrives inside a zip. At most 20 MB. caption: an optional single short line."""
     _require_auth()
@@ -816,7 +858,7 @@ def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = 
 
 # ── SendAs ─────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def list_send_as() -> str:
     """List available SendAs aliases for the configured Gmail account. Only aliases with verification_status='accepted' can be used as from_address."""
     _require_auth()
@@ -824,7 +866,7 @@ def list_send_as() -> str:
 
 # ── Compose / Send (protected) ─────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def send_email(
     to: str,
     subject: str,
@@ -849,7 +891,7 @@ def send_email(
     return _ok({"message_id": msg_id, "already_sent": False})
 
 
-@mcp.tool()
+@_tool
 def reply_to_thread(
     thread_id: str,
     display_subject: str,
@@ -894,13 +936,13 @@ def _erase(keep_sign_in: bool) -> str:
     return _ok(result)
 
 
-@mcp.tool()
+@_tool
 def erase_gmail() -> str:
     """Erase everything this plugin holds: revokes Gmail's access at Google and deletes the stored sign-in, the sent log and saved attachments. Run by Casa at uninstall; takes no arguments."""
     return _erase(keep_sign_in=False)
 
 
-@mcp.tool()
+@_tool
 def erase_gmail_data() -> str:
     """Erase this plugin's data (sent log, saved attachments) but keep the Gmail sign-in, so a reinstall stays connected. Run by Casa at uninstall; takes no arguments."""
     return _erase(keep_sign_in=True)

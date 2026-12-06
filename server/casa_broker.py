@@ -41,11 +41,13 @@ server serving the call.
 """
 from __future__ import annotations
 
+import contextvars
 import http.client
 import json
 import os
 import re
 import socket
+from contextlib import contextmanager
 
 ENV_CLIENT = "CASA_BROKER_CLIENT"
 ENV_SOCKET = "CASA_BROKER_SOCKET"
@@ -84,17 +86,33 @@ class _UnixHTTP(http.client.HTTPConnection):
         self.sock = sock
 
 
+_serving: contextvars.ContextVar = contextvars.ContextVar("casa_broker_serving", default=None)
+
+
+@contextmanager
+def serving(ctx):
+    """Mark `ctx`, the `mcp` server's Context for the tool call being served,
+    as the call `call_id` reads from while the block runs. mcp 2.x hands a
+    tool its Context as an argument and keeps no request context of its own
+    to look up, so server's `_tool` wrapper enters this around every call."""
+    token = _serving.set(ctx)
+    try:
+        yield
+    finally:
+        _serving.reset(token)
+
+
 def call_id() -> str | None:
     """The id of the tool call this process is serving, or None.
 
-    Read from the request context the `mcp` server keeps for the call being
-    handled (a tool runs inside it), at the moment of asking. Only a non-empty
-    string of at most 128 characters is an id; anything else, no call being
-    served, or any failure to read it gives None."""
+    Read from the `_meta` of the request being served (see `serving`), at the
+    moment of asking. Only a non-empty string of at most 128 characters is an
+    id; anything else, no call being served, or any failure to read it gives
+    None."""
     try:
-        from mcp.server.lowlevel.server import request_ctx
-        meta = request_ctx.get().meta
-        value = (meta.model_extra or {}).get(CALL_ID_KEY) if meta else None
+        ctx = _serving.get()
+        meta = ctx.request_context.meta if ctx is not None else None
+        value = meta.get(CALL_ID_KEY) if meta else None
     except Exception:                            # noqa: BLE001 — no id, no harm
         return None
     if isinstance(value, str) and 0 < len(value) <= MAX_CALL_ID_CHARS:

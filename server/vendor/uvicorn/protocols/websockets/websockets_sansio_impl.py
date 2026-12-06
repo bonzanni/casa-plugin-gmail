@@ -1,20 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import logging
 import random
 import struct
-import sys
 from asyncio import TimerHandle
 from asyncio.transports import BaseTransport, Transport
 from http import HTTPStatus
-from typing import Any, Literal, cast
+from typing import Any, Literal, assert_never, cast
 from urllib.parse import unquote
 
+from websockets import __version__ as websockets_version
+from websockets.datastructures import Headers
 from websockets.exceptions import InvalidState
 from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
 from websockets.frames import Frame, Opcode
-from websockets.http11 import Request
+from websockets.http11 import Request, Response
 from websockets.server import ServerProtocol
 
 from uvicorn._types import (
@@ -34,10 +36,15 @@ from uvicorn.protocols.utils import (
 )
 from uvicorn.server import ServerState
 
-if sys.version_info >= (3, 11):  # pragma: no cover
-    from typing import assert_never
-else:  # pragma: no cover
-    from typing_extensions import assert_never
+
+def _get_status_phrase(status_code: int) -> str:
+    try:
+        return HTTPStatus(status_code).phrase
+    except ValueError:
+        return ""
+
+
+STATUS_PHRASES = {status_code: _get_status_phrase(status_code) for status_code in range(100, 600)}
 
 
 class WebSocketsSansIOProtocol(asyncio.Protocol):
@@ -75,6 +82,9 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.handshake_initiated = False
         self.handshake_complete = False
         self.close_sent = False
+        self.disconnected = False
+        self.close_timer: TimerHandle | None = None
+        self.close_timeout = 10.0
         self.initial_response: tuple[int, list[tuple[str, str]], bytes] | None = None
 
         extensions = []
@@ -124,7 +134,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.stop_keepalive()
-        code = 1005 if self.handshake_complete else 1006
+        code = 1005 if self.handshake_complete and self.initial_response is None else 1006
         self.queue.put_nowait({"type": "websocket.disconnect", "code": code})
         self.connections.remove(self)
 
@@ -133,15 +143,40 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             self.logger.log(TRACE_LOG_LEVEL, "%sWebSocket connection lost", prefix)
 
         self.handshake_complete = True
+        self.disconnected = True
+        # Unblock any send() awaiting writable: asyncio never calls resume_writing() on a
+        # transport that is lost while paused, and the buffer will never drain now.
+        self.writable.set()
+        if self.close_timer is not None:
+            self.close_timer.cancel()
+            self.close_timer = None
         if exc is None:
             self.transport.close()
 
     def eof_received(self) -> None:
         pass
 
+    def pause_writing(self) -> None:
+        """
+        Called by the transport when the write buffer exceeds the high water mark.
+        """
+        self.writable.clear()  # pragma: full coverage
+
+    def resume_writing(self) -> None:
+        """
+        Called by the transport when the write buffer drops below the low water mark.
+        """
+        self.writable.set()  # pragma: full coverage
+
     def shutdown(self) -> None:
         self.stop_keepalive()
-        if self.handshake_complete:
+        if self.close_sent:
+            if self.close_timer is not None:
+                self.close_timer.cancel()
+                self.close_timer = None
+            self.transport.close()
+            return
+        if self.handshake_complete and self.initial_response is None:
             self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
             self.conn.send_close(1012)
             output = self.conn.data_to_send()
@@ -154,6 +189,9 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.conn.receive_data(data)
         if self.conn.parser_exc is not None:  # pragma: no cover
             self.handle_parser_exception()
+            return
+        if self.conn.handshake_exc is not None and not self.handshake_initiated:
+            self.handle_handshake_exception()
             return
         self.handle_events()
 
@@ -192,10 +230,16 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             self.transport.close()
             return
 
-        headers = [
-            (key.encode("ascii"), value.encode("ascii", errors="surrogateescape"))
-            for key, value in event.headers.raw_items()
-        ]
+        # websockets 17.0 documents that non-ASCII header values are encoded
+        # with ISO-8859-1. Earlier versions didn't document the behavior but
+        # we can see in the code that it used surrogate escape encoding.
+        if websockets_version >= "17.0":
+            headers = [(key.encode("ascii"), value.encode("latin-1")) for key, value in event.headers.raw_items()]
+        else:  # pragma: no cover
+            headers = [
+                (key.encode("ascii"), value.encode("ascii", errors="surrogateescape"))
+                for key, value in event.headers.raw_items()
+            ]
         raw_path, _, query_string = event.path.partition("?")
         subprotocols: list[str] = []
         for header in event.headers.get_all("Sec-WebSocket-Protocol"):
@@ -241,6 +285,10 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
     def send_receive_event_to_app(self) -> None:
         data = self.frames[0] if len(self.frames) == 1 else b"".join(self.frames)
         self.frames = []
+        if self.close_sent:
+            # The app is past `websocket.close`: discard the message rather than queueing
+            # it, so reads stay active until the peer's close reply arrives.
+            return
         if self.curr_msg_data_type == "text":
             try:
                 self.queue.put_nowait({"type": "websocket.receive", "text": data.decode()})
@@ -321,7 +369,14 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.transport.close()
 
     def handle_close(self, event: Frame) -> None:
-        if not self.close_sent and not self.transport.is_closing():
+        if self.close_sent:
+            # The peer echoed our close frame: the closing handshake is complete.
+            if self.close_timer is not None:
+                self.close_timer.cancel()
+                self.close_timer = None
+                self.transport.close()
+            return
+        if not self.transport.is_closing():
             assert self.conn.close_rcvd is not None
             code = self.conn.close_rcvd.code
             reason = self.conn.close_rcvd.reason
@@ -342,6 +397,17 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.close_sent = True
         self.transport.close()
 
+    def handle_handshake_exception(self) -> None:
+        # websockets couldn't parse the handshake request. It queues a 414/431 for exceeded limits
+        # (websockets >= 17) and only an EOF otherwise, so we answer with a 400 in that case.
+        self.handshake_complete = True
+        self.close_sent = True
+        output = b"".join(self.conn.data_to_send())
+        if not output:
+            output = self.conn.reject(400, "Failed to open a WebSocket connection: invalid request.\n").serialize()
+        self.transport.write(output)
+        self.transport.close()
+
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
 
@@ -359,7 +425,8 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                 self.send_500_response()
             elif result is not None:
                 self.logger.error("ASGI callable should return None, but returned '%s'.", result)
-        self.transport.close()
+        if self.close_timer is None:
+            self.transport.close()
 
     def send_500_response(self) -> None:
         if self.initial_response or self.handshake_complete:
@@ -371,6 +438,9 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
 
     async def send(self, message: ASGISendEvent) -> None:
         await self.writable.wait()
+
+        if self.disconnected:
+            raise ClientDisconnected()
 
         if not self.handshake_complete and self.initial_response is None:
             if message["type"] == "websocket.accept":
@@ -386,6 +456,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                 accepted_subprotocol = message.get("subprotocol")
                 if accepted_subprotocol:
                     headers.append(("Sec-WebSocket-Protocol", accepted_subprotocol))
+                del self.response.headers["Date"]
                 self.response.headers.update(headers)
 
                 if not self.transport.is_closing():
@@ -423,6 +494,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                     for name, value in list(message.get("headers", []))
                 ]
                 self.initial_response = (message["status"], headers, b"")
+                self.handshake_complete = True
             else:
                 raise RuntimeError(
                     "Expected ASGI message 'websocket.accept', 'websocket.close' "
@@ -450,7 +522,10 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                         output = self.conn.data_to_send()
                         self.transport.write(b"".join(output))
                         self.close_sent = True
-                        self.transport.close()
+                        if self.read_paused:
+                            self.read_paused = False
+                            self.transport.resume_reading()
+                        self.close_timer = self.loop.call_later(self.close_timeout, self.transport.close)
                 else:
                     raise RuntimeError(
                         f"Expected ASGI message 'websocket.send' or 'websocket.close', but got '{message['type']}'."
@@ -462,8 +537,13 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                 body = self.initial_response[2] + message["body"]
                 self.initial_response = self.initial_response[:2] + (body,)
                 if not message.get("more_body", False):
-                    response = self.conn.reject(self.initial_response[0], body.decode())
-                    response.headers.update(self.initial_response[1])
+                    status_code = self.initial_response[0]
+                    response_headers = Headers(self.initial_response[1])
+                    response_headers.setdefault("Date", email.utils.formatdate(usegmt=True))
+                    response_headers.setdefault("Connection", "close")
+                    response_headers.setdefault("Content-Length", str(len(body)))
+                    response_headers.setdefault("Content-Type", "text/plain; charset=utf-8")
+                    response = Response(status_code, STATUS_PHRASES[status_code], response_headers, body)
                     self.queue.put_nowait({"type": "websocket.disconnect", "code": 1006})
                     self.conn.send_response(response)
                     output = self.conn.data_to_send()

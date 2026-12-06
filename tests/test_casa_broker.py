@@ -14,10 +14,11 @@ import tempfile
 import threading
 import unittest
 
+from unittest.mock import patch
+
 import anyio
-from mcp import types
-from mcp.server.fastmcp import FastMCP
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 
 import casa_broker
 
@@ -78,25 +79,21 @@ def _json(obj):
 
 
 def _call_through_server(tool, meta=None):
-    """Serve `tool` from a scratch FastMCP server in process and call it the
-    way Claude Code does, with `meta` as the request's `_meta`; return the
-    text the tool returned. `ClientSession.call_tool` cannot send `_meta`, so
-    the request is built by hand."""
-    server = FastMCP("scratch")
-    server.tool()(tool)
-    params = {"name": tool.__name__, "arguments": {}}
-    if meta is not None:
-        params["_meta"] = meta
-    request = types.ClientRequest(types.CallToolRequest(
-        method="tools/call", params=types.CallToolRequestParams(**params)))
+    """Serve `tool` from a scratch MCPServer in process, registered through
+    the plugin's own `server._tool` as every Gmail tool is, and call it the
+    way Claude Code does (initialize handshake, `meta` as the request's
+    `_meta`); return the text the tool returned."""
+    import server
+    scratch = MCPServer("scratch")
+    with patch.object(server, "mcp", scratch):
+        server._tool(tool)
 
     async def call():
-        async with create_connected_server_and_client_session(
-                server._mcp_server) as session:
-            return await session.send_request(request, types.CallToolResult)
+        async with Client(scratch, mode="legacy") as client:
+            return await client.call_tool(tool.__name__, {}, meta=meta)
 
     result = anyio.run(call)
-    if result.isError:
+    if result.is_error:
         raise AssertionError(result.content)
     [content] = result.content
     return content.text

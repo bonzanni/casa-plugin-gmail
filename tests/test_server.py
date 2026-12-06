@@ -333,7 +333,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.16.0"
+    assert manifest["version"] == "0.16.1"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -1313,11 +1313,12 @@ def test_send_email_attaches_handoff_bytes_and_refuses_the_token_store(monkeypat
     mc.send_email.assert_not_called()
 
 
-# ── String arguments reach the tools verbatim through FastMCP (#9) ─────────
+# ── String arguments reach the tools verbatim through the SDK (#9) ─────────
 
 # Strings that are valid JSON but not JSON strings. mcp 1.3.0's pre-parse
 # json.loads()-ed every string argument, turning "1" into the int 1 (rejected
-# by the str field) and '"1"' into... the raw value with its quotes.
+# by the str field) and '"1"' into... the raw value with its quotes. mcp 2.x
+# still pre-parses, but skips parameters annotated str.
 _JSON_SHAPED = ["1", "2", "1.2", "1e5", "1234567890", "true", "false", "null",
                 "[]", "{}", '["a"]', '{"a": 1}', '"1"']
 
@@ -1331,7 +1332,7 @@ def _call(name, arguments):
 @pytest.mark.parametrize("attachment_id", _JSON_SHAPED + ["root", "0.1.2"])
 def test_download_attachment_receives_list_attachments_ids_verbatim(
         monkeypatch, attachment_id):
-    """The part id list_attachments returns goes through FastMCP's argument
+    """The part id list_attachments returns goes through the SDK's argument
     handling and reaches gmail_client unchanged — "1" stays the str "1"."""
     import server
     _setup_authenticated(monkeypatch)
@@ -1355,7 +1356,9 @@ def test_download_attachment_receives_list_attachments_ids_verbatim(
 
 
 def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
-    """No str parameter on this server is JSON-decoded before validation."""
+    """No str parameter on this server is JSON-decoded before validation.
+    validate_arguments is what the SDK runs on a call's arguments before the
+    tool sees them."""
     import server
     checked = 0
     for tool in server.mcp._tool_manager.list_tools():
@@ -1364,12 +1367,49 @@ def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
             if info.annotation is not str:
                 continue
             for value in _JSON_SHAPED:
-                parsed = meta.arg_model.model_validate(meta.pre_parse_json({field: value}) | {
+                kwargs = meta.validate_arguments({field: value} | {
                     f: "x" for f, i in meta.arg_model.model_fields.items()
                     if f != field and i.is_required()})
-                assert getattr(parsed, field) == value, (tool.name, field, value)
+                assert kwargs[field] == value, (tool.name, field, value)
                 checked += 1
     assert checked >= 15 * len(_JSON_SHAPED)
+
+
+# ── One tool call at a time, on the event-loop thread ──────────────────────
+# The shared Gmail service (httplib2, one connection) and the sent log's
+# check → send → record assume no other call runs alongside. An overlapping
+# read once produced a duplicate POST /messages/send.
+
+def test_sync_tools_do_not_overlap(monkeypatch):
+    import asyncio
+    import threading
+    import server
+    _setup_authenticated(monkeypatch)
+    calls = []
+
+    def backend(name):
+        def run(*args, **kwargs):
+            entered = time.monotonic()
+            time.sleep(0.2)
+            calls.append((name, threading.get_ident(), entered, time.monotonic()))
+            return []
+        return run
+
+    client = MagicMock()
+    client.list_labels.side_effect = backend("list_labels")
+    client.list_filters.side_effect = backend("list_filters")
+    monkeypatch.setattr(server, "_client", client)
+
+    async def both():
+        await asyncio.gather(server.mcp.call_tool("list_labels", {}),
+                             server.mcp.call_tool("list_filters", {}))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(both())
+    assert sorted(c[0] for c in calls) == ["list_filters", "list_labels"]
+    assert {c[1] for c in calls} == {loop_thread}
+    first, second = sorted(calls, key=lambda c: c[2])
+    assert first[3] <= second[2], (first, second)
 
 
 # ── v0.13.0: protected summaries may only name required arguments ──────────

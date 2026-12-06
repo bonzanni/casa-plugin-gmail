@@ -6,24 +6,27 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
+
+from mcp.server import MCPServer
+from mcp.server import Server as LowLevelServer
 
 try:
     import typer
-except ImportError:
+except ImportError:  # pragma: no cover
     print("Error: typer is required. Install with 'pip install mcp[cli]'")
     sys.exit(1)
 
 try:
     from mcp.cli import claude
-    from mcp.server.fastmcp.utilities.logging import get_logger
-except ImportError:
-    print("Error: mcp.server.fastmcp is not installed or not in PYTHONPATH")
+    from mcp.server.mcpserver.utilities.logging import get_logger
+except ImportError:  # pragma: no cover
+    print("Error: mcp.server is not installed or not in PYTHONPATH")
     sys.exit(1)
 
 try:
     import dotenv
-except ImportError:
+except ImportError:  # pragma: no cover
     dotenv = None
 
 logger = get_logger("cli")
@@ -42,9 +45,7 @@ def _get_npx_command():
         # Try both npx.cmd and npx.exe on Windows
         for cmd in ["npx.cmd", "npx.exe", "npx"]:
             try:
-                subprocess.run(
-                    [cmd, "--version"], check=True, capture_output=True, shell=True
-                )
+                subprocess.run([cmd, "--version"], check=True, capture_output=True, shell=True)
                 return cmd
             except subprocess.CalledProcessError:
                 continue
@@ -52,12 +53,10 @@ def _get_npx_command():
     return "npx"  # On Unix-like systems, just use npx
 
 
-def _parse_env_var(env_var: str) -> tuple[str, str]:
+def _parse_env_var(env_var: str) -> tuple[str, str]:  # pragma: no cover
     """Parse environment variable string in format KEY=VALUE."""
     if "=" not in env_var:
-        logger.error(
-            f"Invalid environment variable format: {env_var}. Must be KEY=VALUE"
-        )
+        logger.error(f"Invalid environment variable format: {env_var}. Must be KEY=VALUE")
         sys.exit(1)
     key, value = env_var.split("=", 1)
     return key.strip(), value.strip()
@@ -68,17 +67,17 @@ def _build_uv_command(
     with_editable: Path | None = None,
     with_packages: list[str] | None = None,
 ) -> list[str]:
-    """Build the uv run command that runs a MCP server through mcp run."""
+    """Build the uv run command that runs an MCP server through mcp run."""
     cmd = ["uv"]
 
-    cmd.extend(["run", "--with", "mcp"])
+    cmd.extend(["run", "--with", claude.mcp_requirement()])
 
     if with_editable:
         cmd.extend(["--with-editable", str(with_editable)])
 
     if with_packages:
         for pkg in with_packages:
-            if pkg:
+            if pkg:  # pragma: no branch
                 cmd.extend(["--with", pkg])
 
     # Add mcp run command
@@ -117,8 +116,8 @@ def _parse_file_path(file_spec: str) -> tuple[Path, str | None]:
     return file_path, server_object
 
 
-def _import_server(file: Path, server_object: str | None = None):
-    """Import a MCP server from a file.
+def _import_server(file: Path, server_object: str | None = None):  # pragma: no cover
+    """Import an MCP server from a file.
 
     Args:
         file: Path to the file
@@ -141,17 +140,39 @@ def _import_server(file: Path, server_object: str | None = None):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
+    def _check_server_object(server_object: Any, object_name: str):
+        """Helper function to check that the server object is supported
+
+        Args:
+            server_object: The server object to check.
+
+        Returns:
+            True if it's supported.
+        """
+        if not isinstance(server_object, MCPServer):
+            logger.error(f"The server object {object_name} is of type {type(server_object)} (expecting {MCPServer}).")
+            if isinstance(server_object, LowLevelServer):
+                logger.warning("Note that only MCPServer is supported. Low level Server class is not yet supported.")
+            return False
+        return True
+
     # If no object specified, try common server names
     if not server_object:
         # Look for the most common server object names
         for name in ["mcp", "server", "app"]:
             if hasattr(module, name):
+                if not _check_server_object(getattr(module, name), f"{file}:{name}"):
+                    logger.error(f"Ignoring object '{file}:{name}' as it's not a valid server object")
+                    continue
                 return getattr(module, name)
 
         logger.error(
             f"No server object found in {file}. Please either:\n"
             "1. Use a standard variable name (mcp, server, or app)\n"
-            "2. Specify the object name with file:object syntax",
+            "2. Specify the object name with file:object syntax"
+            "3. If the server creates the MCPServer object within main() "
+            "   or another function, refactor the MCPServer object to be a "
+            "   global variable named mcp, server, or app.",
             extra={"file": str(file)},
         )
         sys.exit(1)
@@ -179,11 +200,14 @@ def _import_server(file: Path, server_object: str | None = None):
         )
         sys.exit(1)
 
+    if not _check_server_object(server, server_object):
+        sys.exit(1)
+
     return server
 
 
 @app.command()
-def version() -> None:
+def version() -> None:  # pragma: no cover
     """Show the MCP version."""
     try:
         version = importlib.metadata.version("mcp")
@@ -217,8 +241,8 @@ def dev(
             help="Additional packages to install",
         ),
     ] = [],
-) -> None:
-    """Run a MCP server with the MCP Inspector."""
+) -> None:  # pragma: no cover
+    """Run an MCP server with the MCP Inspector."""
     file, server_object = _parse_file_path(file_spec)
 
     logger.debug(
@@ -243,8 +267,7 @@ def dev(
         npx_cmd = _get_npx_command()
         if not npx_cmd:
             logger.error(
-                "npx not found. Please ensure Node.js and npm are properly installed "
-                "and added to your system PATH."
+                "npx not found. Please ensure Node.js and npm are properly installed and added to your system PATH."
             )
             sys.exit(1)
 
@@ -254,7 +277,7 @@ def dev(
             [npx_cmd, "@modelcontextprotocol/inspector"] + uv_cmd,
             check=True,
             shell=shell,
-            env=dict(os.environ.items()),  # Convert to list of tuples for env update
+            env=dict(os.environ.items()),  # Copy the environment for subprocess launch
         )
         sys.exit(process.returncode)
     except subprocess.CalledProcessError as e:
@@ -288,21 +311,20 @@ def run(
         typer.Option(
             "--transport",
             "-t",
-            help="Transport protocol to use (stdio or sse)",
+            help="Transport protocol to use (stdio, sse, or streamable-http)",
         ),
     ] = None,
-) -> None:
-    """Run a MCP server.
+) -> None:  # pragma: no cover
+    """Run an MCP server.
 
     The server can be specified in two ways:
-    1. Module approach: server.py - runs the module directly, expecting a server.run()
-       call
-    2. Import approach: server.py:app - imports and runs the specified server object
+    1. Module approach: server.py - runs the module directly, expecting a server.run() call.
+    2. Import approach: server.py:app - imports and runs the specified server object.
 
     Note: This command runs the server directly. You are responsible for ensuring
-    all dependencies are available. For dependency management, use mcp install
-    or mcp dev instead.
-    """
+    all dependencies are available.
+    For dependency management, use `mcp install` or `mcp dev` instead.
+    """  # noqa: E501
     file, server_object = _parse_file_path(file_spec)
 
     logger.debug(
@@ -325,12 +347,11 @@ def run(
 
         server.run(**kwargs)
 
-    except Exception as e:
-        logger.error(
-            f"Failed to run server: {e}",
+    except Exception:
+        logger.exception(
+            "Failed to run server",
             extra={
                 "file": str(file),
-                "error": str(e),
             },
         )
         sys.exit(1)
@@ -347,8 +368,7 @@ def install(
         typer.Option(
             "--name",
             "-n",
-            help="Custom name for the server (defaults to server's name attribute or"
-            " file name)",
+            help="Custom name for the server (defaults to server's name attribute or file name)",
         ),
     ] = None,
     with_editable: Annotated[
@@ -389,8 +409,8 @@ def install(
             resolve_path=True,
         ),
     ] = None,
-) -> None:
-    """Install a MCP server in the Claude desktop app.
+) -> None:  # pragma: no cover
+    """Install an MCP server in the Claude desktop app.
 
     Environment variables are preserved once added and only updated if new values
     are explicitly provided.
@@ -422,8 +442,7 @@ def install(
             name = server.name
         except (ImportError, ModuleNotFoundError) as e:
             logger.debug(
-                "Could not import server (likely missing dependencies), using file"
-                " name",
+                "Could not import server (likely missing dependencies), using file name",
                 extra={"error": str(e)},
             )
             name = file.stem
@@ -441,13 +460,9 @@ def install(
         if env_file:
             if dotenv:
                 try:
-                    env_dict |= {
-                        k: v
-                        for k, v in dotenv.dotenv_values(env_file).items()
-                        if v is not None
-                    }
-                except Exception as e:
-                    logger.error(f"Failed to load .env file: {e}")
+                    env_dict |= {k: v for k, v in dotenv.dotenv_values(env_file).items() if v is not None}
+                except (OSError, ValueError):
+                    logger.exception("Failed to load .env file")
                     sys.exit(1)
             else:
                 logger.error("python-dotenv is not installed. Cannot load .env file.")

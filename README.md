@@ -247,11 +247,9 @@ plugin's own tests pin all twenty-three.
 
 [MIT](LICENSE) — copyright (c) 2026 Nicola Bonzanni.
 
-The MIT license covers this plugin's own code (`server/*.py`, `skills/`, `tests/`, and the manifests). It does **not** cover `server/vendor/`, which vendors 37 third-party Python packages so the plugin can run without a network install step. Those packages remain under their own licenses (Apache-2.0, MIT, BSD and others); each ships its license text in its `*.dist-info/` directory — most under `*.dist-info/licenses/`, a few as `*.dist-info/LICENSE`.
+The MIT license covers this plugin's own code (`server/*.py`, `skills/`, `tests/`, and the manifests). It does **not** cover `server/vendor/`, which vendors 44 third-party Python packages so the plugin can run without a network install step. Those packages remain under their own licenses (Apache-2.0, MIT, BSD and others); each ships its license text in its `*.dist-info/` directory — most under `*.dist-info/licenses/`, a few as `*.dist-info/LICENSE`.
 
-**Platform constraint:** `server/vendor/` contains compiled extension modules built for **CPython 3.11 on linux x86_64** (`_cffi_backend`, `pydantic_core`, `charset_normalizer`, `cryptography`). The vendored tree will not import on another Python version or architecture, so a deployment or fork targeting anything else must re-vendor it from `server/requirements.txt`.
-
-**Local patch:** `server/vendor/mcp/server/fastmcp/utilities/func_metadata.py` carries a one-line backport from mcp 1.30. Without it, mcp 1.3.0 JSON-decodes every string tool argument, so an attachment id `"1"` reaches the tool as the integer `1` and is rejected (#9). A re-vendor at 1.3.0 must re-apply that patch. `tests/test_server.py` fails if it is missing.
+**Platform constraint:** `server/vendor/` contains compiled extension modules built for **CPython 3.11 on linux x86_64** (`_cffi_backend`, `pydantic_core`, `charset_normalizer`, `cryptography`, `protobuf`, `rpds`). The vendored tree will not import on another Python version or architecture, so a deployment or fork targeting anything else must re-vendor it from `server/requirements.txt`.
 
 ## Disclaimer
 

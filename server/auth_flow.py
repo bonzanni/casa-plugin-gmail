@@ -34,10 +34,10 @@ _LOCK_POLL_S = 0.05
 def collect_lock(data_dir, wait: float = 0.0):
     """Serialize the collect pass and credential recovery.
 
-    Both touch the single staged slot, so they must not interleave. On the
-    pinned mcp 1.3.0 a sync @mcp.tool() runs on the event loop thread, so two
-    tool calls cannot overlap in-process today; this guards a second server
-    process and a future version bump.
+    Both touch the single staged slot, so they must not interleave. server's
+    `_tool` runs every tool on the event-loop thread, so two tool calls cannot
+    overlap in-process; this guards a second server process and any change to
+    that.
 
     Yields True when held, False when another holder has it. Contention is a
     no-op for the caller — never a second held-journal recovery.
