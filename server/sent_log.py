@@ -3,9 +3,11 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+import anyio
 
 from token_store import _durable_write
 
@@ -29,6 +31,61 @@ _held: dict[str, _Held] = {}
 _held_guard = threading.Lock()
 
 
+def _lock_path(path: str) -> str:
+    directory = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    return os.path.join(directory, LOCK_NAME)
+
+
+# Every send holds this file shared, from before it waits its turn for its
+# request_id until its receipt is written; an erase must hold it exclusively,
+# and only tries (see erasure.py). Never deleted: a new file would be a second,
+# separate lock.
+SENDS_LOCK_NAME = "sends.lock"
+
+
+def _sends_lock_fd(path: str) -> int:
+    """A descriptor of its own on the sends lock beside the log at `path`: a
+    flock belongs to the open file, so each holder needs its own."""
+    directory = os.path.dirname(_lock_path(path))
+    os.makedirs(directory, exist_ok=True)
+    return os.open(os.path.join(directory, SENDS_LOCK_NAME), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+@asynccontextmanager
+async def sending(path: str):
+    """Held by a send over the log at `path` while it may still write a
+    receipt, in any process. Taken before the send first yields to the event
+    loop, so an erase scheduled after it on the same loop cannot overtake it.
+    Waits (off the event loop) only while an erase holds it, which is a file
+    walk plus at most Google's revocation."""
+    fd = _sends_lock_fd(path)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            await anyio.to_thread.run_sync(fcntl.flock, fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
+
+
+@contextmanager
+def no_send_running(path: str):
+    """Yield True holding the sends lock exclusively, so no send over the log
+    at `path` starts, waits or records until this ends; False at once if any
+    send in any process holds it."""
+    fd = _sends_lock_fd(path)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def log_lock(path: str):
     """Hold the lock that guards the sent log at `path`, waiting for it.
@@ -47,8 +104,8 @@ def log_lock(path: str):
 
     Whoever also needs the collect lock takes that one first.
     """
-    directory = os.path.realpath(os.path.dirname(os.path.abspath(path)))
-    lock_path = os.path.join(directory, LOCK_NAME)
+    lock_path = _lock_path(path)
+    directory = os.path.dirname(lock_path)
     with _held_guard:
         held = _held.setdefault(lock_path, _Held())
     with held.thread:
@@ -74,17 +131,72 @@ def log_lock(path: str):
                     os.close(fd)
 
 
-def _address_set(name: str, value: str) -> list[str]:
-    """The addresses of an address list as a sorted, de-duplicated key: display
-    names dropped, domains lower-cased (local parts can be case-sensitive)."""
-    if not value:
-        return []
+def _address_set(value) -> list[str]:
+    """An address list as a sorted, de-duplicated key: display names dropped,
+    domains lower-cased (local parts can be case-sensitive).
+
+    `value` is a list of entries (0.17.0) or one comma-separated string (the
+    records of 0.15.0/0.16.0), so both spellings of the same recipients give
+    the same key. Never raises: an entry that does not read as addresses (a
+    0.16.0 reply record keeps its thread ID in `to`) stands for itself."""
     from gmail_client import _parse_address_list
+    entries = [value] if isinstance(value, str) else list(value or [])
     out = set()
-    for _, addr in _parse_address_list(name, value):
-        local, _, domain = addr.rpartition("@")
-        out.add(f"{local}@{domain.lower()}")
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        try:
+            pairs = _parse_address_list("address", entry)
+        except ValueError:
+            out.add(entry.strip())
+            continue
+        for _, addr in pairs:
+            local, _, domain = addr.rpartition("@")
+            out.add(f"{local}@{domain.lower()}")
     return sorted(out)
+
+
+def _is_reply_record(entry: dict) -> bool:
+    """A reply_to_thread record (0.15.0/0.16.0): `to` holds the thread ID,
+    a string that is not an address list."""
+    from gmail_client import _parse_address_list
+    to = entry.get("to")
+    if not isinstance(to, str):
+        return False
+    try:
+        _parse_address_list("to", to)
+    except ValueError:
+        return True
+    return False
+
+
+def _receipts(value) -> list[dict]:
+    """The receipts kept under one request_id: its `receipts` (0.17.0), or the
+    entry itself, the single record 0.15.0/0.16.x kept there."""
+    if not isinstance(value, dict):
+        return []
+    if isinstance(value.get("receipts"), list):
+        return [r for r in value["receipts"] if isinstance(r, dict)]
+    return [value]
+
+
+def _entry(receipts: list[dict]) -> dict:
+    """What one request_id holds on disk: every receipt under `receipts`, and
+    the latest one's fields at the top, as 0.16.x reads them (`to` one string,
+    cc and bcc address lists), so a rollback to 0.16.x reads the log, still
+    knows the latest send, and ignores the rest."""
+    latest = receipts[-1]
+    to = latest.get("to")
+    return {"message_id": latest.get("message_id"), "timestamp": latest.get("timestamp"),
+            "to": to if isinstance(to, str) else ", ".join(to or []),
+            "subject": latest.get("subject"), "cc": latest.get("cc") or [],
+            "bcc": latest.get("bcc") or [], "receipts": receipts}
+
+
+def _same_send(entry: dict, key: tuple, subject: str) -> bool:
+    stored = (_address_set(entry.get("to")), _address_set(entry.get("cc")),
+              _address_set(entry.get("bcc")))
+    return entry.get("subject") == subject and stored == key
 
 
 class SentLog:
@@ -119,39 +231,56 @@ class SentLog:
         # Never a write in place: a reader, or a crash, would meet half a file.
         _durable_write(Path(self._path), self._data)
 
-    def check(self, request_id: str, to: str, subject: str, cc: str = "", bcc: str = "") -> str | None:
-        """Return message_id if this exact (request_id, to, subject, cc and bcc
-        address sets) was already sent, else None. A changed cc or bcc is a new
-        send; an entry from before cc/bcc were recorded matches only none."""
-        key = (_address_set("cc", cc), _address_set("bcc", bcc))
+    def check(self, request_id: str, to, subject: str, cc=None, bcc=None, *,
+              reply: bool = False) -> str | None:
+        """Return message_id if this exact (request_id, subject, and to, cc and
+        bcc address sets) was already sent, else None. A changed recipient is
+        a new send; an entry from before cc/bcc were recorded matches only
+        none. With `reply`, a reply_to_thread record (0.15.0/0.16.0, which kept
+        the thread ID in `to`) with this request_id counts as sent whatever it
+        says: it cannot be compared, and a new reply needs a new request_id.
+
+        One request_id can hold several receipts, one per recipients and
+        subject it was sent with; any of them answers."""
+        key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
-            entry = self._data.get(request_id)
-            if (entry and entry.get("to") == to and entry.get("subject") == subject
-                    and (entry.get("cc", []), entry.get("bcc", [])) == key):
-                return entry["message_id"]
+            for entry in _receipts(self._data.get(request_id)):
+                if reply and _is_reply_record(entry):
+                    return entry["message_id"]
+                if _same_send(entry, key, subject):
+                    return entry["message_id"]
             return None
 
-    def record(self, request_id: str, message_id: str, to: str, subject: str,
-               cc: str = "", bcc: str = ""):
-        cc_set, bcc_set = _address_set("cc", cc), _address_set("bcc", bcc)
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def record(self, request_id: str, message_id: str, to, subject: str,
+               cc=None, bcc=None):
+        """Add this send's receipt under `request_id`, keeping the receipts of
+        the other recipients and subjects sent with it: a reused request_id
+        must not make an earlier send look unsent."""
+        to_set, cc_set, bcc_set = _address_set(to), _address_set(cc), _address_set(bcc)
         with log_lock(self._path):
             # The file is the record, not this process's copy: another server
             # process, or an erase, may have changed it since this one read it,
             # and writing a stale copy back would restore what was erased.
             self._data = self._load()
-            existing = self._data.get(request_id)
-            if existing and (existing.get("to") != to or existing.get("subject") != subject
-                             or existing.get("cc", []) != cc_set or existing.get("bcc", []) != bcc_set):
-                print(f"WARNING: request_id '{request_id}' collision — proceeding with new send.", flush=True)
-            self._data[request_id] = {
+            receipts = [r for r in _receipts(self._data.get(request_id))
+                        if not _same_send(r, (to_set, cc_set, bcc_set), subject)]
+            if receipts:
+                print(f"WARNING: request_id '{request_id}' reused for other recipients "
+                      "or subject — recorded as a new send.", flush=True)
+            receipts.append({
                 "message_id": message_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "to": to,
+                "to": to_set,
                 "subject": subject,
                 "cc": cc_set,
                 "bcc": bcc_set,
-            }
+            })
+            self._data[request_id] = _entry(receipts)
             self._save()
 
     def forget(self):
@@ -169,12 +298,15 @@ class SentLog:
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
         with log_lock(self._path):
             self._data = self._load()
-            before = len(self._data)
-            self._data = {
-                k: v for k, v in self._data.items()
-                if datetime.fromisoformat(v["timestamp"]) > cutoff
-            }
-            if len(self._data) < before:
+            before = sum(len(_receipts(v)) for v in self._data.values())
+            kept = {}
+            for k, v in self._data.items():
+                fresh = [r for r in _receipts(v)
+                         if datetime.fromisoformat(r["timestamp"]) > cutoff]
+                if fresh:
+                    kept[k] = _entry(fresh) if "receipts" in v else v
+            if sum(len(_receipts(v)) for v in kept.values()) < before:
+                self._data = kept
                 self._save()
 
     def _cleanup_loop(self):

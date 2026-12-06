@@ -33,6 +33,33 @@ def label_search_term(name: str) -> str:
     return name.lower().replace(" ", "-").replace("/", "-")
 
 
+# A filter action's system labels as the term of mail still needing the change.
+_ADD_NEEDS = {"STARRED": "-is:starred", "IMPORTANT": "-is:important", "UNREAD": "is:read",
+              "INBOX": "-in:inbox"}
+_REMOVE_NEEDS = {"STARRED": "is:starred", "IMPORTANT": "is:important", "UNREAD": "is:unread",
+                 "INBOX": "in:inbox"}
+
+
+def backfill_needs(add_ids: list[str], remove_ids: list[str],
+                   label_names: dict[str, str]) -> list[str]:
+    """The terms selecting mail that still needs at least one of a filter's
+    label changes; label_names maps user label IDs to names. [] (every
+    matching message) when a label's term is unknown: leaving one change's
+    term out would skip mail that needs only that change."""
+    needs = []
+    for ids, fixed, sign in ((add_ids, _ADD_NEEDS, "-"), (remove_ids, _REMOVE_NEEDS, "")):
+        for lid in ids:
+            if lid in fixed:
+                needs.append(fixed[lid])
+            elif lid.startswith("CATEGORY_"):
+                needs.append(f"{sign}category:{lid[len('CATEGORY_'):].lower()}")
+            elif lid in label_names:
+                needs.append(f"{sign}label:{label_search_term(label_names[lid])}")
+            else:
+                return []
+    return needs
+
+
 def build_selector(query: str, needs: list[str]) -> str:
     """The caller's query, parenthesised, narrowed to mail that still needs at
     least one of `needs` (several needs form one OR group)."""

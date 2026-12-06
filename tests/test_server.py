@@ -3,6 +3,7 @@ import os
 import json
 import re
 import time
+import typing
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,14 @@ from unittest.mock import MagicMock, patch
 
 GOOGLE_URL = "https://accounts.google.com/o?state=s"
 _REF_RE = re.compile(r"^casa-cap-[0-9a-f]{32}$")
+# Every permission the plugin asks for, as a credential granted since Task 2
+# records them. A credential without it is a pre-migration (legacy) grant.
+FULL_GRANT = (
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+)
 
 
 class _Broker:
@@ -64,120 +73,106 @@ def _setup_authenticated(monkeypatch):
     monkeypatch.setattr(server, "_authenticated", True)
 
 
-def test_send_email_passes_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent1"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.send_email(to="to@b.com", subject="Hi", body="body", from_address="alias@workspace.example.com")
-    mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Hi", "body", [], from_address="alias@workspace.example.com", cc="", bcc=""
-    )
-
-
-def test_send_email_passes_empty_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent2"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.send_email(to="to@b.com", subject="Hi", body="body")
-    mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Hi", "body", [], from_address="", cc="", bcc=""
-    )
-
-
-def test_reply_to_thread_passes_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.reply_to_thread.return_value = "reply1"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.reply_to_thread(
-        thread_id="thr1",
-        display_subject="Re: Hello",
-        body="body",
-        from_address="alias@workspace.example.com",
-    )
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="alias@workspace.example.com", cc="", bcc=""
-    )
-
-
-def test_reply_to_thread_passes_empty_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.reply_to_thread.return_value = "reply2"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="body")
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="", cc="", bcc=""
-    )
-
-
-def _send_mocks(monkeypatch):
+def _send_mocks(monkeypatch, tmp_path):
+    """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
     mock_client.send_email.return_value = "sent-cc"
-    mock_client.reply_to_thread.return_value = "reply-cc"
+    mock_client.reply_to_message.return_value = "reply-cc"
     mock_log = MagicMock()
     mock_log.check.return_value = None
+    # A real place for the sends lock beside the mocked log.
+    mock_log.path = str(tmp_path / "sent_log.json")
+    google = MagicMock()
+
+    async def google_call(tool, arguments, **kwargs):
+        google(tool, arguments, **kwargs)
+        return {"id": f"google-{tool}", "threadId": "thr-1"}
+
     monkeypatch.setattr(server, "_client", mock_client)
     monkeypatch.setattr(server, "_log", mock_log)
+    monkeypatch.setattr(server, "_google", MagicMock(call=google_call))
     _setup_authenticated(monkeypatch)
-    return mock_client, mock_log
+    return mock_client, mock_log, google
 
 
-def test_send_email_passes_cc_bcc_to_client(monkeypatch):
+def _run(coro):
+    import asyncio
+    return json.loads(asyncio.run(coro))
+
+
+def test_send_message_passes_from_address_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, mock_log = _send_mocks(monkeypatch)
-    server.send_email(to="to@b.com", subject="Invoice 7", body="body", request_id="rid-1",
-                      cc="acct@b.com, boss@b.com", bcc="archive@b.com")
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
+    _run(server.send_message(to=["to@b.com"], subject="Hi", body="body",
+                             from_address="alias@workspace.example.com"))
     mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Invoice 7", "body", [], from_address="",
-        cc="acct@b.com, boss@b.com", bcc="archive@b.com",
+        ["to@b.com"], "Hi", "body", [], from_address="alias@workspace.example.com", cc=[], bcc=[]
+    )
+    google.assert_not_called()
+
+
+def test_send_message_without_from_address_goes_to_google(monkeypatch, tmp_path):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
+    out = _run(server.send_message(to=["to@b.com"], subject="Hi", body="body"))
+    assert out == {"message_id": "google-send_message", "already_sent": False}
+    google.assert_called_once_with(
+        "send_message", {"to": ["to@b.com"], "subject": "Hi", "body": "body"}, confirm="once")
+    mock_client.send_email.assert_not_called()
+
+
+def test_reply_passes_from_address_to_client(monkeypatch, tmp_path):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body",
+                      from_address="alias@workspace.example.com"))
+    mock_client.reply_to_message.assert_called_once_with(
+        "msg1", ["a@b.com"], "body", [], from_address="alias@workspace.example.com", cc=[], bcc=[]
+    )
+    google.assert_not_called()
+
+
+def test_reply_without_from_address_goes_to_google(monkeypatch, tmp_path):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch, tmp_path)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body"))
+    google.assert_called_once_with(
+        "reply", {"messageId": "msg1", "to": ["a@b.com"], "body": "body"}, confirm="once")
+    mock_client.reply_to_message.assert_not_called()
+
+
+def test_send_message_passes_cc_bcc_to_client(monkeypatch, tmp_path):
+    import server
+    mock_client, mock_log, _ = _send_mocks(monkeypatch, tmp_path)
+    _run(server.send_message(to=["to@b.com"], subject="Invoice 7", body="body", request_id="rid-1",
+                             cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
+                             from_address="alias@b.com"))
+    mock_client.send_email.assert_called_once_with(
+        ["to@b.com"], "Invoice 7", "body", [], from_address="alias@b.com",
+        cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
     )
     # A changed cc or bcc is a new send, so both are part of the dedupe key.
-    mock_log.check.assert_called_once_with("rid-1", "to@b.com", "Invoice 7",
-                                           cc="acct@b.com, boss@b.com", bcc="archive@b.com")
-    mock_log.record.assert_called_once_with("rid-1", "sent-cc", "to@b.com", "Invoice 7",
-                                            cc="acct@b.com, boss@b.com", bcc="archive@b.com")
+    mock_log.check.assert_called_once_with("rid-1", ["to@b.com"], "Invoice 7",
+                                           cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
+                                           reply=False)
+    mock_log.record.assert_called_once_with("rid-1", "sent-cc", ["to@b.com"], "Invoice 7",
+                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"])
 
 
-def test_reply_to_thread_passes_cc_bcc_to_client(monkeypatch):
+def test_reply_passes_cc_bcc_to_client(monkeypatch, tmp_path):
     import server
-    mock_client, mock_log = _send_mocks(monkeypatch)
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="body", request_id="rid-2",
-                           cc="acct@b.com", bcc="archive@b.com")
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="", cc="acct@b.com", bcc="archive@b.com",
+    mock_client, mock_log, _ = _send_mocks(monkeypatch, tmp_path)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body", request_id="rid-2",
+                      cc=["acct@b.com"], bcc=["archive@b.com"], from_address="alias@b.com"))
+    mock_client.reply_to_message.assert_called_once_with(
+        "msg1", ["a@b.com"], "body", [], from_address="alias@b.com", cc=["acct@b.com"],
+        bcc=["archive@b.com"],
     )
-    mock_log.check.assert_called_once_with("rid-2", "thr1", "Re: Hello",
-                                           cc="acct@b.com", bcc="archive@b.com")
-    mock_log.record.assert_called_once_with("rid-2", "reply-cc", "thr1", "Re: Hello",
-                                            cc="acct@b.com", bcc="archive@b.com")
+    mock_log.check.assert_called_once_with("rid-2", ["a@b.com"], "reply to msg1",
+                                           cc=["acct@b.com"], bcc=["archive@b.com"], reply=True)
+    mock_log.record.assert_called_once_with("rid-2", "reply-cc", ["a@b.com"], "reply to msg1",
+                                            cc=["acct@b.com"], bcc=["archive@b.com"])
 
 
 def test_unauthenticated_tools_raise(monkeypatch):
@@ -244,7 +239,7 @@ def test_recover_double_activation_builds_attachment_manager_once(monkeypatch, t
     refresh_and_verify) are stubbed, since they'd otherwise hit Google.
     """
     import server
-    from auth import GmailAuth
+    from auth import SCOPES, GmailAuth
     from auth_flow import recover
     from token_store import Credential
 
@@ -272,9 +267,9 @@ def test_recover_double_activation_builds_attachment_manager_once(monkeypatch, t
     auth.store.write_active(Credential(
         refresh_token="rt-active", flow=active_flow, generation=1.0,
         account="user@example.com"))
-    auth.store.stage("rt-staged", staged_flow, time.time())
+    auth.store.stage("rt-staged", staged_flow, time.time(), tuple(SCOPES))
 
-    monkeypatch.setattr(auth, "_refresh", lambda rt: MagicMock())
+    monkeypatch.setattr(auth, "_refresh", lambda rt, scopes: MagicMock())
     monkeypatch.setattr(auth, "refresh_and_verify", lambda rt: "user@example.com")
 
     outcome = recover(auth, MagicMock())
@@ -333,7 +328,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.16.1"
+    assert manifest["version"] == "0.17.0"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -372,9 +367,10 @@ def test_manifest_result_contract_covers_exactly_the_non_setup_tools():
 # fully qualified tool. A tool left out of provides_tools also drops out of
 # the deny list Casa builds from (provides_tools - profile), so it lists all.
 
-_READ_TOOLS = ["search_emails", "get_email", "get_thread", "list_attachments",
+_READ_TOOLS = ["search_threads", "search_emails", "get_message", "get_thread",
+               "get_draft", "allow_reading", "allow_reading_always", "list_attachments",
                "download_attachment", "send_attachment_to_chat", "list_send_as",
-               "list_labels", "list_filters"]
+               "list_labels", "list_drafts", "list_filters"]
 
 
 def _qualified(tool):
@@ -391,7 +387,7 @@ def test_manifest_provides_every_served_tool_fully_qualified():
     for tool in _registered_tool_names():
         expected |= _qualified(tool)
     assert set(declared) == expected
-    assert len(declared) == 23
+    assert len(declared) == 43
 
 
 def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
@@ -401,10 +397,14 @@ def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
     assert set(_READ_TOOLS) <= served
     # Everything else sends, changes, saves or erases mail, or signs in.
     assert served - set(_READ_TOOLS) == {
-        "send_email", "reply_to_thread", "manage_email", "save_attachment",
+        "send_message", "reply", "forward", "save_attachment",
         "erase_gmail", "erase_gmail_data", "setup_gmail", "gmail_auth_collect",
         "create_label", "update_label", "delete_label", "bulk_manage", "create_filter",
-        "delete_filter"}
+        "delete_filter", "label_message", "unlabel_message", "update_message_labels",
+        "label_thread", "unlabel_thread", "create_draft", "update_draft",
+        "untrash_message", "untrash_thread", "trash_message", "trash_thread",
+        "mark_message_spam", "mark_thread_spam", "unmark_message_spam",
+        "unmark_thread_spam"}
 
 
 def test_manifest_profiles_pass_casas_shape_rules():
@@ -576,8 +576,9 @@ def test_the_setup_tool_is_not_protected():
     operator's Erase tap at uninstall can run them (Casa >= 0.329.0)."""
     names = [t["name"] for t in _manifest()["casa"]["protectedTools"]]
     assert "setup_gmail" not in names
-    assert names == ["send_email", "reply_to_thread", "erase_gmail", "erase_gmail_data",
-                     "create_filter", "delete_filter", "delete_label"]
+    assert names == ["send_message", "reply", "forward", "erase_gmail", "erase_gmail_data",
+                     "create_filter", "delete_filter", "delete_label", "allow_reading",
+                     "allow_reading_always"]
 
 
 def test_the_setup_tool_exists_and_is_argument_free():
@@ -818,9 +819,10 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
     _spool(monkeypatch)
@@ -835,7 +837,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     assert result["auth_url"] is None           # no link: Casa passes it unchanged
     assert result["account"] == "user@example.com"
     # The claim is checked, not assumed: a live connection is one that refreshes.
-    mock_auth.probe_refresh.assert_called_once_with("rt")
+    mock_auth.probe_refresh.assert_called_once_with("rt", FULL_GRANT)
     # A runtime already in service is left alone. Re-activating would swap the
     # live GmailClient for one that has to fetch an access token again, and
     # would run the on_activate hook a second time, for nothing.
@@ -849,9 +851,10 @@ def _connected_auth(monkeypatch, probe_error=None):
     from token_store import Credential
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
     monkeypatch.setattr(server, "_auth", mock_auth)
@@ -882,6 +885,231 @@ def test_setup_gmail_mints_a_recovery_link_when_the_stored_token_is_revoked(monk
     assert "invalid_grant" in result["instructions"]
     # Never destroy a credential here — reaping is load_active's job.
     mock_auth.store.remove_active.assert_not_called()
+
+
+# ── Re-consent: a grant from before gmail.compose was requested ──────────
+
+def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
+    """A credential stored before the plugin asked for gmail.compose records no
+    scopes. It still refreshes, so the REST tools keep working on it, but the
+    new permission has to be granted once: setup_gmail hands over a re-consent
+    link and leaves the working credential exactly where it is."""
+    import server
+    from token_store import Credential
+
+    legacy = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
+                        account="user@example.com")
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.store.load_active.return_value = legacy
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    calls = []
+    monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert len(calls) == 1, "a legacy grant produced no re-consent link"
+    _assert_handed_over(result)
+    assert result["redirect_uri"].endswith("/callback/plg-gmail--oauth")
+    assert result["missing_permissions"] == [
+        "gmail.modify", "gmail.compose", "gmail.send", "gmail.settings.basic"]
+    assert mock_auth.probe_refresh.call_count == 1
+    # The working credential is untouched: not removed, not replaced, and the
+    # runtime already in service is left alone.
+    mock_auth.store.remove_active.assert_not_called()
+    mock_auth.store.write_active.assert_not_called()
+    mock_auth.activate.assert_not_called()
+
+
+def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
+    import server
+    from token_store import Credential
+
+    partial = tuple(s for s in FULL_GRANT if not s.endswith("gmail.compose"))
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com", scopes=partial)
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert result["missing_permissions"] == ["gmail.compose"]
+    assert "gmail.compose" in result["instructions"]
+
+
+def test_setup_with_full_grant_is_already_connected(monkeypatch):
+    import server
+
+    _connected_auth(monkeypatch)                    # FULL_GRANT, probe live
+    _spool(monkeypatch)
+
+    def must_not_mint(auth, cb):
+        raise AssertionError("a full grant minted a re-consent link")
+    monkeypatch.setattr(server, "_flow_start", must_not_mint)
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "already_connected"
+    assert result["auth_url"] is None
+    assert "missing_permissions" not in result
+
+
+def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
+    """The re-consent link is issued once: while it is outstanding a
+    re-dispatch reports it instead of minting a second live sign-in."""
+    import server
+    from token_store import Credential
+
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com")
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch, pending=[time.time() - 60])
+
+    def must_not_mint(auth, cb):
+        raise AssertionError("minted a second re-consent link")
+    monkeypatch.setattr(server, "_flow_start", must_not_mint)
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "already_pending"
+    assert result["auth_url"] is None
+
+
+def test_refresh_invalid_scope_issues_link(monkeypatch):
+    """`invalid_scope` at refresh is a grant short of a permission, not a
+    rejected client: a re-consent fixes it, so a link is issued — unlike
+    `configuration_error`, which must not mint."""
+    import server
+    from auth import RefreshScopeError
+
+    mock_auth = _connected_auth(
+        monkeypatch, RefreshScopeError("invalid_scope: Bad Request"))
+    _spool(monkeypatch)
+    calls = []
+    monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "permissions_update_needed"
+    assert len(calls) == 1
+    _assert_handed_over(result)
+    assert result["missing_permissions"]
+    assert "redirect_uri" in result
+    mock_auth.store.remove_active.assert_not_called()
+
+
+def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
+    import server
+    from token_store import Credential
+
+    mock_auth = MagicMock()
+    mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.store.load_active.return_value = Credential(
+        refresh_token="rt", flow="a" * 64, generation=1.0,
+        account="user@example.com")
+    monkeypatch.setattr(server, "_auth", mock_auth)
+    monkeypatch.setattr(server, "_authenticated", True)
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+    broker.refuse = "deposit_refused"
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "link_not_handed_over"
+    assert result["auth_url"] is None
+    assert "gmail.compose" in result["instructions"]
+
+
+def test_rest_tools_work_on_old_grant(monkeypatch, tmp_path):
+    """A v2 credential file, as every install before this release has it, on
+    the real store, the real GmailAuth and real google-auth Credentials. Only
+    the wire is replaced: the token endpoint and Gmail's REST endpoint.
+
+    The refresh must carry no `scope` parameter (asking for the new scope on
+    an old grant fails `invalid_scope`), and list_send_as must reach Gmail's
+    REST API with the access token that refresh returned."""
+    import server
+    import auth_flow
+    import httplib2
+    from auth import GmailAuth
+    from google.auth.transport import requests as ga_requests
+
+    for key, val in {"GMAIL_CLIENT_ID": "client-id",
+                     "GMAIL_CLIENT_SECRET": "client-secret",
+                     "GMAIL_USER_EMAIL": "user@example.com"}.items():
+        monkeypatch.setenv(key, val)
+    (tmp_path / "oauth_token.json").write_text(json.dumps({
+        "v": 2, "refresh_token": "rt-v2", "flow": "a" * 64,
+        "generation": 5.0, "account": "user@example.com",
+        "committed_ts": 1.0}))
+
+    auth = GmailAuth(str(tmp_path))
+    auth.read_env()
+    auth.on_activate = server._rebuild_runtime
+    monkeypatch.setattr(server, "_auth", auth)
+    monkeypatch.setattr(server, "PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setattr(server, "_authenticated", False)
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_att", None)
+    monkeypatch.setattr(server, "_log", None)
+    monkeypatch.setattr(server, "AttachmentManager", MagicMock())
+    monkeypatch.setattr(server, "SentLog", MagicMock())
+    monkeypatch.setattr(server, "_flow_recover", auth_flow.recover)
+    monkeypatch.setattr(server, "_cb", MagicMock())
+
+    token_requests = []
+
+    class _TokenResponse:
+        status = 200
+        headers = {"content-type": "application/json"}
+        data = json.dumps({"access_token": "at-legacy", "expires_in": 3600,
+                           "token_type": "Bearer"}).encode()
+
+    def token_endpoint(self, url, method="GET", body=None, headers=None, **kw):
+        token_requests.append(body if isinstance(body, str) else body.decode())
+        return _TokenResponse()
+    monkeypatch.setattr(ga_requests.Request, "__call__", token_endpoint)
+
+    rest_requests = []
+
+    def gmail_rest(self, uri, method="GET", body=None, headers=None, **kw):
+        rest_requests.append((uri, dict(headers or {})))
+        payload = {"sendAs": [{"sendAsEmail": "user@example.com",
+                               "isPrimary": True,
+                               "verificationStatus": "accepted"}]}
+        return (httplib2.Response({"status": "200",
+                                   "content-type": "application/json"}),
+                json.dumps(payload).encode())
+    monkeypatch.setattr(httplib2.Http, "request", gmail_rest)
+
+    aliases = json.loads(server.list_send_as())
+
+    assert token_requests, "the stored credential was never refreshed"
+    assert all("scope" not in body for body in token_requests), \
+        "an old grant was refreshed asking for scopes it does not carry"
+    assert len(rest_requests) == 1
+    uri, headers = rest_requests[0]
+    assert "/gmail/v1/users/me/settings/sendAs" in uri
+    assert headers.get("authorization") == "Bearer at-legacy"
+    assert aliases and aliases[0]["send_as_email"] == "user@example.com"
+    assert auth.active_scopes == ()
 
 
 def test_setup_gmail_does_not_mint_on_a_transient_refresh_failure(monkeypatch):
@@ -992,6 +1220,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="someone.else@example.com")
@@ -1033,9 +1262,10 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     from token_store import Credential
 
     cred = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
-                      account="user@example.com")
+                      account="user@example.com", scopes=FULL_GRANT)
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = cred
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
@@ -1210,9 +1440,10 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
-        account="user@example.com")
+        account="user@example.com", scopes=FULL_GRANT)
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
     _spool(monkeypatch)
@@ -1294,23 +1525,31 @@ def test_download_refuses_over_25_mb_even_with_the_limit_disabled(monkeypatch, t
     mc.get_attachment_data.assert_not_called()
 
 
-def test_send_email_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
+def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
+    import asyncio
     import casa_handoff
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
     mc.send_email.return_value = "sent"
-    monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None)))
+    monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None),
+                                                  path=str(tmp_path / "sent_log.json")))
+    google = MagicMock()
+    monkeypatch.setattr(server, "_google", google)
     zip_path = casa_handoff.publish("accounting", "q3.zip", data=b"PK")["path"]
-    server.send_email(to="a@b.c", subject="s", body="b", attachment_paths=[zip_path])
+    asyncio.run(server.send_message(to=["a@b.cc"], subject="s", body="b",
+                                    attachment_paths=[zip_path], from_address="me@b.cc"))
     assert mc.send_email.call_args.args[3] == [("q3.zip", b"PK")]
 
     token = tmp_path / "data" / "gmail_token.json"
     token.write_bytes(b"secret")
     mc.send_email.reset_mock()
-    with pytest.raises(ValueError):
-        server.send_email(to="a@b.c", subject="s", body="b",
-                          attachment_paths=[zip_path, str(token)])
+    for from_address in ("me@b.cc", ""):       # neither backend sends
+        with pytest.raises(ValueError):
+            asyncio.run(server.send_message(to=["a@b.cc"], subject="s", body="b",
+                                            attachment_paths=[zip_path, str(token)],
+                                            from_address=from_address))
     mc.send_email.assert_not_called()
+    google.call.assert_not_called()
 
 
 # ── String arguments reach the tools verbatim through the SDK (#9) ─────────
@@ -1368,7 +1607,9 @@ def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
                 continue
             for value in _JSON_SHAPED:
                 kwargs = meta.validate_arguments({field: value} | {
-                    f: "x" for f, i in meta.arg_model.model_fields.items()
+                    f: {} if isinstance(i.annotation, type) and issubclass(i.annotation, dict)
+                    else [] if typing.get_origin(i.annotation) is list else "x"
+                    for f, i in meta.arg_model.model_fields.items()
                     if f != field and i.is_required()})
                 assert kwargs[field] == value, (tool.name, field, value)
                 checked += 1
@@ -1396,17 +1637,17 @@ def test_sync_tools_do_not_overlap(monkeypatch):
         return run
 
     client = MagicMock()
-    client.list_labels.side_effect = backend("list_labels")
+    client.list_send_as.side_effect = backend("list_send_as")
     client.list_filters.side_effect = backend("list_filters")
     monkeypatch.setattr(server, "_client", client)
 
     async def both():
-        await asyncio.gather(server.mcp.call_tool("list_labels", {}),
+        await asyncio.gather(server.mcp.call_tool("list_send_as", {}),
                              server.mcp.call_tool("list_filters", {}))
         return threading.get_ident()
 
     loop_thread = asyncio.run(both())
-    assert sorted(c[0] for c in calls) == ["list_filters", "list_labels"]
+    assert sorted(c[0] for c in calls) == ["list_filters", "list_send_as"]
     assert {c[1] for c in calls} == {loop_thread}
     first, second = sorted(calls, key=lambda c: c[2])
     assert first[3] <= second[2], (first, second)
@@ -1430,36 +1671,45 @@ def test_protected_summaries_use_only_required_args():
 
 def test_new_protected_summaries_are_the_designed_sentences():
     summaries = {e["name"]: e.get("summary") for e in _manifest()["casa"]["protectedTools"]}
-    assert summaries["create_filter"] == "Create a Gmail filter for new mail matching: {query}"
+    assert summaries["create_filter"] == "Create a Gmail filter (see the criteria)"
     assert summaries["delete_filter"] == "Delete the Gmail filter: {description}"
     assert summaries["delete_label"] == ('Delete the Gmail label "{label}" (mail stays, '
                                          'the label comes off every message)')
+    assert summaries["allow_reading"] == (
+        "Let the assistant read an email from an outside sender ({tool})")
+    assert summaries["allow_reading_always"] == (
+        "Let the assistant read mail from outside senders with {tool} for about 90 "
+        "days (Google keeps this permission; it is not shown in Casa)")
+    assert summaries["send_message"] == "Send an email: {subject}"
+    assert summaries["reply"] == "Reply to an email"
+    assert summaries["forward"] == "Forward an email"
 
 
-# ── v0.14.0: cc and bcc on send_email and reply_to_thread ──────────────────
+# ── cc and bcc on send_message, reply and forward ─────────────────────────
 # cc and bcc are optional, so they cannot be summary placeholders (see above:
 # an absent one sends the operator the raw-arguments card for every plain
-# send). The sentence names them in words instead; Casa's approval card lists
-# every argument the call carries, a bcc included.
+# send), and since 0.17.0 the recipients are lists, which Casa does not
+# interpolate. The summaries name only scalars; Casa's approval card lists
+# every argument the call carries, every recipient and a bcc included.
 
-def test_protected_summary_mentions_cc_bcc():
-    summaries = {e["name"]: e.get("summary") for e in _manifest()["casa"]["protectedTools"]}
-    assert summaries["send_email"] == "Send email to {to} (and to any cc or bcc listed): {subject}"
-    assert summaries["reply_to_thread"] == "Reply to: {display_subject} (and to any cc or bcc listed)"
-
-
-def test_send_and_reply_take_optional_cc_and_bcc():
+def test_send_reply_and_forward_take_optional_cc_and_bcc():
     import server
-    for name in ("send_email", "reply_to_thread"):
+    for name in ("send_message", "reply", "forward"):
         params = inspect.signature(getattr(server, name)).parameters
         for field in ("cc", "bcc"):
-            assert params[field].default == "", (name, field)
+            assert params[field].default is None, (name, field)
+        assert params["to"].default is inspect.Parameter.empty, name
 
 
 
 # --- post-cap fix: a changed cc or bcc is a new send, not a duplicate ---
-# Real SentLog on disk, real GmailClient over a stub Gmail service: the
-# Gmail send call count and the captured MIME are the evidence.
+# Real SentLog on disk, real GmailClient over a stub Gmail service (the
+# from_address path, which sends by REST): the Gmail send call count and the
+# captured MIME are the evidence. The same rules over Google are in
+# test_server_google_send.py.
+
+ALIAS = "alias@b.com"
+
 
 def _real_send_stack(monkeypatch, tmp_path):
     import server
@@ -1471,15 +1721,29 @@ def _real_send_stack(monkeypatch, tmp_path):
     client._service = service
     send = service.users.return_value.messages.return_value.send
     send.return_value.execute.side_effect = lambda: {"id": f"m{send.call_count}"}
-    service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
-        "messages": [{"id": "x", "threadId": "thr1", "payload": {"headers": [
+    service.users.return_value.messages.return_value.get.return_value.execute.return_value = {
+        "id": "x", "threadId": "thr1", "payload": {"headers": [
             {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
-            {"name": "Message-ID", "value": "<orig@mail>"}]}}]}
+            {"name": "Message-ID", "value": "<orig@mail>"}]}}
     log_path = tmp_path / "sent_log.json"
     monkeypatch.setattr(server, "_client", client)
     monkeypatch.setattr(server, "_log", SentLog(str(log_path)))
+    monkeypatch.setattr(server, "_google", MagicMock())   # never reached by from_address
     _setup_authenticated(monkeypatch)
     return server, send, log_path
+
+
+def _send(server, **kwargs):
+    import asyncio
+    return json.loads(asyncio.run(server.send_message(
+        **{"to": ["to@b.com"], "subject": "S", "body": "b", "from_address": ALIAS} | kwargs)))
+
+
+def _reply(server, **kwargs):
+    import asyncio
+    return json.loads(asyncio.run(server.reply(
+        **{"messageId": "x", "to": ["alice@example.org"], "body": "b", "from_address": ALIAS}
+        | kwargs)))
 
 
 def _cc_of_last_send(send):
@@ -1492,40 +1756,36 @@ def _cc_of_last_send(send):
 
 def test_same_request_id_and_same_recipients_is_already_sent(monkeypatch, tmp_path):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    first = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                         cc="a@x.com, Bob <b@x.com>", bcc="h@x.com"))
+    first = _send(server, request_id="r1", cc=["a@x.com", "Bob <b@x.com>"], bcc=["h@x.com"])
     assert first["already_sent"] is False and send.call_count == 1
     # same address set: other order, other display name, domain case
-    again = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                         cc="b@X.COM, a@x.com", bcc="Hidden <h@x.com>"))
+    again = _send(server, request_id="r1", cc=["b@X.COM", "a@x.com"], bcc=["Hidden <h@x.com>"])
     assert again == {"message_id": first["message_id"], "already_sent": True}
     assert send.call_count == 1
 
 
-@pytest.mark.parametrize("field,value", [("cc", "a@x.com, new@x.com"), ("bcc", "new@x.com"),
-                                         ("cc", "A@x.com")])
+@pytest.mark.parametrize("field,value", [("cc", ["a@x.com", "new@x.com"]), ("bcc", ["new@x.com"]),
+                                         ("cc", ["A@x.com"])])
 def test_same_request_id_with_a_changed_cc_or_bcc_sends_and_records_it(monkeypatch, tmp_path, field, value):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", cc="a@x.com")
+    _send(server, request_id="r1", cc=["a@x.com"])
     assert send.call_count == 1
-    args = {"cc": "a@x.com", "bcc": ""} | {field: value}
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", **args))
+    args = {"cc": ["a@x.com"], "bcc": []} | {field: value}
+    out = _send(server, request_id="r1", **args)
     assert out["already_sent"] is False and send.call_count == 2
     if field == "cc":
-        assert _cc_of_last_send(send) == sorted(v.strip() for v in value.split(","))
+        assert _cc_of_last_send(send) == sorted(value)
     # the new set is now the recorded one
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", **args))
+    out = _send(server, request_id="r1", **args)
     assert out["already_sent"] is True and send.call_count == 2
 
 
 def test_reply_with_the_same_request_id_and_an_added_cc_sends(monkeypatch, tmp_path):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b", request_id="r2")
-    out = json.loads(server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b",
-                                            request_id="r2"))
+    _reply(server, request_id="r2")
+    out = _reply(server, request_id="r2")
     assert out["already_sent"] is True and send.call_count == 1
-    out = json.loads(server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b",
-                                            request_id="r2", cc="acct@b.com"))
+    out = _reply(server, request_id="r2", cc=["acct@b.com"])
     assert out["already_sent"] is False and send.call_count == 2
     assert _cc_of_last_send(send) == ["acct@b.com"]
 
@@ -1538,7 +1798,7 @@ def _legacy_entry(log_path, to="to@b.com", subject="S"):
 def test_a_legacy_entry_matches_a_call_with_no_cc_or_bcc(monkeypatch, tmp_path):
     server, send, log_path = _real_send_stack(monkeypatch, tmp_path)
     _legacy_entry(log_path)
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1"))
+    out = _send(server, request_id="r1")
     assert out == {"message_id": "old", "already_sent": True}
     assert send.call_count == 0
 
@@ -1547,10 +1807,10 @@ def test_a_legacy_entry_matches_a_call_with_no_cc_or_bcc(monkeypatch, tmp_path):
 def test_a_legacy_entry_does_not_match_a_call_with_cc_or_bcc(monkeypatch, tmp_path, field):
     server, send, log_path = _real_send_stack(monkeypatch, tmp_path)
     _legacy_entry(log_path)
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                       **{field: "acct@b.com"}))
+    out = _send(server, request_id="r1", **{field: ["acct@b.com"]})
     assert out["already_sent"] is False and send.call_count == 1
-    assert json.loads(log_path.read_text())["r1"][field] == ["acct@b.com"]
+    legacy, new = json.loads(log_path.read_text())["r1"]["receipts"]  # the legacy one is kept
+    assert legacy["message_id"] == "old" and new[field] == ["acct@b.com"]
 
 
 # ── v0.15.0: an attachment into the user's chat, delivered by Casa ─────────

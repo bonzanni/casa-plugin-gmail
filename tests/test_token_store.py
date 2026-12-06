@@ -17,7 +17,7 @@ def test_load_active_absent_returns_none(tmp_path):
 
 def test_stage_then_load_staged_roundtrips(tmp_path):
     s = store(tmp_path)
-    s.stage("rt-1", "a" * 64, 123.5)
+    s.stage("rt-1", "a" * 64, 123.5, ())
     got = s.load_staged()
     assert got.refresh_token == "rt-1"
     assert got.flow == "a" * 64
@@ -29,13 +29,13 @@ def test_stage_normalizes_null_minted_ts_to_zero(tmp_path):
     """Casa legitimately reports minted_ts: null; persisting None would make the
     (generation, flow) supersession tuple incomparable."""
     s = store(tmp_path)
-    s.stage("rt-1", "a" * 64, None)
+    s.stage("rt-1", "a" * 64, None, ())
     assert s.load_staged().generation == 0.0
 
 
 def test_stage_writes_atomically_leaving_no_temp(tmp_path):
     s = store(tmp_path)
-    s.stage("rt-1", "a" * 64, 1.0)
+    s.stage("rt-1", "a" * 64, 1.0, ())
     names = [p.name for p in Path(tmp_path).iterdir()]
     assert names == ["oauth_token.staged.json"]
 
@@ -86,7 +86,7 @@ def test_a_crash_between_temp_write_and_replace_leaves_the_previous_file_intact(
 
 def test_promote_moves_staged_to_active_with_account(tmp_path):
     s = store(tmp_path)
-    s.stage("rt-1", "a" * 64, 7.0)
+    s.stage("rt-1", "a" * 64, 7.0, ())
     cred = s.promote("a" * 64, "user@example.com")
 
     assert cred.account == "user@example.com"
@@ -101,7 +101,7 @@ def test_promote_refuses_when_staged_flow_changed(tmp_path):
     """Guards against a slot replaced under a concurrent verifier."""
     from token_store import StagedFlowMismatch
     s = store(tmp_path)
-    s.stage("rt-other", "b" * 64, 7.0)
+    s.stage("rt-other", "b" * 64, 7.0, ())
     with pytest.raises(StagedFlowMismatch):
         s.promote("a" * 64, "user@example.com")
 
@@ -110,7 +110,7 @@ def test_promote_refusal_leaves_stage_and_active_untouched(tmp_path):
     from token_store import StagedFlowMismatch
     s = store(tmp_path)
     s.write_active(_cred("rt-old", "c" * 64, 1.0, "old@example.com"))
-    s.stage("rt-other", "b" * 64, 7.0)
+    s.stage("rt-other", "b" * 64, 7.0, ())
     with pytest.raises(StagedFlowMismatch):
         s.promote("a" * 64, "user@example.com")
 
@@ -132,7 +132,7 @@ def _cred(rt, flow, gen, account):
 def test_discard_staged_is_idempotent(tmp_path):
     s = store(tmp_path)
     s.discard_staged()
-    s.stage("rt-1", "a" * 64, 1.0)
+    s.stage("rt-1", "a" * 64, 1.0, ())
     s.discard_staged()
     s.discard_staged()
     assert s.load_staged() is None
@@ -161,7 +161,7 @@ def test_write_active_roundtrips_v2_schema(tmp_path):
     s = store(tmp_path)
     s.write_active(_cred("rt-x", "d" * 64, 42.0, "a@b.c"))
     raw = json.loads((Path(tmp_path) / "oauth_token.json").read_text())
-    assert raw["v"] == 2
+    assert raw["v"] == 3
     assert raw["flow"] == "d" * 64
     assert raw["generation"] == 42.0
     assert "committed_ts" in raw
@@ -170,7 +170,7 @@ def test_write_active_roundtrips_v2_schema(tmp_path):
 def test_files_written_with_0o600_permissions(tmp_path):
     """Credential files hold refresh tokens: they must be written 0o600."""
     s = store(tmp_path)
-    s.stage("rt-1", "a" * 64, 1.0)
+    s.stage("rt-1", "a" * 64, 1.0, ())
     staged_path = Path(tmp_path) / "oauth_token.staged.json"
     assert stat.S_IMODE(os.stat(staged_path).st_mode) == 0o600
 
@@ -296,3 +296,41 @@ def test_a_notice_with_no_recorded_count_is_treated_as_never_offered(tmp_path):
                               "offered": "lots"}]}
     ))
     assert store(tmp_path).peek_notices() == ["wrong account", "dead flow"]
+
+
+ALL_SCOPES = (
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+)
+
+
+def test_v2_credential_loads_with_empty_scopes(tmp_path):
+    (Path(tmp_path) / "oauth_token.json").write_text(json.dumps({
+        "v": 2, "refresh_token": "rt-v2", "flow": "a" * 64, "generation": 5.0,
+        "account": "a@b.c", "committed_ts": 1.0}))
+    got = store(tmp_path).load_active()
+    assert got.refresh_token == "rt-v2"
+    assert got.account == "a@b.c"
+    assert got.scopes == ()
+
+
+def test_stage_records_scopes_and_promote_carries_them(tmp_path):
+    s = store(tmp_path)
+    s.stage("rt-1", "a" * 64, 1.0, ALL_SCOPES)
+    assert s.load_staged().scopes == ALL_SCOPES
+
+    promoted = s.promote("a" * 64, "a@b.c")
+
+    assert promoted.scopes == ALL_SCOPES
+    assert s.load_active().scopes == ALL_SCOPES
+    raw = json.loads((Path(tmp_path) / "oauth_token.json").read_text())
+    assert raw["v"] == 3
+    assert raw["scopes"] == list(ALL_SCOPES)
+
+
+def test_malformed_scopes_load_as_empty(tmp_path):
+    (Path(tmp_path) / "oauth_token.json").write_text(json.dumps({
+        "v": 3, "refresh_token": "rt", "scopes": "gmail.modify"}))
+    assert store(tmp_path).load_active().scopes == ()

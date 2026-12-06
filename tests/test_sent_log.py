@@ -73,6 +73,107 @@ def test_persistence_across_instances(tmp_path):
 
 
 
+# --- final review A1: one request_id, a receipt per recipients and subject ---
+
+def test_a_reused_request_id_keeps_the_earlier_receipt(tmp_path):
+    """Send to A, then to B with the same request_id: a retry to A is still
+    answered already sent."""
+    log = make_log(tmp_path)
+    log.record("r", "msg-a", ["a@x.com"], "S")
+    assert log.check("r", ["b@x.com"], "S") is None
+    log.record("r", "msg-b", ["b@x.com"], "S")
+    assert log.check("r", ["a@x.com"], "S") == "msg-a"
+    assert log.check("r", ["b@x.com"], "S") == "msg-b"
+    log.record("r", "msg-a2", ["a@x.com"], "S")          # the same send again
+    receipts = json.loads((tmp_path / "sent_log.json").read_text())["r"]["receipts"]
+    assert [r["message_id"] for r in receipts] == ["msg-b", "msg-a2"]
+
+
+def test_a_legacy_record_survives_a_reused_request_id(tmp_path):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": {
+        "message_id": "old", "timestamp": "2026-11-15T10:00:00+00:00",
+        "to": "a@b.com", "subject": "S"}}))
+    log = make_log(tmp_path)
+    log.record("r", "new", ["c@b.com"], "S")
+    assert log.check("r", ["a@b.com"], "S") == "old"
+    assert log.check("r", ["c@b.com"], "S") == "new"
+
+
+def test_cleanup_drops_old_receipts_one_by_one(tmp_path):
+    from datetime import datetime, timezone, timedelta
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "sent_log.json").write_text(json.dumps({
+        "mixed": {"receipts": [
+            {"message_id": "m-old", "timestamp": old, "to": ["a@b.com"], "subject": "S"},
+            {"message_id": "m-new", "timestamp": now, "to": ["b@b.com"], "subject": "S"}]},
+        "gone": {"receipts": [{"message_id": "g", "timestamp": old, "to": ["a@b.com"],
+                               "subject": "S"}]},
+        "legacy": {"message_id": "l", "timestamp": old, "to": "a@b.com", "subject": "S"},
+    }))
+    log = make_log(tmp_path)
+    log.cleanup()
+    on_disk = json.loads((tmp_path / "sent_log.json").read_text())
+    assert set(on_disk) == {"mixed"}
+    assert [r["message_id"] for r in on_disk["mixed"]["receipts"]] == ["m-new"]
+    # The top-level fields follow the latest receipt that is left.
+    assert on_disk["mixed"]["message_id"] == "m-new" and on_disk["mixed"]["to"] == "b@b.com"
+    assert log.check("mixed", ["b@b.com"], "S") == "m-new"
+    assert log.check("mixed", ["a@b.com"], "S") is None
+
+
+# --- a rollback to 0.16.x still reads a 0.17.0 log ---
+
+_OLD = "sent_log_0_16_1.py"
+_HEADER_LINES = 4
+
+
+def _sent_log_0_16_1():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("sent_log_0_16_1",
+                                                  Path(__file__).parent / _OLD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_0_16_1_copy_is_the_released_file():
+    import subprocess
+    from pathlib import Path
+    shown = subprocess.run(["git", "show", "df4e9ec:server/sent_log.py"],
+                           cwd=Path(__file__).parent, capture_output=True, text=True)
+    if shown.returncode != 0:
+        pytest.skip("this checkout has no 0.16.1 history (CI checks out one commit)")
+    copy = (Path(__file__).parent / _OLD).read_text().split("\n", _HEADER_LINES)[_HEADER_LINES]
+    assert copy == shown.stdout
+
+
+def test_a_0_17_0_log_is_read_by_0_16_x(tmp_path):
+    """Two receipts under one request_id, written by 0.17.0: 0.16.x loads,
+    checks, records and cleans the log without an exception, and still knows
+    the latest send of each request_id. 0.17.0 then still has every receipt."""
+    log = make_log(tmp_path)
+    log.record("r", "msg-a", ["a@x.com"], "S")
+    log.record("r", "msg-b", ["Bee <b@x.com>"], "S", cc=["c@X.com"])
+    log.record("r2", "msg-2", ["d@x.com", "e@x.com"], "T")
+
+    old = _sent_log_0_16_1().SentLog(str(tmp_path / "sent_log.json"))
+    assert old.check("r", "b@x.com", "S", cc="c@x.com") == "msg-b"
+    assert old.check("r2", "d@x.com, e@x.com", "T") == "msg-2"
+    assert old.check("r", "a@x.com", "S") is None       # 0.16.x knows the latest only
+    old.cleanup()
+    old.record("r3", "msg-3", "f@x.com", "U")
+    assert old.check("r", "b@x.com", "S", cc="c@x.com") == "msg-b"
+
+    assert log.check("r", ["a@x.com"], "S") == "msg-a"
+    assert log.check("r", ["b@x.com"], "S", cc=["c@x.com"]) == "msg-b"
+    assert log.check("r3", ["f@x.com"], "U") == "msg-3"
+    # 0.16.x overwrote a request_id: 0.17.0 reads its record as a legacy one.
+    old.record("r", "msg-c", "g@x.com", "S")
+    assert log.check("r", ["g@x.com"], "S") == "msg-c"
+
+
 # --- cc and bcc are part of the key (post-cap fix) ---
 
 def test_cc_and_bcc_are_compared_as_address_sets(tmp_path):
@@ -87,7 +188,7 @@ def test_cc_and_bcc_are_compared_as_address_sets(tmp_path):
 def test_record_stores_the_address_sets(tmp_path):
     log = make_log(tmp_path)
     log.record("r", "m", "a@b.com", "S", cc="Z <z@X.com>, a@x.com")
-    entry = json.loads((tmp_path / "sent_log.json").read_text())["r"]
+    [entry] = json.loads((tmp_path / "sent_log.json").read_text())["r"]["receipts"]
     assert entry["cc"] == ["a@x.com", "z@x.com"] and entry["bcc"] == []
 
 
@@ -98,6 +199,59 @@ def test_a_legacy_entry_matches_only_empty_cc_and_bcc(tmp_path):
     assert log.check("r", "a@b.com", "S") == "m"
     assert log.check("r", "a@b.com", "S", cc="c@x.com") is None
     assert log.check("r", "a@b.com", "S", bcc="c@x.com") is None
+
+
+# --- 0.17.0: recipient lists; records from 0.15.0/0.16.0 still count ---
+
+def test_lists_and_comma_strings_compare_as_address_sets(tmp_path):
+    log = make_log(tmp_path)
+    log.record("r", "m", ["Bob <b@x.com>", "a@B.com"], "S", cc=["c@x.com"], bcc=[])
+    assert log.check("r", "a@b.com, b@x.com", "S", cc="C <c@X.com>") == "m"
+    assert log.check("r", ["b@x.com", "a@b.com"], "S", cc=["c@x.com"], bcc=None) == "m"
+    assert log.check("r", ["a@b.com"], "S", cc=["c@x.com"]) is None
+    [entry] = json.loads((tmp_path / "sent_log.json").read_text())["r"]["receipts"]
+    assert entry["to"] == ["a@b.com", "b@x.com"] and entry["cc"] == ["c@x.com"]
+
+
+@pytest.mark.parametrize("stored", ["a@b.com", "Alice <a@b.com>", "a@B.COM"])
+def test_a_legacy_comma_string_matches_a_new_list(tmp_path, stored):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": {
+        "message_id": "m", "timestamp": "2026-11-15T10:00:00+00:00", "to": stored,
+        "subject": "S", "cc": [], "bcc": []}}))
+    log = make_log(tmp_path)
+    assert log.check("r", ["a@b.com"], "S", cc=[], bcc=[]) == "m"
+    assert log.check("r", ["other@b.com"], "S") is None
+
+
+_THREAD_RECORD = {"message_id": "old-reply", "timestamp": "2026-11-15T10:00:00+00:00",
+                  "to": "18c2f3a4b5c6d7e8", "subject": "Re: Hello"}
+
+
+def test_a_legacy_reply_record_never_raises_and_counts_only_for_reply(tmp_path):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": _THREAD_RECORD}))
+    log = make_log(tmp_path)
+    assert log.check("r", ["a@b.com"], "Re: Hello") is None
+    assert log.check("r", ["a@b.com"], "reply to msg-1", cc=["c@x.com"], reply=True) == "old-reply"
+    assert log.check("other", ["a@b.com"], "reply to msg-1", reply=True) is None
+    # Recording over it (a send that reused the id) does not raise either.
+    log.record("r", "new", ["a@b.com"], "S")
+    assert log.check("r", ["a@b.com"], "S") == "new"
+
+
+def test_a_reply_check_compares_a_new_record_as_usual(tmp_path):
+    log = make_log(tmp_path)
+    log.record("r", "m", ["a@b.com"], "reply to msg-1")
+    assert log.check("r", ["a@b.com"], "reply to msg-1", reply=True) == "m"
+    assert log.check("r", ["a@b.com"], "reply to msg-2", reply=True) is None
+    assert log.check("r", ["x@b.com"], "reply to msg-1", reply=True) is None
+
+
+@pytest.mark.parametrize("value", [["not an address"], "a@x.com; b@x.com", [""], ["a@x.com,"]])
+def test_a_value_that_is_not_an_address_list_never_raises(tmp_path, value):
+    log = make_log(tmp_path)
+    assert log.check("r", value, "S", cc=value, bcc=value) is None
+    log.record("r", "m", value, "S", cc=value)
+    assert log.check("r", value, "S", cc=value) == "m"
 
 
 # --- several server processes share one log ---

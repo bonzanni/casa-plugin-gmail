@@ -6,6 +6,7 @@ left on disk and what Google was asked, not only the verdict.
 import inspect
 import io
 import json
+import os
 import threading
 import urllib.error
 
@@ -35,7 +36,7 @@ def _populated(tmp_path, *, staged=False):
     store = TokenStore(str(tmp_path))
     store.write_active(Credential("rt-active", "f1", 1.0, "user@example.com"))
     if staged:
-        store.stage("rt-staged", "f2", 2.0)
+        store.stage("rt-staged", "f2", 2.0, ())
     store.queue_notice("k", "a notice")
     (tmp_path / "sent_log.json").write_text("{}")
     (tmp_path / "saved" / "tax").mkdir(parents=True)
@@ -43,6 +44,10 @@ def _populated(tmp_path, *, staged=False):
     (tmp_path / "attachments" / "cache").mkdir(parents=True)
     (tmp_path / "sent_log.json.corrupt.1").write_text("x")
     return store
+
+
+# The lock files every erase leaves (it makes the sends lock if missing).
+_LOCKS = sorted([LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME])
 
 
 def _names(path):
@@ -55,7 +60,7 @@ def test_everything_revokes_every_grant_then_leaves_nothing(tmp_path):
     result = erasure.erase(store, keep_sign_in=False, revoke=google)
     assert result["erasure"] == "complete"
     assert sorted(google.asked) == ["rt-active", "rt-staged"]
-    assert _names(tmp_path) == [LOCK_NAME, sent_log.LOCK_NAME]
+    assert _names(tmp_path) == _LOCKS
     assert "Revoked" in result["report"]
 
 
@@ -64,7 +69,7 @@ def test_a_token_google_already_invalidated_counts_as_revoked(tmp_path):
     result = erasure.erase(store, keep_sign_in=False,
                            revoke=_Google(("already_invalid", "")))
     assert result["erasure"] == "complete"
-    assert _names(tmp_path) == [LOCK_NAME, sent_log.LOCK_NAME]
+    assert _names(tmp_path) == _LOCKS
 
 
 def test_an_unconfirmed_revocation_keeps_that_token_and_is_incomplete(tmp_path):
@@ -75,13 +80,13 @@ def test_an_unconfirmed_revocation_keeps_that_token_and_is_incomplete(tmp_path):
     assert result["erasure"] == "incomplete"
     # The unrevoked grant's file stays so a second run can still revoke it;
     # the confirmed one and all the data are gone.
-    assert _names(tmp_path) == [LOCK_NAME, "oauth_token.json", sent_log.LOCK_NAME]
+    assert _names(tmp_path) == sorted(_LOCKS + ["oauth_token.json"])
     assert "could not reach Google (boom)" in result["report"]
     assert erasure.PERMISSIONS_PAGE in result["report"]
     # A second run with Google reachable finishes the job.
     again = erasure.erase(store, keep_sign_in=False, revoke=_Google())
     assert again["erasure"] == "complete"
-    assert _names(tmp_path) == [LOCK_NAME, sent_log.LOCK_NAME]
+    assert _names(tmp_path) == _LOCKS
 
 
 @pytest.mark.parametrize("slot", ["oauth_token.json", "oauth_token.staged.json"])
@@ -100,17 +105,17 @@ def test_a_token_left_by_an_interrupted_write_is_revoked_first(tmp_path, monkeyp
         if slot == "oauth_token.json":
             store.write_active(Credential("rt-tmp", "f", 1.0, "user@example.com"))
         else:
-            store.stage("rt-tmp", "f", 1.0)
+            store.stage("rt-tmp", "f", 1.0, ())
     monkeypatch.undo()
     assert _names(tmp_path) == [f".{slot}.tmp"]
     google = _Google(("failed", "Google answered 503"))
     result = erasure.erase(store, keep_sign_in=False, revoke=google)
     assert google.asked == ["rt-tmp"]
     assert result["erasure"] == "incomplete"
-    assert _names(tmp_path) == sorted([LOCK_NAME, sent_log.LOCK_NAME, f".{slot}.tmp"])
+    assert _names(tmp_path) == sorted([LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME, f".{slot}.tmp"])
     result = erasure.erase(store, keep_sign_in=False, revoke=_Google())
     assert result["erasure"] == "complete"
-    assert _names(tmp_path) == [LOCK_NAME, sent_log.LOCK_NAME]
+    assert _names(tmp_path) == _LOCKS
 
 
 CREDENTIAL_FILES = ["oauth_token.json", "oauth_token.staged.json",
@@ -159,7 +164,7 @@ def test_a_credential_file_that_cannot_be_read_is_kept_and_incomplete(tmp_path, 
     monkeypatch.undo()
     assert result["erasure"] == "incomplete"
     assert google.asked == []
-    assert _names(tmp_path) == [LOCK_NAME, "oauth_token.json", sent_log.LOCK_NAME]
+    assert _names(tmp_path) == sorted(_LOCKS + ["oauth_token.json"])
 
 
 def test_a_short_os_write_still_writes_the_whole_credential(tmp_path, monkeypatch):
@@ -167,7 +172,7 @@ def test_a_short_os_write_still_writes_the_whole_credential(tmp_path, monkeypatc
     real = token_store.os.write
     monkeypatch.setattr(token_store.os, "write", lambda fd, b: real(fd, bytes(b[:5])))
     store = TokenStore(str(tmp_path))
-    store.stage("rt-long-enough-to-need-several-writes", "f", 1.0)
+    store.stage("rt-long-enough-to-need-several-writes", "f", 1.0, ())
     monkeypatch.undo()
     assert store.load_staged().refresh_token == "rt-long-enough-to-need-several-writes"
 
@@ -175,7 +180,7 @@ def test_a_short_os_write_still_writes_the_whole_credential(tmp_path, monkeypatc
 def test_one_token_in_both_slots_is_revoked_once(tmp_path):
     store = TokenStore(str(tmp_path))
     store.write_active(Credential("rt", "f1", 1.0, "user@example.com"))
-    store.stage("rt", "f1", 1.0)
+    store.stage("rt", "f1", 1.0, ())
     google = _Google()
     assert erasure.erase(store, keep_sign_in=False, revoke=google)["erasure"] == "complete"
     assert google.asked == ["rt"]
@@ -187,7 +192,7 @@ def test_data_only_keeps_exactly_the_sign_in_and_asks_google_nothing(tmp_path):
     result = erasure.erase(store, keep_sign_in=True, revoke=google)
     assert result["erasure"] == "complete"
     assert google.asked == []
-    assert _names(tmp_path) == sorted([LOCK_NAME, sent_log.LOCK_NAME,
+    assert _names(tmp_path) == sorted([LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME,
                                        "oauth_token.json",
                                        "oauth_token.staged.json",
                                        "pending_notices.json"])
@@ -226,7 +231,7 @@ def test_a_held_collect_lock_erases_nothing(tmp_path):
                                before_delete=lambda: ran.append(1))
     assert result["erasure"] == "incomplete"
     assert google.asked == [] and ran == []
-    assert _names(tmp_path) == before
+    assert _names(tmp_path) == sorted(set(before) | {sent_log.SENDS_LOCK_NAME})
 
 
 def test_a_deletion_that_fails_is_incomplete_and_named(tmp_path, monkeypatch):
@@ -264,6 +269,50 @@ def test_erase_spares_the_sent_log_lock_and_still_reports_complete(tmp_path, kee
     assert result["erasure"] == "complete"
     assert "Could not delete" not in result["report"]
     assert sent_log.LOCK_NAME not in result["report"]
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_a_send_holding_the_sends_lock_stops_the_erase(tmp_path, keep_sign_in):
+    """A send in another process holds the sends lock (shared, on a
+    descriptor of its own): the erase asks Google nothing, deletes nothing and
+    reports incomplete. Once the send is done, the same erase completes."""
+    import fcntl
+    store = _populated(tmp_path)
+    google = _Google()
+    send = os.open(tmp_path / sent_log.SENDS_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(send, fcntl.LOCK_SH)
+        before = _names(tmp_path)
+        result = erasure.erase(store, keep_sign_in=keep_sign_in, revoke=google)
+        assert result["erasure"] == "incomplete"
+        assert "being sent" in result["report"]
+        assert google.asked == [] and _names(tmp_path) == before
+    finally:
+        os.close(send)
+    result = erasure.erase(store, keep_sign_in=keep_sign_in, revoke=google)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / "sent_log.json").exists()
+    assert (tmp_path / sent_log.SENDS_LOCK_NAME).exists()
+
+
+def test_a_send_waits_while_an_erase_holds_the_sends_lock(tmp_path):
+    """The other way round: a send that starts during an erase waits for it,
+    then goes ahead on the same lock file."""
+    import anyio
+    path = str(tmp_path / "sent_log.json")
+    sent = threading.Event()
+
+    async def send():
+        async with sent_log.sending(path):
+            sent.set()
+
+    with sent_log.no_send_running(path) as free:
+        assert free
+        sender = threading.Thread(target=anyio.run, args=(send,), daemon=True)
+        sender.start()
+        assert not sent.wait(0.3)
+    assert sent.wait(_WAIT)
+    sender.join(_WAIT)
 
 
 def test_a_send_recorded_while_an_erase_runs_is_not_torn(tmp_path):

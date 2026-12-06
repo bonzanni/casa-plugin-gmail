@@ -264,6 +264,15 @@ def test_skill_tells_the_agent_already_connected_is_not_a_new_authorization():
     assert "do not report it as a new authorization" in text
 
 
+def test_skill_says_a_permissions_update_keeps_gmail_working():
+    """`permissions_update_needed` is a real link, but nothing is broken: the
+    agent must not report the connection as lost."""
+    text = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "`permissions_update_needed`" in text
+    assert "`missing_permissions`" in text
+    assert "keeps working" in text
+
+
 # ── Google refuses OAuth in an embedded (in-app) browser ──────────────────
 #
 # Confirmed by a controlled bisect on the operator's phone: same device, same
@@ -835,5 +844,41 @@ def test_readme_lists_every_served_tool():
     tools = _read(README).split("## Tools")[1].split("\n## ")[0]
     missing = [t for t in sorted(served) if f"| `{t}`" not in tools]
     assert not missing, f"README Tools table is missing {missing}"
-    assert "all twenty-three tools" in tools
+    assert "all forty-three tools" in tools
     assert "all fourteen" not in tools
+
+
+# ── v0.17.0: what still goes by the Gmail API is stated, not implied ───────
+
+_REST_SECTION = "### What still uses the Gmail API"
+_REST_TOOLS = [
+    "download_attachment", "send_attachment_to_chat", "save_attachment",
+    "list_attachments", "list_send_as", "bulk_manage", "search_emails",
+    "list_filters", "delete_filter", "delete_label",
+    "trash_message", "trash_thread", "mark_message_spam", "mark_thread_spam",
+    "unmark_message_spam", "unmark_thread_spam",
+    "erase_gmail", "erase_gmail_data", "setup_gmail", "gmail_auth_collect",
+]
+
+
+def test_readme_lists_rest_exceptions():
+    text = _read(README)
+    assert _REST_SECTION in text, "the README has no 'What still uses the Gmail API' section"
+    section = text.split(_REST_SECTION)[1].split("\n## ")[0].split("\n### ")[0]
+    missing = [t for t in _REST_TOOLS if f"`{t}`" not in section]
+    assert not missing, f"the section does not name {missing}"
+    assert "from_address" in section
+
+
+# ── final review A3: the request_id recipe keeps one ID per email ──────────
+
+def test_the_skill_request_id_is_made_once_per_email_and_kept_for_retries():
+    """A recipe that hashed recipients, subject and the plain body gave two
+    different HTML-only emails (empty body) the same ID, so the second was
+    answered already_sent and never went out."""
+    text = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "keep that exact ID for every retry of that same email" in text
+    assert "never derived from its content" in text
+    assert "A different email gets a new ID" in text
+    for recipe in ("hashlib", "body[:50]", "timestamp_minute"):
+        assert recipe not in text

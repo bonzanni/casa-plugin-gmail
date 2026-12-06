@@ -159,6 +159,12 @@ def cred(rt="rt", flow=None, gen=None, account="user@example.com"):
 
 
 FLOW = "a" * 64
+ALL = (
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+)
 
 
 def test_reconcile_no_stage_is_a_noop(tmp_path):
@@ -170,7 +176,7 @@ def test_reconcile_no_stage_is_a_noop(tmp_path):
 
 def test_reconcile_promotes_a_verified_stage(tmp_path):
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "user@example.com"
 
     assert reconcile_stage(auth, cb)[0] == "promoted"
@@ -183,7 +189,7 @@ def test_reconcile_promotes_a_verified_stage(tmp_path):
 def test_reconcile_acks_before_it_activates_nothing_is_lost(tmp_path):
     """Ordering pin: promote must precede ack."""
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "user@example.com"
     seen = {}
     cb.ack.side_effect = lambda h: seen.update(active=store.load_active())
@@ -195,7 +201,7 @@ def test_reconcile_acks_before_it_activates_nothing_is_lost(tmp_path):
 def test_reconcile_retains_stage_on_retryable_failure(tmp_path):
     from auth import RefreshRetryable
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshRetryable("timeout")
 
     assert reconcile_stage(auth, cb)[0] == "retain"
@@ -209,7 +215,7 @@ def test_reconcile_retains_on_an_unclassified_verification_failure(tmp_path):
     Unclassified must mean RETAIN — an escaping exception would wedge the slot
     and fail every future attempt at step 0."""
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = ValueError("Gmail API error 403: disabled")
 
     outcome, message = reconcile_stage(auth, cb)
@@ -225,7 +231,7 @@ def test_reconcile_retains_when_the_verified_account_is_blank(tmp_path):
     wrong-account verdict: acking and discarding here would throw away a stage
     that may be perfectly good."""
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = ""
 
     outcome, message = reconcile_stage(auth, cb)
@@ -241,7 +247,7 @@ def test_reconcile_does_not_ack_when_activation_fails(tmp_path):
     activate(). If it fails, the flow must stay unacked — the credential is
     already durably promoted and the next pass recovers it."""
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "user@example.com"
     auth.activate.side_effect = RuntimeError("attachment cache unwritable")
 
@@ -281,7 +287,7 @@ def test_reconcile_retains_a_stage_when_google_is_transiently_down(tmp_path, mon
         tmp_path, monkeypatch,
         RefreshError("server_error: backend error", retryable=True))
     cb = MagicMock()
-    auth.store.stage("rt-new", FLOW, 9.0)
+    auth.store.stage("rt-new", FLOW, 9.0, ALL)
 
     with patched:
         outcome, _message = reconcile_stage(auth, cb)
@@ -299,7 +305,7 @@ def test_reconcile_still_settles_a_genuinely_revoked_stage(tmp_path, monkeypatch
     auth, patched = _auth_with_real_refresh(
         tmp_path, monkeypatch, RefreshError("invalid_grant", retryable=False))
     cb = MagicMock()
-    auth.store.stage("rt-dead", FLOW, 9.0)
+    auth.store.stage("rt-dead", FLOW, 9.0, ALL)
 
     with patched:
         outcome, _message = reconcile_stage(auth, cb)
@@ -313,7 +319,7 @@ def test_reconcile_settles_a_terminally_dead_stage(tmp_path):
     """A revoked stage must not wedge the slot forever."""
     from auth import RefreshTerminal
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("invalid_grant")
 
     assert reconcile_stage(auth, cb)[0] == "settled"
@@ -325,7 +331,7 @@ def test_terminal_settle_acks_before_unlinking(tmp_path):
     """Unlinking first would leave a journal with no disposition."""
     from auth import RefreshTerminal
     from auth_flow import reconcile_stage
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("invalid_grant")
     seen = {}
     cb.ack.side_effect = lambda h: seen.update(staged=store.load_staged())
@@ -337,7 +343,7 @@ def test_terminal_settle_acks_before_unlinking(tmp_path):
 def test_reconcile_account_mismatch_discards_stage_and_keeps_active(tmp_path):
     from auth_flow import reconcile_stage
     auth, cb, store = build_env(
-        tmp_path, staged=("rt-new", FLOW, 9.0),
+        tmp_path, staged=("rt-new", FLOW, 9.0, ALL),
         active=cred(rt="rt-old", flow="b" * 64, gen=1.0))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
 
@@ -352,7 +358,7 @@ def test_reconcile_account_mismatch_discards_stage_and_keeps_active(tmp_path):
 def test_reconcile_unlinks_post_promote_residue(tmp_path):
     from auth_flow import reconcile_stage
     auth, cb, store = build_env(
-        tmp_path, staged=("rt-new", FLOW, 9.0),
+        tmp_path, staged=("rt-new", FLOW, 9.0, ALL),
         active=cred(rt="rt-new", flow=FLOW, gen=9.0))
 
     assert reconcile_stage(auth, cb)[0] == "none"
@@ -415,7 +421,7 @@ def test_recover_exits_on_missing_env_even_when_contended(tmp_path, monkeypatch)
 def test_recover_loads_active_before_reconciling_stage(tmp_path):
     """Ordering pin: validate_and_init runs before stage verification."""
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     order = []
     auth.validate_and_init.side_effect = lambda: order.append("validate_and_init")
 
@@ -438,7 +444,7 @@ def test_recover_holds_the_lock_through_reconcile_stage(tmp_path):
     past the `with collect_lock(...)` block.
     """
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     calls = {"n": 0}
     nested = {}
 
@@ -462,7 +468,7 @@ def test_recover_returns_error_when_reconcile_stage_raises(tmp_path, capsys):
     must still catch anything reconcile_stage does not."""
     from auth import RefreshTerminal
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("revoked")
     cb.ack.side_effect = RuntimeError("boom")
 
@@ -500,7 +506,7 @@ def _next_collect(auth):
 
 def test_startup_promotion_is_reported_by_the_next_collect(tmp_path):
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "user@example.com"
 
     assert recover(auth, cb) == "promoted"
@@ -513,7 +519,7 @@ def test_startup_wrong_account_rejection_is_reported_by_the_next_collect(tmp_pat
     """The case that matters most: the user granted from the wrong inbox and
     would otherwise get a neutral browser page and total silence in chat."""
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
 
     assert recover(auth, cb) == "settled"
@@ -525,7 +531,7 @@ def test_startup_wrong_account_rejection_is_reported_by_the_next_collect(tmp_pat
 def test_startup_terminal_settlement_is_reported_by_the_next_collect(tmp_path):
     from auth import RefreshTerminal
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("invalid_grant")
 
     assert recover(auth, cb) == "settled"
@@ -540,7 +546,7 @@ def test_the_notice_is_written_before_the_ack(tmp_path):
     the exact scenario the notice exists for."""
     from auth import RefreshTerminal
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("invalid_grant")
     seen = {}
     cb.ack.side_effect = lambda h: seen.update(notices=store.peek_notices())
@@ -562,7 +568,7 @@ def test_a_notice_survives_a_pass_that_raises_after_reading_it(tmp_path):
     """The notice is read, then cb.attempts() blows up — the tool
     errors out and the sentence must still be waiting for the retry."""
     from auth_flow import collect_pass, recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
     assert recover(auth, cb) == "settled"
 
@@ -582,7 +588,7 @@ def test_a_notice_survives_a_retried_collect_in_the_same_process(tmp_path):
     purges what the first returned, the user is told nothing was waiting when
     their authorization had in fact been rejected as the wrong account."""
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
     assert recover(auth, cb) == "settled"
 
@@ -600,7 +606,7 @@ def test_a_pass_that_raises_does_not_consume_an_offer(tmp_path):
     after peeking leaves the whole budget intact."""
     from token_store import NOTICE_OFFER_LIMIT
     from auth_flow import collect_pass, recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
     assert recover(auth, cb) == "settled"
 
@@ -622,7 +628,7 @@ def test_a_notice_is_offered_a_bounded_number_of_times_then_never_again(tmp_path
     disk, and no process identity is involved anywhere."""
     from token_store import NOTICE_OFFER_LIMIT, TokenStore
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.return_value = "someone-else@example.com"
     recover(auth, cb)
 
@@ -643,7 +649,7 @@ def test_a_failed_ack_does_not_queue_the_notice_twice(tmp_path):
     same flow the same way — and must not append the same sentence again."""
     from auth import RefreshTerminal
     from auth_flow import recover
-    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0))
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshTerminal("invalid_grant")
     cb.ack.side_effect = RuntimeError("casa unreachable")
 
@@ -669,7 +675,8 @@ def wire(tmp_path, attempts, active=None, staged=None):
     auth, cb, store = build_env(tmp_path, staged=staged, active=active)
     cb.attempts.return_value = attempts
     cb.resolve.return_value = fake_route()
-    auth.exchange_code.return_value = {"refresh_token": "rt-new", "access_token": "at"}
+    auth.exchange_code.return_value = {"refresh_token": "rt-new", "access_token": "at",
+                                       "scope": " ".join(ALL)}
     auth.refresh_and_verify.return_value = "user@example.com"
     return auth, cb, store
 
@@ -810,7 +817,8 @@ def test_terminal_exchange_falls_through_to_an_older_flow(tmp_path):
     auth, cb, store = wire(tmp_path, [attempt(NEW), attempt(OLD, minted_ts=50.0)])
     cb.collect.return_value = {"query": [["code", "c1"]]}
     auth.exchange_code.side_effect = [ExchangeTerminal("invalid_grant"),
-                                      {"refresh_token": "rt-old-flow", "access_token": "at"}]
+                                      {"refresh_token": "rt-old-flow", "access_token": "at",
+                                       "scope": " ".join(ALL)}]
 
     out = collect_pass(auth, cb)
     assert store.load_active().refresh_token == "rt-old-flow"
@@ -879,7 +887,7 @@ def test_retryable_exchange_ends_the_pass_without_acking(tmp_path):
 def test_retain_from_step0_ends_the_pass_before_any_attempt(tmp_path):
     from auth import RefreshRetryable
     from auth_flow import collect_pass
-    auth, cb, _ = wire(tmp_path, [attempt(NEW)], staged=("rt-s", "c" * 64, 5.0))
+    auth, cb, _ = wire(tmp_path, [attempt(NEW)], staged=("rt-s", "c" * 64, 5.0, ALL))
     auth.refresh_and_verify.side_effect = RefreshRetryable("timeout")
 
     collect_pass(auth, cb)
@@ -891,7 +899,7 @@ def test_a_settled_dead_stage_lets_a_later_flow_succeed(tmp_path):
     """Regression for a deadlock: the slot must not wedge."""
     from auth import RefreshTerminal
     from auth_flow import collect_pass
-    auth, cb, store = wire(tmp_path, [attempt(NEW)], staged=("rt-dead", "c" * 64, 5.0))
+    auth, cb, store = wire(tmp_path, [attempt(NEW)], staged=("rt-dead", "c" * 64, 5.0, ALL))
     cb.collect.return_value = {"query": [["code", "c1"]]}
     auth.refresh_and_verify.side_effect = [RefreshTerminal("revoked"),
                                            "user@example.com"]
@@ -938,3 +946,71 @@ def test_contended_lock_is_a_noop(tmp_path):
         out = collect_pass(auth, cb)
     assert out["status"] == "busy"
     cb.attempts.assert_not_called()
+
+
+# ── Granted scopes ──────────────────────────────────────────────────────────
+# Google lets the user untick individual permissions on the consent screen, so
+# a code can come back granting less than was asked. The token response's
+# `scope` field says what was granted; the stage records it, and only a grant
+# covering every scope may replace the active credential.
+
+def test_callback_full_consent_promotes_with_scopes(tmp_path):
+    from auth_flow import collect_pass
+    auth, cb, store = wire(tmp_path, [attempt(NEW)])
+    cb.collect.return_value = {"query": [["code", "c1"]]}
+
+    out = collect_pass(auth, cb)
+
+    assert out["promoted"] is True
+    active = store.load_active()
+    assert active.refresh_token == "rt-new"
+    assert active.scopes == ALL
+    assert any("connected" in m for m in out["messages"])
+    cb.ack.assert_called_with(NEW)
+
+
+def test_callback_partial_consent_keeps_old_grant(tmp_path):
+    from auth_flow import collect_pass
+    old = cred(rt="rt-old", flow=OLD, gen=1.0)
+    auth, cb, store = wire(tmp_path, [attempt(NEW)], active=old)
+    cb.collect.return_value = {"query": [["code", "c1"]]}
+    auth.exchange_code.return_value = {
+        "refresh_token": "rt-new", "access_token": "at",
+        "scope": " ".join(s for s in ALL if not s.endswith("gmail.settings.basic"))}
+
+    out = collect_pass(auth, cb)
+
+    assert out["promoted"] is False
+    assert store.load_active() == old                   # untouched
+    assert store.load_staged() is None                  # stage discarded
+    assert any("gmail.settings.basic" in m for m in out["messages"])
+    cb.ack.assert_called_with(NEW)                      # the flow is settled
+    auth.activate.assert_not_called()
+
+
+def test_callback_without_a_scope_field_is_a_partial_consent(tmp_path):
+    """No `scope` in the token response records nothing granted: never
+    promoted on the assumption that everything was."""
+    from auth_flow import collect_pass
+    auth, cb, store = wire(tmp_path, [attempt(NEW)])
+    cb.collect.return_value = {"query": [["code", "c1"]]}
+    auth.exchange_code.return_value = {"refresh_token": "rt-new", "access_token": "at"}
+
+    out = collect_pass(auth, cb)
+
+    assert out["promoted"] is False
+    assert store.load_active() is None
+    assert store.load_staged() is None
+
+
+def test_recovery_queues_a_notice_for_a_partial_consent(tmp_path):
+    """Startup recovery has nobody listening: the partial-consent verdict must
+    outlive the ack that tears the flow down."""
+    from auth_flow import reconcile_stage
+    auth, cb, store = build_env(tmp_path, staged=("rt-new", FLOW, 9.0, ALL[:3]))
+
+    outcome, _message = reconcile_stage(auth, cb, notify=True)
+
+    assert outcome == "settled"
+    assert any("gmail.settings.basic" in n for n in store.peek_notices())
+    cb.ack.assert_called_once_with(FLOW)

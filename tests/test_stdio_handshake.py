@@ -132,7 +132,7 @@ def test_server_answers_handshake_era_client(peer):
     for name in wire:
         qualified |= _qualified(name)
     assert qualified == set(_manifest()["casa"]["provides_tools"])
-    assert len(wire) == 23
+    assert len(wire) == 43
     # Results stay the text-only form Casa reads the JSON from: no tool
     # advertises structured output.
     assert not [t["name"] for t in listed["result"]["tools"] if "outputSchema" in t]
@@ -166,7 +166,7 @@ sys.path.insert(0, {str(ROOT / "server")!r})
 import server
 
 class _Backend:
-    def list_labels(self):
+    def list_filters(self):
         raise RuntimeError("x-transport-broke")
 
 server._require_auth = lambda: None
@@ -178,7 +178,7 @@ server.mcp.run()
 
 def test_unexpected_failure_keeps_its_text(connect):
     peer = connect(_UNEXPECTED_FAILURE)
-    answer = peer.request("tools/call", {"name": "list_labels", "arguments": {}})
+    answer = peer.request("tools/call", {"name": "list_filters", "arguments": {}})
     assert "error" not in answer, answer
     assert answer["result"]["isError"] is True
     assert "x-transport-broke" in _text(answer["result"])

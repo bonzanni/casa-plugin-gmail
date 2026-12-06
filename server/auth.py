@@ -14,9 +14,20 @@ from token_store import Credential, TokenStore
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/gmail.settings.basic",
 ]
+
+
+def missing_scopes(granted: tuple[str, ...]) -> list[str]:
+    """Every scope in SCOPES that `granted` lacks, in SCOPES order.
+
+    An empty `granted` — a legacy credential that never recorded its scopes —
+    lacks all of them.
+    """
+    return [scope for scope in SCOPES if scope not in granted]
+
 
 _TOKEN_URI = "https://oauth2.googleapis.com/token"
 _AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
@@ -87,6 +98,14 @@ class RefreshConfigError(RuntimeError):
     """
 
 
+class RefreshScopeError(RefreshConfigError):
+    """The token endpoint answered `invalid_scope`: the refresh asked for a
+    scope this grant does not carry. Still not a dead credential — a refresh
+    without that scope works — so it stays on the configuration side of the
+    line; the subclass lets a caller ask for a re-consent instead of reporting
+    a broken client."""
+
+
 # OAuth2 error codes that mean THE GRANT is dead — the only verdicts that
 # justify deleting a stored refresh token, discarding an authorization code, or
 # asking for a new authorization. `invalid_grant` is RFC 6749 §5.2's "the
@@ -133,6 +152,8 @@ class GmailAuth:
 
     def __init__(self, plugin_data_dir: str):
         self._credentials = None
+        self._active_scopes: tuple[str, ...] = ()
+        self._active_generation: float | None = None
         self._user_email = None
         self._client_id = None
         self._client_secret = None
@@ -195,10 +216,12 @@ class GmailAuth:
             if cred.account is None:
                 # Legacy v1 file: it records no account, so the guard above
                 # could not run and nothing would ever activate it. Verify once
-                # with getProfile and migrate in place to v2, so every later
-                # startup compares against a recorded account. The migrated
-                # credential supersedes nothing: no flow, no generation.
-                refreshed, account = self._refresh_and_profile(cred.refresh_token)
+                # with getProfile and migrate in place to the current schema,
+                # so every later startup compares against a recorded account.
+                # The migrated credential supersedes nothing: no flow, no
+                # generation, and no recorded scopes.
+                refreshed, account = self._refresh_and_profile(
+                    cred.refresh_token, cred.scopes)
                 if not account:
                     print("Gmail plugin: could not confirm which account the "
                           "stored token authorizes; token kept.", file=sys.stderr)
@@ -210,7 +233,7 @@ class GmailAuth:
                                   generation=None, account=account)
                 self.store.write_active(cred)
             else:
-                refreshed = self._refresh(cred.refresh_token)
+                refreshed = self._refresh(cred.refresh_token, cred.scopes)
         except RefreshTerminal as exc:
             print(f"Gmail plugin: stored token is dead — re-auth needed ({exc}).",
                   file=sys.stderr)
@@ -248,8 +271,13 @@ class GmailAuth:
             return False
         return True
 
-    def _refresh(self, refresh_token: str) -> Credentials:
-        credentials = self.credentials_for(refresh_token)
+    def _refresh(self, refresh_token: str, scopes: tuple[str, ...]) -> Credentials:
+        credentials = self.credentials_for(refresh_token, scopes)
+        self._refresh_in_place(credentials)
+        return credentials
+
+    def _refresh_in_place(self, credentials: Credentials) -> None:
+        """Refresh `credentials` and classify a failure (see the branches)."""
         try:
             credentials.refresh(AuthRequest())
         except RefreshError as exc:
@@ -270,12 +298,52 @@ class GmailAuth:
             # terminal deleted the credential and offered a re-authorization
             # that could not complete either, since the code exchange uses the
             # same rejected secret. Only a grant-invalidating code is terminal.
-            if _refresh_error_code(exc) in _CREDENTIAL_DEAD_CODES:
+            code = _refresh_error_code(exc)
+            if code in _CREDENTIAL_DEAD_CODES:
                 raise RefreshTerminal(str(exc)) from exc
+            if code == "invalid_scope":
+                raise RefreshScopeError(str(exc)) from exc
             raise RefreshConfigError(str(exc)) from exc
         except Exception as exc:
             raise RefreshRetryable(str(exc)) from exc
-        return credentials
+
+    def google_grant(self, force_refresh: bool = False) -> tuple[str, tuple[str, ...]]:
+        """(access token, scopes in use) for a call to Google's Gmail MCP server.
+
+        Refreshes when there is no access token yet (activate() leaves none),
+        when it has expired, or when `force_refresh` (Google answered 401).
+        When the active grant lacks a scope in SCOPES, another process may have
+        finished the re-consent since this one activated: the durable active
+        credential is adopted first if it is newer and complete. The caller
+        judges the scopes returned; this never refuses for them, and does not
+        refresh a grant whose scopes are still incomplete. Refresh
+        failures raise as `_refresh_in_place` classifies them; nothing is
+        removed from the store here.
+        """
+        if missing_scopes(self._active_scopes):
+            self._adopt_newer_grant()
+        credentials = self._credentials
+        if credentials is None:
+            raise RefreshTerminal("no Gmail sign-in is active")
+        if missing_scopes(self._active_scopes):
+            # The caller refuses an incomplete grant before sending anything;
+            # a refresh would only add an OAuth round trip that can fail and
+            # hide the re-consent instruction behind a transient error.
+            return credentials.token, self._active_scopes
+        if force_refresh or not credentials.valid:
+            self._refresh_in_place(credentials)
+        return credentials.token, self._active_scopes
+
+    def _adopt_newer_grant(self) -> None:
+        cred = self.store.load_active()
+        if cred is None or missing_scopes(cred.scopes) or cred.generation is None:
+            return
+        if (self._active_generation is not None
+                and cred.generation <= self._active_generation):
+            return
+        if cred.account and cred.account.lower() != (self._user_email or "").lower():
+            return
+        self.activate(cred)
 
     def activate(self, cred: Credential, credentials=None) -> None:
         """Idempotent: make `cred` the live credential, then run `on_activate`.
@@ -288,22 +356,33 @@ class GmailAuth:
         credential must be in service before a caller treats the activation as
         successful and acks the flow that produced it.
         """
-        self._credentials = credentials or self.credentials_for(cred.refresh_token)
+        self._credentials = credentials or self.credentials_for(
+            cred.refresh_token, cred.scopes)
+        self._active_scopes = cred.scopes
+        self._active_generation = cred.generation
         if self.on_activate is not None:
             self.on_activate()
 
-    def _refresh_and_profile(self, refresh_token: str):
+    def _refresh_and_profile(self, refresh_token: str, scopes: tuple[str, ...]):
         """(live credentials, authorized address). One refresh, one getProfile."""
-        credentials = self._refresh(refresh_token)
+        credentials = self._refresh(refresh_token, scopes)
         from gmail_client import GmailClient
         return credentials, GmailClient(credentials).get_profile_email()
 
     def refresh_and_verify(self, refresh_token: str) -> str:
-        """Refresh, then ask Google which account this credential belongs to."""
-        return self._refresh_and_profile(refresh_token)[1]
+        """Refresh, then ask Google which account this credential belongs to.
 
-    def probe_refresh(self, refresh_token: str) -> None:
+        No scope parameter: this asks only whose grant it is. What the grant
+        covers is judged from its recorded scopes, not from a refresh."""
+        return self._refresh_and_profile(refresh_token, ())[1]
+
+    def probe_refresh(self, refresh_token: str, scopes: tuple[str, ...] = ()) -> None:
         """Liveness probe: refresh once, discard the result, keep the token.
+
+        `scopes` are the credential's recorded grant, so the probe refreshes
+        it exactly as the Google tools will (an unscoped probe can pass while
+        their scoped refresh fails `invalid_scope`); () for a legacy record
+        refreshes without a scope parameter.
 
         A read-only public view of the SAME RefreshTerminal / RefreshRetryable
         / RefreshConfigError split `_refresh` already raises — no new OAuth
@@ -313,7 +392,7 @@ class GmailAuth:
         terminally dead token and activates a live one, neither of which a mere
         health check may do. Performs no writes and touches no runtime state.
         """
-        self._refresh(refresh_token)
+        self._refresh(refresh_token, scopes)
 
     def build_auth_url(self, redirect_uri: str, state: str) -> str:
         """Authorization URL for casa's callback endpoint.
@@ -410,19 +489,36 @@ class GmailAuth:
         return code, (f"{parsed.get('error', 'unknown')} — "
                       f"{parsed.get('error_description', '')}")
 
-    def credentials_for(self, refresh_token: str) -> Credentials:
+    def credentials_for(self, refresh_token: str,
+                        scopes: tuple[str, ...]) -> Credentials:
+        """`scopes` are the credential's recorded grant. Empty (a legacy
+        record) builds `scopes=None`, so google-auth refreshes WITHOUT a scope
+        parameter and Google returns whatever the grant originally carried —
+        asking for SCOPES instead would fail `invalid_scope` on any grant that
+        predates a scope added since."""
         return Credentials(
             token=None,
             refresh_token=refresh_token,
             token_uri=_TOKEN_URI,
             client_id=self._client_id,
             client_secret=self._client_secret,
-            scopes=SCOPES,
+            scopes=list(scopes) or None,
         )
 
     @property
     def credentials(self) -> Credentials:
         return self._credentials
+
+    @property
+    def active_generation(self) -> float | None:
+        """The generation of the credential in service; None before activation."""
+        return self._active_generation
+
+    @property
+    def active_scopes(self) -> tuple[str, ...]:
+        """The scopes recorded on the active credential; () before activation
+        and for a legacy record."""
+        return self._active_scopes
 
     @property
     def subject_email(self) -> str:
