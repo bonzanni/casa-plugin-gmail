@@ -153,6 +153,7 @@ class GmailAuth:
     def __init__(self, plugin_data_dir: str):
         self._credentials = None
         self._active_scopes: tuple[str, ...] = ()
+        self._active_generation: float | None = None
         self._user_email = None
         self._client_id = None
         self._client_secret = None
@@ -272,6 +273,11 @@ class GmailAuth:
 
     def _refresh(self, refresh_token: str, scopes: tuple[str, ...]) -> Credentials:
         credentials = self.credentials_for(refresh_token, scopes)
+        self._refresh_in_place(credentials)
+        return credentials
+
+    def _refresh_in_place(self, credentials: Credentials) -> None:
+        """Refresh `credentials` and classify a failure (see the branches)."""
         try:
             credentials.refresh(AuthRequest())
         except RefreshError as exc:
@@ -300,7 +306,38 @@ class GmailAuth:
             raise RefreshConfigError(str(exc)) from exc
         except Exception as exc:
             raise RefreshRetryable(str(exc)) from exc
-        return credentials
+
+    def google_grant(self, force_refresh: bool = False) -> tuple[str, tuple[str, ...]]:
+        """(access token, scopes in use) for a call to Google's Gmail MCP server.
+
+        Refreshes when there is no access token yet (activate() leaves none),
+        when it has expired, or when `force_refresh` (Google answered 401).
+        When the active grant lacks a scope in SCOPES, another process may have
+        finished the re-consent since this one activated: the durable active
+        credential is adopted first if it is newer and complete. The caller
+        judges the scopes returned; this never refuses for them. Refresh
+        failures raise as `_refresh_in_place` classifies them; nothing is
+        removed from the store here.
+        """
+        if missing_scopes(self._active_scopes):
+            self._adopt_newer_grant()
+        credentials = self._credentials
+        if credentials is None:
+            raise RefreshTerminal("no Gmail sign-in is active")
+        if force_refresh or not credentials.valid:
+            self._refresh_in_place(credentials)
+        return credentials.token, self._active_scopes
+
+    def _adopt_newer_grant(self) -> None:
+        cred = self.store.load_active()
+        if cred is None or missing_scopes(cred.scopes) or cred.generation is None:
+            return
+        if (self._active_generation is not None
+                and cred.generation <= self._active_generation):
+            return
+        if cred.account and cred.account.lower() != (self._user_email or "").lower():
+            return
+        self.activate(cred)
 
     def activate(self, cred: Credential, credentials=None) -> None:
         """Idempotent: make `cred` the live credential, then run `on_activate`.
@@ -316,6 +353,7 @@ class GmailAuth:
         self._credentials = credentials or self.credentials_for(
             cred.refresh_token, cred.scopes)
         self._active_scopes = cred.scopes
+        self._active_generation = cred.generation
         if self.on_activate is not None:
             self.on_activate()
 
