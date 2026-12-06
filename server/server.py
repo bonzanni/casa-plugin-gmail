@@ -42,9 +42,11 @@ def _tool(fn):
     first returns.
 
     2.x also shows the agent only "Error executing tool <name>" for any
-    exception it did not anticipate. The plugin's own errors carry the way out
-    (setup_gmail, gmail_auth_collect, try again later, overwrite=True), so they
-    are raised as the SDK's ToolError, whose text reaches the agent.
+    exception that is not a ToolError. Every failure keeps its text, as in
+    1.3.0: the plugin's own errors carry the way out (setup_gmail,
+    gmail_auth_collect, try again later, overwrite=True), and a refresh,
+    transport or file error says what went wrong. So each is raised as the
+    SDK's ToolError, whose text reaches the agent.
 
     Output stays unstructured, the text-only result Casa has always read.
     """
@@ -52,8 +54,8 @@ def _tool(fn):
     async def call(**kwargs):
         try:
             return fn(**kwargs)
-        except (ValueError, FileExistsError) as exc:
-            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(str(exc) or type(exc).__name__) from exc
 
     mcp.tool(structured_output=False)(call)
     return fn

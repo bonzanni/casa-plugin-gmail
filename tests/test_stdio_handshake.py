@@ -28,7 +28,7 @@ class _StdioPeer:
     """One server process and the JSON-RPC lines it writes, read off a thread
     so a silent server fails the test instead of hanging it."""
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, launcher=None):
         env = {
             "PATH": os.environ.get("PATH", ""),
             "PYTHONPATH": str(ROOT / "server" / "vendor"),
@@ -40,7 +40,8 @@ class _StdioPeer:
             "CLAUDE_PLUGIN_DATA": str(data_dir),
         }
         self.proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "server" / "server.py")],
+            [sys.executable, str(ROOT / "server" / "server.py")] if launcher is None
+            else [sys.executable, "-c", launcher],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=env, cwd=str(data_dir))
         self._lines = queue.Queue()
@@ -85,9 +86,14 @@ class _StdioPeer:
 
 
 @pytest.fixture
-def peer(tmp_path):
-    p = _StdioPeer(tmp_path)
-    try:
+def connect(tmp_path):
+    """Starts a server (server.py itself, or `launcher` run with -c) and
+    completes the handshake."""
+    peers = []
+
+    def start(launcher=None):
+        p = _StdioPeer(tmp_path, launcher)
+        peers.append(p)
         answer = p.request("initialize", {
             "protocolVersion": CLIENT_PROTOCOL,
             "capabilities": {"roots": {}},
@@ -96,9 +102,18 @@ def peer(tmp_path):
         assert "error" not in answer, answer
         p.initialized = answer["result"]
         p.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        yield p
+        return p
+
+    try:
+        yield start
     finally:
-        p.close()
+        for p in peers:
+            p.close()
+
+
+@pytest.fixture
+def peer(connect):
+    return connect()
 
 
 def test_server_answers_handshake_era_client(peer):
@@ -130,5 +145,36 @@ def test_failed_call_keeps_recovery_message(peer):
     assert "error" not in answer, answer
     result = answer["result"]
     assert result["isError"] is True
-    text = " ".join(c["text"] for c in result["content"] if c["type"] == "text")
+    text = _text(result)
     assert "setup_gmail" in text, text
+
+
+def _text(result):
+    return " ".join(c["text"] for c in result["content"] if c["type"] == "text")
+
+
+# The real server, with the Gmail backend failing in a way the plugin did not
+# anticipate. mcp 2.x would show the agent only "Error executing tool <name>";
+# 1.3.0 passed the exception's text on, and so must this server.
+_UNEXPECTED_FAILURE = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "server")!r})
+import server
+
+class _Backend:
+    def list_labels(self):
+        raise RuntimeError("x-transport-broke")
+
+server._require_auth = lambda: None
+server._client = _Backend()
+server._startup()
+server.mcp.run()
+"""
+
+
+def test_unexpected_failure_keeps_its_text(connect):
+    peer = connect(_UNEXPECTED_FAILURE)
+    answer = peer.request("tools/call", {"name": "list_labels", "arguments": {}})
+    assert "error" not in answer, answer
+    assert answer["result"]["isError"] is True
+    assert "x-transport-broke" in _text(answer["result"])
