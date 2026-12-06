@@ -103,8 +103,13 @@ GOOGLE_CALLS = [
 ]
 GOOGLE_TOOLS = [name for name, _ in GOOGLE_CALLS]
 
-# Google's argument names; the required ones as Google marks them.
+# Google's argument names; the required ones as Google marks them (the
+# deprecated `color` of create_label/update_label left out).
 GOOGLE_SCHEMAS = {
+    "search_threads": ({"query", "pageSize", "pageToken", "includeTrash", "view"}, set()),
+    "get_message": ({"messageId", "messageFormat"}, {"messageId"}),
+    "get_thread": ({"threadId", "messageFormat"}, {"threadId"}),
+    "get_draft": ({"draftId", "messageFormat"}, {"draftId"}),
     "list_labels": (set(), set()),
     "create_label": ({"displayName", "autoCreateParentLabels", "colorPreset",
                       "labelListVisibility", "messageListVisibility"}, {"displayName"}),
@@ -149,12 +154,72 @@ def test_unset_optional_arguments_are_left_to_google(google, tool, arguments):
     assert google.calls == [(tool, arguments, {"confirm": "none"})]
 
 
+# Arguments the plugin adds to a Google tool; they keep the plugin's own text.
+PLUGIN_ONLY = {"get_thread": {"max_messages"}}
+
+
 @pytest.mark.parametrize("tool", sorted(GOOGLE_SCHEMAS))
 def test_arguments_are_googles(tool):
+    import google_args
     schema = _tools()[tool].input_schema
     names, required = GOOGLE_SCHEMAS[tool]
-    assert set(schema.get("properties", {})) == names
+    properties = schema.get("properties", {})
+    assert set(properties) == names | PLUGIN_ONLY.get(tool, set())
     assert set(schema.get("required", [])) == required
+    # Every argument Google defines carries Google's description.
+    for name in names:
+        assert properties[name].get("description") == google_args.ARGUMENTS[tool][name], name
+        assert properties[name]["description"].startswith(("Required.", "Optional.")), name
+
+
+def test_argument_descriptions_keep_googles_guidance():
+    def described(tool, name):
+        return _tools()[tool].input_schema["properties"][name]["description"]
+    assert "`SPAM` cannot be removed" in described("unlabel_message", "labelIds")
+    assert "system label ID" in described("label_thread", "labelIds")
+    assert "Defaults to `true`" in described("create_label", "autoCreateParentLabels")
+    assert "Defaults to false" in described("create_draft", "includeSignature")
+    assert "existing recipients are preserved" in described("update_draft", "to")
+    assert "`from:EMAIL`" in described("list_drafts", "query")
+    assert "`from:EMAIL`" in described("search_threads", "query")
+    # The read tools default to FULL_CONTENT here, and say so, not Google's PLAIN_TEXT.
+    for tool in ("get_message", "get_thread", "get_draft"):
+        text = described(tool, "messageFormat")
+        assert "defaults to `FULL_CONTENT`" in text and "PLAIN_TEXT`. Use" not in text
+        assert _tools()[tool].input_schema["properties"]["messageFormat"]["default"] == "FULL_CONTENT"
+    # A plugin-only argument gets no Google text.
+    assert "description" not in _tools()["get_thread"].input_schema["properties"]["max_messages"]
+
+
+@pytest.mark.parametrize("tool", ["create_draft", "update_draft"])
+def test_attachments_have_googles_shape(tool):
+    schema = _tools()[tool].input_schema
+    attachments = schema["properties"]["attachments"]
+    array = next(a for a in attachments.get("anyOf", [attachments]) if a.get("type") == "array")
+    item = array["items"]
+    if "$ref" in item:
+        item = schema["$defs"][item["$ref"].rsplit("/", 1)[1]]
+    assert set(item["properties"]) == {"content", "filename", "mimeType", "inline"}
+    assert item["required"] == ["content"]
+    assert "base64" in item["properties"]["content"]["description"]
+    assert item["properties"]["inline"]["type"] == "boolean"
+    assert all(p.get("description") for p in item["properties"].values())
+    assert "description" in attachments
+
+
+def _required_only(tool):
+    _, required = GOOGLE_SCHEMAS[tool]
+    return {name: ["Label_1"] if name.endswith("Ids") else "x" for name in required}
+
+
+@pytest.mark.parametrize("tool,arguments", GOOGLE_CALLS, ids=GOOGLE_TOOLS)
+def test_only_googles_arguments_are_forwarded(google, tool, arguments):
+    """Each tool forwards its locals(); a local or parameter added later must
+    not reach Google unless Google's schema has it."""
+    call(tool, arguments)
+    call(tool, _required_only(tool))
+    for _, sent, _ in google.calls:
+        assert set(sent) <= GOOGLE_SCHEMAS[tool][0]
 
 
 def test_enums_are_googles():
