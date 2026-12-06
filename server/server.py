@@ -13,6 +13,7 @@ import time
 import zipfile
 from typing import Annotated, Literal
 
+import anyio
 from pydantic import Field
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -1336,22 +1337,35 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                      reply: bool = False) -> str:
     """Check the sent log, run `send` (async, returns the message id), record.
     `subject` is the log's key for the message (for a reply or forward, the
-    message it answers)."""
-    async with _one_send_at_a_time(request_id):
-        if request_id:
-            existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
-            if existing is not None:
-                return _ok({"message_id": existing, "already_sent": True})
-        try:
-            message_id = await send()
-        except GoogleSentUnconfirmed as exc:
-            # Google may have sent it; with no id there is nothing to record.
-            return _ok({"status": "sent_unconfirmed", "message": str(exc)})
-        except ConfirmationRequired as exc:
-            raise ValueError(f"{exc} Nothing was sent.") from None
-        if request_id:
-            _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
-        return _ok({"message_id": message_id, "already_sent": False})
+    message it answers).
+
+    Shielded from cancellation, the lock included: a call cancelled while
+    Google sends (Casa's notifications/cancelled interrupts the handler)
+    still records what Google completed, so a retry is answered
+    already_sent. GoogleMcp's timeout bounds the wait."""
+    with anyio.CancelScope(shield=True):
+        async with _one_send_at_a_time(request_id):
+            if request_id:
+                existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
+                if existing is not None:
+                    return _ok({"message_id": existing, "already_sent": True})
+            try:
+                message_id = await send()
+            except GoogleSentUnconfirmed as exc:
+                # Google may have sent it; with no id there is nothing to record.
+                return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+            except ConfirmationRequired as exc:
+                raise ValueError(f"{exc} Nothing was sent.") from None
+            result = {"message_id": message_id, "already_sent": False}
+            if request_id:
+                try:
+                    _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
+                except OSError as exc:
+                    # Sent all the same: say so, and that a retry would send again.
+                    result["note"] = (
+                        f"Sent, but the sent log could not be written ({exc}), so a "
+                        "retry with this request_id would send it again.")
+            return _ok(result)
 
 
 async def _google_send(tool: str, arguments: dict) -> str:

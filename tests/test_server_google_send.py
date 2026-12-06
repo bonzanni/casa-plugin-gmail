@@ -572,3 +572,45 @@ def test_a_completed_send_without_an_id_still_stops_a_retry(served, google, monk
     assert first == {"message_id": "", "already_sent": False}
     assert again == {"message_id": "", "already_sent": True}
     assert fake.calls == 1
+
+
+def test_a_send_cancelled_while_google_sends_is_still_recorded(served, google):
+    """Casa's notifications/cancelled interrupts the handler's anyio scope
+    (the SDK's default peer_cancel_mode). Google completes the held send all
+    the same, so the log must have it and the retry must not send again."""
+    import anyio
+    google.hold = threading.Event()
+    arguments = SEND | {"request_id": "r-1"}
+
+    async def scenario():
+        scope = anyio.CancelScope()
+
+        async def first():
+            with scope:
+                await served.mcp.call_tool("send_message", arguments)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(first)
+            deadline = time.monotonic() + 10
+            while not google.holding.is_set():
+                assert time.monotonic() < deadline, "the first send never reached Google"
+                await anyio.sleep(0.01)
+            scope.cancel()
+            await anyio.sleep(0.2)
+            google.hold.set()
+        return await served.mcp.call_tool("send_message", arguments)
+
+    retry = anyio.run(scenario)
+    assert json.loads(retry.content[0].text) == {"message_id": "sent-1", "already_sent": True}
+    assert google.sent == ["send_message"]
+
+
+def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(served._log, "record", full)
+    out = call("send_message", SEND | {"request_id": "r-1"})
+    assert out["message_id"] == "sent-1" and out["already_sent"] is False
+    assert "sent log could not be written" in out["note"]
+    assert "send it again" in out["note"]
+    assert google.sent == ["send_message"]
