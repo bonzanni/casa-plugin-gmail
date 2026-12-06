@@ -1,11 +1,9 @@
 import base64
 import difflib
-import os
 import re
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from typing import Any
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -202,36 +200,9 @@ def _outside_quotes(text: str):
     return None if quoted else out
 
 
-def _strip_comments(text: str):
-    """*text* with each RFC 5322 comment (parentheses outside quoted strings,
-    nested, backslash escapes) replaced by a space, or None when a comment is
-    left open. Quoted strings pass through untouched."""
-    out, depth, quoted, escaped = [], 0, False, False
-    for ch in text:
-        if escaped:
-            escaped = False
-            if not depth:
-                out.append(ch)
-        elif ch == "\\" and (quoted or depth):
-            escaped = True
-            if not depth:
-                out.append(ch)
-        elif depth:
-            depth += {"(": 1, ")": -1}.get(ch, 0)
-            if not depth:
-                out.append(" ")
-        elif quoted:
-            out.append(ch)
-            quoted = ch != '"'
-        elif ch == "(":
-            depth = 1
-        else:
-            out.append(ch)
-            quoted = ch == '"'
-    return None if depth else "".join(out)
 
 
-def _parse_address_list(name: str, value: str, sender: bool = False) -> list[tuple[str, str]]:
+def _parse_address_list(name: str, value: str) -> list[tuple[str, str]]:
     """*value* as (display name, addr-spec) pairs, or a ValueError naming the
     field and the entry as given. Nothing is ever rewritten into an address:
     the email package's parser turns what it cannot read into something else
@@ -239,22 +210,13 @@ def _parse_address_list(name: str, value: str, sender: bool = False) -> list[tup
     between commas outside quotes and <...>, an addr-spec alone or a display
     part followed by <addr-spec>.
 
-    In a list the caller wrote, an unquoted display name may not hold "@",
-    "<", ">", ";" or ",": each is a sign of a missing comma ("a@x.com; Bob
-    <b@x.com>" would reach only b@x.com), so it is refused; a quoted name is
-    free. In the original sender's From header (*sender*) the last <...> is
-    the sender and the rest is only a name, and RFC 5322 comments
-    ("alice@x.org (Alice Smith)") are removed first. A comment never becomes
-    the display name, and a refusal there quotes the entry without them."""
+    An unquoted display name may not hold "@", "<", ">", ";" or ",": each is
+    a sign of a missing comma ("a@x.com; Bob <b@x.com>" would reach only
+    b@x.com), so it is refused; a quoted name is free."""
     def refuse(entry: str, why: str = "is not an email address") -> ValueError:
         return ValueError(f'{name} has an entry that {why}: "{entry}". Give each recipient '
                           f"as name@example.com or Name <name@example.com>, separated by commas.")
 
-    if sender:
-        stripped = _strip_comments(value)
-        if stripped is None:
-            raise refuse(value.strip(), "has an unclosed comment")
-        value = stripped
     chars = _outside_quotes(value)
     if chars is None:
         raise refuse(value.strip(), "has an unclosed quote")
@@ -287,7 +249,7 @@ def _parse_address_list(name: str, value: str, sender: bool = False) -> list[tup
         quoted = _QUOTED_STRING.fullmatch(display)
         if quoted:
             display = re.sub(r"\\(.)", r"\1", quoted.group(1), flags=re.S)
-        elif not sender and any(ch in display for ch in "@<>;,"):
+        elif any(ch in display for ch in "@<>;,"):
             raise refuse(entry, "looks like more than one address (a missing comma?); "
                                 'quote a display name that holds "@", "<", ">", ";" or ","')
         if "=?" in display:
@@ -314,7 +276,7 @@ def _joined(value: list[str] | str | None) -> str:
     return ", ".join(value)
 
 
-def _address_list(name: str, value: str, sender: bool = False) -> str:
+def _address_list(name: str, value: str) -> str:
     """*value* as an address header that encodes only the display names.
 
     Set raw, a non-ASCII display name makes the email package encode the whole
@@ -322,7 +284,7 @@ def _address_list(name: str, value: str, sender: bool = False) -> str:
     recipients in it."""
     from email.utils import formataddr
     return ", ".join(formataddr(pair, charset="utf-8")
-                     for pair in _parse_address_list(name, value, sender))
+                     for pair in _parse_address_list(name, value))
 
 
 class LabelNotFound(ValueError):
@@ -509,39 +471,6 @@ class GmailClient:
             "attachments": _extract_attachments(detail.get("payload", {})),
         }
 
-    def get_thread(self, thread_id: str, max_messages: int = 20, include_html: bool = False) -> dict:
-        max_messages = min(max_messages, 50)
-        try:
-            resp = self._service.users().threads().get(
-                userId="me", id=thread_id, format="full"
-            ).execute()
-        except HttpError as exc:
-            if exc.resp.status == 404:
-                raise ValueError(f"Thread {thread_id} not found or no longer accessible.")
-            raise _translate_error(exc)
-        all_msgs = resp.get("messages", [])
-        total = len(all_msgs)
-        truncated = total > max_messages
-        selected = all_msgs[-max_messages:] if truncated else all_msgs
-        messages = []
-        for msg in selected:
-            headers = msg.get("payload", {}).get("headers", [])
-            messages.append({
-                "message_id": msg["id"],
-                "thread_id": msg["threadId"],
-                "trashed": "TRASH" in msg.get("labelIds", []),
-                "headers": {
-                    "from": _get_header(headers, "From") or "(unknown sender)",
-                    "to": _get_header(headers, "To"),
-                    "cc": _get_header(headers, "Cc"),
-                    "date": _parse_date(_get_header(headers, "Date")),
-                    "subject": _get_header(headers, "Subject") or "(no subject)",
-                },
-                **_body_and_links(msg.get("payload", {}), include_html),
-                "attachments": _extract_attachments(msg.get("payload", {})),
-            })
-        return {"messages": messages, "truncated": truncated, "total_messages": total}
-
     def get_attachment_data(self, message_id: str, attachment_id: str) -> bytes:
         try:
             resp = self._service.users().messages().attachments().get(
@@ -595,9 +524,6 @@ class GmailClient:
         except HttpError as exc:
             raise _translate_error(exc)
 
-    def list_labels(self) -> list[dict]:
-        return [_label_view(l) for l in self._raw_labels()]
-
     def resolve_label(self, label: str, labels: list[dict] | None = None) -> dict:
         """A label by ID, else by exact name, else by name ignoring case."""
         if not label or not label.strip():
@@ -616,70 +542,33 @@ class GmailClient:
         hint = f" Close: {', '.join(close)}." if close else " Call list_labels to see them."
         raise LabelNotFound(f"No label named '{label}'.{hint}")
 
-    def create_label(self, name: str, background_color: str = "", text_color: str = "") -> dict:
-        name = (name or "").strip()
-        if not name:
-            raise ValueError("A label name is required.")
-        existing = self._find_by_name(name, self._raw_labels())
-        if existing:
-            return {**_label_view(existing), "created": False}
-        body = {"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"}
-        if background_color and text_color:
-            body["color"] = {"backgroundColor": background_color, "textColor": text_color}
-        try:
-            made = self._service.users().labels().create(userId="me", body=body).execute()
-        except HttpError as exc:
-            if exc.resp.status == 409:  # created meanwhile by another call
-                existing = self._find_by_name(name, self._raw_labels())
-                if existing:
-                    return {**_label_view(existing), "created": False}
-            raise _label_error(exc, name)
-        return {**_label_view(made), "created": True}
-
-    @staticmethod
-    def _find_by_name(name: str, labels: list[dict]) -> dict | None:
-        hits = [l for l in labels if l["name"].casefold() == name.casefold()]
-        return hits[0] if hits else None
-
-    def update_label(self, label: str, new_name: str = "", background_color: str = "",
-                     text_color: str = "") -> dict:
-        if not new_name and not (background_color and text_color):
-            raise ValueError("Nothing to change: give new_name, or both background_color and text_color.")
-        target = self._user_label(label)
-        try:
-            current = self._service.users().labels().get(userId="me", id=target["id"]).execute()
-        except HttpError as exc:
-            raise _label_error(exc, label)
-        body = {"name": new_name.strip() if new_name else current["name"],
-                "labelListVisibility": current.get("labelListVisibility", "labelShow"),
-                "messageListVisibility": current.get("messageListVisibility", "show")}
-        if background_color and text_color:
-            body["color"] = {"backgroundColor": background_color, "textColor": text_color}
-        try:
-            updated = self._service.users().labels().patch(userId="me", id=target["id"], body=body).execute()
-        except HttpError as exc:
-            raise _label_error(exc, label)
-        return _label_view(updated)
-
-    def delete_label(self, label: str) -> dict:
-        try:
-            target = self._user_label(label)
-        except LabelNotFound:
+    def delete_label(self, name: str) -> dict:
+        """Deletes the label named exactly `name`: the approval card shows
+        `name`, so no ID and no near match (case, Unicode folding) stands in."""
+        _refuse_system_label(name)
+        labels = self._raw_labels()
+        hits = [l for l in labels if l["name"] == name]
+        if not hits:
+            if any(l["id"] == name for l in labels):
+                raise ValueError(f"'{name}' is a label ID; delete_label takes the label's "
+                                 "name, as list_labels shows it, so the approval names it.")
+            near = [l["name"] for l in labels if l["name"].casefold() == name.casefold()]
+            if near:
+                raise ValueError(f"No label is named exactly '{name}'; did you mean "
+                                 + ", ".join(f"'{n}'" for n in near)
+                                 + "? Pass the name exactly as list_labels shows it.")
             return {"deleted": False, "reason": "not found (already deleted?)"}
+        target = _label_view(hits[0])
+        if target["type"] == "system":
+            raise ValueError(f"Label {target['name']} is a system label and cannot be changed by this plugin.")
         try:
             self._service.users().labels().delete(userId="me", id=target["id"]).execute()
         except HttpError as exc:
             if exc.resp.status == 404:
                 return {"deleted": False, "reason": "not found (already deleted?)"}
-            raise _label_error(exc, label)
+            raise _label_error(exc, name)
         return {"deleted": True, "name": target["name"]}
 
-    def _user_label(self, label: str) -> dict:
-        _refuse_system_label(label)
-        target = self.resolve_label(label)
-        if target["type"] == "system":
-            raise ValueError(f"Label {target['name']} is a system label and cannot be changed by this plugin.")
-        return target
 
     # ── Bulk ───────────────────────────────────────────────────────────────
 

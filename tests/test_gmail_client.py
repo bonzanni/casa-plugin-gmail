@@ -129,57 +129,6 @@ def test_get_email_not_found_raises():
 
 # --- get_thread ---
 
-def test_get_thread_returns_messages_chronological():
-    client = make_client()
-    make_msg = lambda i: {
-        "id": f"msg{i}", "threadId": "thr1", "labelIds": [],
-        "payload": {
-            "mimeType": "text/plain",
-            "headers": [{"name": "Date", "value": "Thu, 18 Jul 2026 14:30:00 +0000"}],
-            "body": {"data": ""},
-        }
-    }
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
-        "messages": [make_msg(1), make_msg(2), make_msg(3)]
-    }
-    result = client.get_thread("thr1", max_messages=20)
-    assert result["total_messages"] == 3
-    assert result["truncated"] is False
-    assert len(result["messages"]) == 3
-
-def test_get_thread_truncates_to_most_recent():
-    client = make_client()
-    make_msg = lambda i: {
-        "id": f"msg{i}", "threadId": "thr1", "labelIds": [],
-        "payload": {"mimeType": "text/plain", "headers": [], "body": {"data": ""}}
-    }
-    msgs = [make_msg(i) for i in range(30)]
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
-        "messages": msgs
-    }
-    result = client.get_thread("thr1", max_messages=10)
-    assert result["truncated"] is True
-    assert result["total_messages"] == 30
-    assert len(result["messages"]) == 10
-    assert result["messages"][0]["message_id"] == "msg20"  # most recent 10
-
-def test_get_thread_caps_max_messages():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {"messages": []}
-    result = client.get_thread("thr1", max_messages=999)
-    # max_messages capped at 50 internally, but with 0 messages no truncation
-    assert result["total_messages"] == 0
-
-def test_get_thread_marks_trashed():
-    client = make_client()
-    msg = {
-        "id": "msg1", "threadId": "thr1", "labelIds": ["TRASH"],
-        "payload": {"mimeType": "text/plain", "headers": [], "body": {"data": ""}}
-    }
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {"messages": [msg]}
-    result = client.get_thread("thr1")
-    assert result["messages"][0]["trashed"] is True
-
 
 # --- HTML bodies and links (issue #1) ---
 
@@ -337,19 +286,6 @@ def test_get_email_mime_type_with_parameters_still_matches():
     result = client.get_email("msg1")
     assert result["body"] == "Plain"
     assert result["links"] == [{"text": "Hi", "href": "https://example.test/v"}]
-
-def test_get_thread_messages_include_links():
-    client = make_client()
-    html = '<a href="https://example.com/verify">Verify</a>'
-    msg = {
-        "id": "msg1", "threadId": "thr1", "labelIds": [],
-        "payload": _alternative_payload("Verify", html),
-    }
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {"messages": [msg]}
-    result = client.get_thread("thr1")
-    assert result["messages"][0]["links"] == [
-        {"text": "Verify", "href": "https://example.com/verify"}
-    ]
 
 
 # --- trash and spam (REST; manage_email's trash, plus spam) ---
@@ -713,17 +649,6 @@ def test_attachment_on_the_root_part_gets_a_usable_id():
     assert client.find_attachment("msg1", att["attachment_id"])["gmail_attachment_id"] == "ANGjdJ-root2"
 
 
-def test_thread_messages_carry_the_same_stable_ids():
-    client = make_client()
-    _rotating_attachment_service(client)
-    from_email = [a["attachment_id"] for a in client.get_email("msg1")["attachments"]]
-    msg = client._service.users.return_value.messages.return_value.get(userId="me", id="msg1").execute()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
-        "messages": [msg]}
-    from_thread = [a["attachment_id"] for a in client.get_thread("thr1")["messages"][0]["attachments"]]
-    assert from_thread == from_email
-
-
 # --- The HTML part goes to the agent as it is ---
 
 def _html_part(html: str) -> dict:
@@ -826,16 +751,6 @@ def test_malformed_html_piece_does_not_swallow_the_next_pieces_links():
     assert result["links"] == [{"text": "Confirm", "href": "https://x.example/c"}]
 
 
-def test_thread_leaves_html_out_unless_asked():
-    payload = _alternative_payload("stub", "<p>real</p>")
-    assert "html" not in _read_thread_message(payload)
-    assert _read_thread_message(payload, include_html=True)["html"] == "<p>real</p>"
-
-
-def test_thread_html_only_message_is_still_its_body():
-    assert _read_thread_message({**_html_part("<p>only</p>"), "headers": []})["body"] == "<p>only</p>"
-
-
 def test_mime_nesting_that_survives_json_parsing_does_not_crash():
     payload = _plain_part("deep")
     for _ in range(490):
@@ -869,15 +784,6 @@ def set_labels(client, labels=_LABELS):
     _labels_api(client).list.return_value.execute.return_value = {"labels": [dict(l) for l in labels]}
 
 
-def test_list_labels_shapes_user_and_system():
-    client = make_client()
-    set_labels(client)
-    out = client.list_labels()
-    types = {l["name"]: l["type"] for l in out}
-    assert types["INBOX"] == "system" and types["News"] == "user"
-    assert set(out[0]) <= {"id", "name", "type", "color"}
-
-
 def test_resolve_label_prefers_id_then_exact_then_casefold():
     client = make_client()
     set_labels(client)
@@ -891,58 +797,6 @@ def test_resolve_label_unknown_names_candidates():
     set_labels(client)
     with pytest.raises(ValueError, match="News"):
         client.resolve_label("Nws")
-
-
-def test_create_label_existing_returns_created_false_without_api_create():
-    client = make_client()
-    set_labels(client)
-    out = client.create_label("news")
-    assert out["created"] is False and out["id"] == "Label_1"
-    _labels_api(client).create.assert_not_called()
-
-
-def test_create_label_sends_required_visibility():
-    client = make_client()
-    set_labels(client)
-    _labels_api(client).create.return_value.execute.return_value = {"id": "Label_9", "name": "Receipts/2026", "type": "user"}
-    out = client.create_label("Receipts/2026")
-    body = _labels_api(client).create.call_args.kwargs["body"]
-    assert body["labelListVisibility"] == "labelShow"
-    assert body["messageListVisibility"] == "show"
-    assert body["name"] == "Receipts/2026"
-    assert "color" not in body
-    assert out["created"] is True and out["id"] == "Label_9"
-
-
-def test_create_label_409_returns_existing():
-    client = make_client()
-    api = _labels_api(client)
-    api.list.return_value.execute.side_effect = [
-        {"labels": [dict(l) for l in _LABELS]},
-        {"labels": [dict(l) for l in _LABELS] + [{"id": "Label_7", "name": "Travel", "type": "user"}]},
-    ]
-    api.create.return_value.execute.side_effect = _http_error(409)
-    out = client.create_label("Travel")
-    assert out["created"] is False and out["id"] == "Label_7"
-
-
-def test_update_label_recolour_keeps_name_and_visibility():
-    client = make_client()
-    set_labels(client)
-    _labels_api(client).get.return_value.execute.return_value = dict(_LABELS[4])
-    _labels_api(client).patch.return_value.execute.return_value = {"id": "Label_1", "name": "News", "type": "user"}
-    client.update_label("News", background_color="#fb4c2f", text_color="#ffffff")
-    body = _labels_api(client).patch.call_args.kwargs["body"]
-    assert body["name"] == "News"
-    assert body["labelListVisibility"] == "labelShow" and body["messageListVisibility"] == "show"
-    assert body["color"] == {"backgroundColor": "#fb4c2f", "textColor": "#ffffff"}
-
-
-def test_update_label_requires_a_change():
-    client = make_client()
-    set_labels(client)
-    with pytest.raises(ValueError):
-        client.update_label("News")
 
 
 def test_delete_label_404_is_not_an_error():
@@ -1665,7 +1519,6 @@ def test_parser_names_an_unclosed_quote():
         _parse_address_list("cc", '"Doe, Jane <d@x.com>')
 
 
-
 # --- fix round 5 ---
 # (1) "first@example.org; Second <second@example.org>" reached only second@:
 #     an unquoted display name in a caller-written list may not hold '@', '<',
@@ -1687,24 +1540,6 @@ _SENDER_PARSES = [
     ('"Al (x)" <alice@example.org>', [("Al (x)", "alice@example.org")]),
     ('"billing team"@example.org (Billing)', [("", '"billing team"@example.org')]),
 ]
-
-
-@pytest.mark.parametrize("value,pairs", _SENDER_PARSES)
-def test_sender_from_header_is_read_with_comments_removed(value, pairs):
-    from gmail_client import _parse_address_list
-    assert _parse_address_list("From", value, sender=True) == pairs
-
-
-@pytest.mark.parametrize("value", [
-    "alice@x (Alice Smith)",              # the address stays strictly checked
-    "alice@example.org (Alice",           # an unclosed comment
-    "Alice <alice@example.org> (A (B)",   # an unclosed nested comment
-    "Alice (x <alice@example.org>",
-])
-def test_sender_from_header_with_a_bad_address_or_comment_is_refused(value):
-    from gmail_client import _parse_address_list
-    with pytest.raises(ValueError, match="^From "):
-        _parse_address_list("From", value, sender=True)
 
 
 def test_cc_without_a_comma_before_a_named_entry_is_refused_and_nothing_is_sent():
@@ -1742,3 +1577,30 @@ def test_reply_to_a_from_with_a_comment_reaches_exactly_the_sender(attachments, 
     assert _recipients(raw, "To") == [pair]
     assert _recipients(raw, "Cc") == [("", "acct@b.com")]
     assert b"(" not in _unfolded_header(raw, "To")
+
+
+# --- 0.17.1: delete_label takes the name, so the approval card shows it ---
+
+def test_delete_label_by_name_deletes_that_label():
+    client = make_client()
+    set_labels(client)
+    out = client.delete_label("News")
+    assert out == {"deleted": True, "name": "News"}
+    _labels_api(client).delete.assert_called_once_with(userId="me", id="Label_1")
+
+
+def test_delete_label_refuses_an_id_and_says_to_pass_the_name():
+    client = make_client()
+    set_labels(client)
+    with pytest.raises(ValueError, match="label's name"):
+        client.delete_label("Label_1")
+    _labels_api(client).delete.assert_not_called()
+
+
+@pytest.mark.parametrize("asked, existing", [("news", "News"), ("Masse", "Maße")])
+def test_delete_label_needs_the_exact_name_the_card_shows(asked, existing):
+    client = make_client()
+    set_labels(client, [{"id": "Label_39", "name": existing, "type": "user"}])
+    with pytest.raises(ValueError, match="exactly"):
+        client.delete_label(asked)
+    _labels_api(client).delete.assert_not_called()
