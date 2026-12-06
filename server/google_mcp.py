@@ -37,7 +37,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp_types import INVALID_REQUEST, ElicitResult, ErrorData
 
-from auth import (RefreshRetryable, RefreshScopeError, RefreshTerminal,
+from auth import (RefreshConfigError, RefreshRetryable, RefreshScopeError,
+                  RefreshTerminal,
                   missing_scopes)
 
 GOOGLE_MCP_URL = "https://gmailmcp.googleapis.com/mcp/v1"
@@ -59,6 +60,9 @@ _SIGN_IN_REFUSED = (
 _SIGN_IN_DEAD = (
     "The Gmail sign-in is no longer valid ({detail}). Run setup_gmail to "
     "sign in again.")
+_SIGN_IN_CLIENT = (
+    "Google refused the plugin's OAuth client ({detail}). Check "
+    "GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET; the stored sign-in is kept.")
 _QUOTA = (
     "Google's daily limit for Gmail requests is used up (5,000 a day per "
     "Google Cloud project). Try again tomorrow.")
@@ -239,6 +243,8 @@ class GoogleMcp:
             token, scopes = self._grant(force_refresh=force_refresh)
         except (RefreshTerminal, RefreshScopeError) as exc:
             raise GoogleSignInNeeded(_SIGN_IN_DEAD.format(detail=exc)) from exc
+        except RefreshConfigError as exc:
+            raise GoogleSignInNeeded(_SIGN_IN_CLIENT.format(detail=exc)) from exc
         except RefreshRetryable as exc:
             raise GoogleUnavailable(
                 f"Could not refresh the Gmail sign-in right now ({exc}). "

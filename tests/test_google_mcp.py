@@ -174,6 +174,9 @@ def build_server(fake):
     return server
 
 
+_ENVELOPES = ["complete", "no-resultType", "bare"]
+
+
 def _401_body(request_id, result_type="complete"):
     result = {"content": [{"type": "text", "text":
                            "Request had invalid authentication credentials."}],
@@ -506,8 +509,15 @@ def _break_output(message):
     ("json", "tools_list_401"), ("sse", "tools_list_401"),
     ("json", "invalid_output")])
 def test_completed_send_survives_post_call_failure(google, endpoint, tmp_path,
-                                                    framing, after):
+                                                    monkeypatch, framing, after):
     """Only the hook's record can return the id here: the SDK raised."""
+    decisions = []
+    decide = GoogleMcp._decide
+
+    def spy(self, tool, arguments, state, sdk_result, sdk_error):
+        decisions.append((sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", spy)
     auth = _auth(tmp_path, _full())
     client = GoogleMcp(auth.google_grant, url=google.urls[framing], timeout=5.0)
     if after == "tools_list_401":
@@ -517,9 +527,26 @@ def test_completed_send_survives_post_call_failure(google, endpoint, tmp_path,
         google.fault("tools/call", "rewrite", skip=1, fn=_break_output)
     result = run(client.call("send_message", dict(_SEND), confirm="once"))
     assert result["id"] == "msg-1"
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is None and sdk_error is not None   # not the safety net
     assert len(google.sent) == 1
     assert len(google.calls()) == 2          # prompt round + answered round
     assert len(endpoint.minted) == 1         # no refresh, no retry
+
+
+@pytest.mark.parametrize("envelope", _ENVELOPES)
+def test_401_on_answered_round_retries_once_and_sends_once(google, endpoint,
+                                                           client, envelope):
+    """Google refused the ALLOW_ONCE round itself: nothing was sent, so the
+    whole call is retried once with a fresh token and sends exactly once."""
+    body = b"" if envelope == "bare" else (lambda request_id: _401_body(
+        request_id, None if envelope == "no-resultType" else envelope))
+    google.fault("tools/call", "status", skip=1, status=401, body=body)
+    result = run(client.call("send_message", dict(_SEND), confirm="once"))
+    assert result["id"] == "msg-1"
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 4
+    assert len(endpoint.minted) == 2
 
 
 def test_unparseable_completed_send_is_sent_unconfirmed(google, endpoint, client):
@@ -550,6 +577,19 @@ def test_legacy_grant_refused_before_dispatch(google, endpoint, tmp_path):
         run(GoogleMcp(auth.google_grant, url=google.url).call("list_labels", {}))
     assert "setup_gmail" in str(info.value)
     assert google.requests == []
+    assert endpoint.bodies == []             # no OAuth round trip either
+
+
+def test_legacy_grant_with_failing_token_endpoint_still_names_setup(
+        google, endpoint, tmp_path, monkeypatch):
+    def unreachable():
+        raise AssertionError("the token endpoint must not be called")
+    monkeypatch.setattr("auth.AuthRequest", unreachable)
+    auth = _auth(tmp_path, _legacy())
+    with pytest.raises(GoogleSignInNeeded) as info:
+        run(GoogleMcp(auth.google_grant, url=google.url).call("list_labels", {}))
+    assert "setup_gmail" in str(info.value)
+    assert google.requests == []
 
 
 def test_scope_miss_picks_up_newer_durable_grant(google, endpoint, tmp_path):
@@ -575,9 +615,6 @@ def test_scope_miss_ignores_an_older_durable_grant(google, endpoint, tmp_path):
 
 
 # ── 401: one refresh, one retry ────────────────────────────────────────────
-
-_ENVELOPES = ["complete", "no-resultType", "bare"]
-
 
 @pytest.mark.parametrize("envelope", _ENVELOPES)
 def test_401_refreshes_once_then_retries(google, endpoint, client, envelope):
@@ -613,6 +650,15 @@ def test_401_then_refused_refresh_gives_sign_in(google, endpoint, client):
         run(client.call("list_labels", {}))
     assert "setup_gmail" in str(info.value)
     assert len(google.calls()) == 1
+
+
+def test_refused_client_gives_sign_in_with_client_hint(google, endpoint, client):
+    endpoint.refuse.append("invalid_client")
+    with pytest.raises(GoogleSignInNeeded) as info:
+        run(client.call("list_labels", {}))
+    assert "GMAIL_CLIENT_SECRET" in str(info.value)
+    assert isinstance(info.value, ValueError)
+    assert google.requests == []
 
 
 def test_refused_scope_refresh_gives_sign_in(google, endpoint, client):

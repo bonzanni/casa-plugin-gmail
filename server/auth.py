@@ -315,7 +315,8 @@ class GmailAuth:
         When the active grant lacks a scope in SCOPES, another process may have
         finished the re-consent since this one activated: the durable active
         credential is adopted first if it is newer and complete. The caller
-        judges the scopes returned; this never refuses for them. Refresh
+        judges the scopes returned; this never refuses for them, and does not
+        refresh a grant whose scopes are still incomplete. Refresh
         failures raise as `_refresh_in_place` classifies them; nothing is
         removed from the store here.
         """
@@ -324,6 +325,11 @@ class GmailAuth:
         credentials = self._credentials
         if credentials is None:
             raise RefreshTerminal("no Gmail sign-in is active")
+        if missing_scopes(self._active_scopes):
+            # The caller refuses an incomplete grant before sending anything;
+            # a refresh would only add an OAuth round trip that can fail and
+            # hide the re-consent instruction behind a transient error.
+            return credentials.token, self._active_scopes
         if force_refresh or not credentials.valid:
             self._refresh_in_place(credentials)
         return credentials.token, self._active_scopes
