@@ -376,8 +376,13 @@ class GmailAuth:
         covers is judged from its recorded scopes, not from a refresh."""
         return self._refresh_and_profile(refresh_token, ())[1]
 
-    def probe_refresh(self, refresh_token: str) -> None:
+    def probe_refresh(self, refresh_token: str, scopes: tuple[str, ...] = ()) -> None:
         """Liveness probe: refresh once, discard the result, keep the token.
+
+        `scopes` are the credential's recorded grant, so the probe refreshes
+        it exactly as the Google tools will (an unscoped probe can pass while
+        their scoped refresh fails `invalid_scope`); () for a legacy record
+        refreshes without a scope parameter.
 
         A read-only public view of the SAME RefreshTerminal / RefreshRetryable
         / RefreshConfigError split `_refresh` already raises — no new OAuth
@@ -387,7 +392,7 @@ class GmailAuth:
         terminally dead token and activates a live one, neither of which a mere
         health check may do. Performs no writes and touches no runtime state.
         """
-        self._refresh(refresh_token, ())
+        self._refresh(refresh_token, scopes)
 
     def build_auth_url(self, redirect_uri: str, state: str) -> str:
         """Authorization URL for casa's callback endpoint.
@@ -503,6 +508,11 @@ class GmailAuth:
     @property
     def credentials(self) -> Credentials:
         return self._credentials
+
+    @property
+    def active_generation(self) -> float | None:
+        """The generation of the credential in service; None before activation."""
+        return self._active_generation
 
     @property
     def active_scopes(self) -> tuple[str, ...]:

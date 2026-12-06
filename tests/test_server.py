@@ -155,7 +155,8 @@ def test_send_message_passes_cc_bcc_to_client(monkeypatch):
                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
                                            reply=False)
     mock_log.record.assert_called_once_with("rid-1", "sent-cc", ["to@b.com"], "Invoice 7",
-                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"])
+                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
+                                            mark=mock_log.erase_mark.return_value)
 
 
 def test_reply_passes_cc_bcc_to_client(monkeypatch):
@@ -170,7 +171,8 @@ def test_reply_passes_cc_bcc_to_client(monkeypatch):
     mock_log.check.assert_called_once_with("rid-2", ["a@b.com"], "reply to msg1",
                                            cc=["acct@b.com"], bcc=["archive@b.com"], reply=True)
     mock_log.record.assert_called_once_with("rid-2", "reply-cc", ["a@b.com"], "reply to msg1",
-                                            cc=["acct@b.com"], bcc=["archive@b.com"])
+                                            cc=["acct@b.com"], bcc=["archive@b.com"],
+                                            mark=mock_log.erase_mark.return_value)
 
 
 def test_unauthenticated_tools_raise(monkeypatch):
@@ -817,6 +819,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -834,7 +837,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     assert result["auth_url"] is None           # no link: Casa passes it unchanged
     assert result["account"] == "user@example.com"
     # The claim is checked, not assumed: a live connection is one that refreshes.
-    mock_auth.probe_refresh.assert_called_once_with("rt")
+    mock_auth.probe_refresh.assert_called_once_with("rt", FULL_GRANT)
     # A runtime already in service is left alone. Re-activating would swap the
     # live GmailClient for one that has to fetch an access token again, and
     # would run the on_activate hook a second time, for nothing.
@@ -848,6 +851,7 @@ def _connected_auth(monkeypatch, probe_error=None):
     from token_store import Credential
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -897,6 +901,7 @@ def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
                         account="user@example.com")
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = legacy
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
@@ -927,6 +932,7 @@ def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
     partial = tuple(s for s in FULL_GRANT if not s.endswith("gmail.compose"))
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=partial)
@@ -967,6 +973,7 @@ def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1013,6 +1020,7 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1212,6 +1220,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="someone.else@example.com")
@@ -1256,6 +1265,7 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
                       account="user@example.com", scopes=FULL_GRANT)
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = cred
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
@@ -1430,6 +1440,7 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
 
     mock_auth = MagicMock()
     mock_auth.subject_email = "user@example.com"
+    mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -1797,7 +1808,8 @@ def test_a_legacy_entry_does_not_match_a_call_with_cc_or_bcc(monkeypatch, tmp_pa
     _legacy_entry(log_path)
     out = _send(server, request_id="r1", **{field: ["acct@b.com"]})
     assert out["already_sent"] is False and send.call_count == 1
-    assert json.loads(log_path.read_text())["r1"][field] == ["acct@b.com"]
+    legacy, new = json.loads(log_path.read_text())["r1"]      # the legacy receipt is kept
+    assert legacy["message_id"] == "old" and new[field] == ["acct@b.com"]
 
 
 # ── v0.15.0: an attachment into the user's chat, delivered by Casa ─────────

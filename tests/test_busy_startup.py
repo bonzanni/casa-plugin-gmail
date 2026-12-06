@@ -355,7 +355,7 @@ def test_setup_mints_nothing_while_a_newer_sign_in_waits_behind_a_revoked_one(wo
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
 
-    def revoked(refresh_token):
+    def revoked(refresh_token, scopes=()):
         raise RefreshTerminal("invalid_grant")
     monkeypatch.setattr(world.auth, "refresh_and_verify", unverifiable)
     monkeypatch.setattr(world.auth, "probe_refresh", revoked)
@@ -382,7 +382,7 @@ def test_a_tool_call_first_then_setup_still_mints_nothing_behind_a_waiting_sign_
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
 
-    def revoked(refresh_token):
+    def revoked(refresh_token, scopes=()):
         raise RefreshTerminal("invalid_grant")
     monkeypatch.setattr(world.auth, "refresh_and_verify", unverifiable)
     monkeypatch.setattr(world.auth, "probe_refresh", revoked)
@@ -435,7 +435,7 @@ def test_a_settled_stage_left_beside_its_own_credential_blocks_nothing(world, mo
         refresh_token="rt-active", flow=FLOW, generation=1.0, account=SUBJECT,
         scopes=ALL_SCOPES))
     monkeypatch.setattr(world.server, "_flow_recover", lambda a, c, wait=0.0: "none")
-    monkeypatch.setattr(world.auth, "probe_refresh", lambda rt: None)
+    monkeypatch.setattr(world.auth, "probe_refresh", lambda rt, scopes=(): None)
     world.server._startup()
 
     result = json.loads(world.server.setup_gmail())

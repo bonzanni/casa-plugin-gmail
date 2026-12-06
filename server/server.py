@@ -316,9 +316,12 @@ def _bring_into_service(cred) -> str | None:
     else the failure detail.
 
     Reached only when the probe has just shown that `cred` refreshes and
-    authorizes the configured account. If the runtime is already up there is
-    nothing to do — re-activating would swap the live GmailClient for one whose
-    access token has to be fetched again, for no gain.
+    authorizes the configured account. If the runtime is already up on this
+    same credential there is nothing to do — re-activating would swap the live
+    GmailClient for one whose access token has to be fetched again, for no
+    gain. If it is up on another (an older generation, which another process
+    has since replaced), `cred` is the one the probe just verified, so it goes
+    into service: "connected" must be true of the credential the tools use.
 
     Why repair rather than merely report: on the restart path the credential is
     good and `_authenticated` is false, so "already connected" would be true of
@@ -339,7 +342,7 @@ def _bring_into_service(cred) -> str | None:
     setup did not complete, nothing was authorized, and it is worth retrying
     once the local cause is fixed. That is `unavailable`.
     """
-    if _authenticated:
+    if _authenticated and _auth.active_generation == cred.generation:
         return None
     try:
         _auth.activate(cred)
@@ -376,7 +379,7 @@ def _stored_credential_failure(cred) -> tuple[str, str] | None:
     must never be able to destroy a working refresh token from here.
     """
     try:
-        _auth.probe_refresh(cred.refresh_token)
+        _auth.probe_refresh(cred.refresh_token, cred.scopes)
     except RefreshTerminal as exc:
         return "terminal", str(exc)
     except RefreshRetryable as exc:

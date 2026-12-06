@@ -14,6 +14,7 @@ import base64
 import json
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
 from unittest.mock import MagicMock, patch
@@ -27,7 +28,7 @@ from mcp_types import InputRequiredResult
 
 from google_mcp import GoogleMcp
 from test_google_mcp import (FakeGoogle, TokenEndpoint, Wire, _answers, _auth,
-                             _choice, _env, _full, _prompt, _serve)
+                             _choice, _env, _full, _legacy, _prompt, _serve)
 
 SEND_CHOICES = ["ALLOW_ONCE", "DENY_ONCE"]
 
@@ -659,3 +660,83 @@ def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeyp
     assert "sent log could not be written" in out["note"]
     assert "send it again" in out["note"]
     assert google.sent == ["send_message"]
+
+
+# ── setup_gmail on the credential the Google tools use (final review A6, A7) ─
+
+class _Endpoint(TokenEndpoint):
+    """The token endpoint, refusing by what the refresh asks: `scoped` answers
+    invalid_scope to any refresh that names scopes (the grant lacks one);
+    `dead` answers invalid_grant to those refresh tokens (revoked)."""
+
+    def __init__(self, google, scoped=None, dead=()):
+        super().__init__(google)
+        self.scoped, self.dead = scoped, set(dead)
+
+    def __call__(self, url, method="GET", body=None, headers=None, **kwargs):
+        raw = body.decode() if isinstance(body, bytes) else body
+        asked = dict(urllib.parse.parse_qsl(raw))
+        if asked.get("refresh_token") in self.dead:
+            self.refuse.append("invalid_grant")
+        elif self.scoped and "scope" in asked:
+            self.refuse.append(self.scoped)
+        return super().__call__(url, method, body, headers, **kwargs)
+
+
+@pytest.fixture
+def setup_seams(served, monkeypatch):
+    """Casa's spool and broker, the only fakes: no link outstanding, and a
+    minted link is accepted."""
+    cb = MagicMock()
+    cb.attempts.return_value = []
+    cb.pending_mint_times.return_value = []
+    monkeypatch.setattr(served, "_cb", cb)
+    mints = []
+    monkeypatch.setattr(served, "_flow_start", lambda a, c: mints.append(1) or {
+        "auth_url": "https://accounts.example/x", "redirect_uri": "https://r",
+        "instructions": "open it"})
+    monkeypatch.setattr(served, "_deposit_link", lambda slot, url, **kw: "casa-cap-1")
+    return mints
+
+
+def test_setup_probes_the_grant_the_google_tools_refresh(served, google, monkeypatch,
+                                                        setup_seams):
+    """A6: the grant fails every scoped refresh with invalid_scope but passes
+    an unscoped one. setup_gmail must not call that connected: it probes with
+    the recorded scopes and asks for the permissions once."""
+    endpoint = _Endpoint(google, scoped="invalid_scope")
+    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
+    call_error("send_message", SEND)
+    assert google.calls() == []
+    out = call("setup_gmail", {})
+    assert out["status"] == "permissions_update_needed", out
+    assert out["auth_url"] == "casa-cap-1" and setup_seams == [1]
+    assert [("scope" in b) for b in endpoint.bodies] == [True, True]
+    assert endpoint.minted == []
+
+
+def test_setup_puts_a_newer_credential_into_service(served, google, monkeypatch,
+                                                   setup_seams):
+    """A7: another process replaced the revoked credential this one runs on.
+    setup_gmail verifies the replacement; the next send must use it."""
+    endpoint = _Endpoint(google, dead={"rt-full"})
+    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
+    served._auth.store.write_active(_full(rt="rt-new", generation=20.0))
+    out = call("setup_gmail", {})
+    assert out["status"] == "already_connected" and setup_seams == []
+    sent = call("send_message", SEND)
+    assert sent == {"message_id": "sent-1", "already_sent": False}
+    assert [b["refresh_token"] for b in endpoint.bodies] == ["rt-new", "rt-new"]
+    assert served._auth.active_generation == 20.0
+
+
+def test_setup_probes_a_legacy_grant_without_scopes(served, google, monkeypatch,
+                                                    setup_seams):
+    """A6, the other side: a credential that records no scopes is probed
+    unscoped, as the REST tools refresh it, and gets one re-consent link."""
+    endpoint = _Endpoint(google, scoped="invalid_scope")
+    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
+    served._auth.store.write_active(_legacy())
+    out = call("setup_gmail", {})
+    assert out["status"] == "permissions_update_needed", out
+    assert [("scope" in b) for b in endpoint.bodies] == [False]
