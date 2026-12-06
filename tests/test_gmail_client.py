@@ -1115,7 +1115,11 @@ def test_criteria_to_query():
         "from:(billing@example.org) (has:attachment OR larger:5M)")
     assert q({"subject": "annual report"}) == 'subject:("annual report")'
     assert q({"to": "Acme Billing"}) == 'to:("Acme Billing")'
-    assert q({"doesNotContainWords": ["annual report", "draft"]}) == '-"annual report" -draft'
+    # Negation splits into words: narrower than the filter, never broader.
+    assert q({"doesNotContainWords": ["annual report", "draft"]}) == "-annual -report -draft"
+    # Parentheses are quoted too, so they cannot close the group early.
+    assert q({"subject": "x)"}) == 'subject:("x)")'
+    assert q({"containWords": ["foo)", "bar"]}) == '("foo)" OR bar)'
     assert q({"containWords": ["invoice", "due date"]}) == '(invoice OR "due date")'
     assert q({"size": 5000000, "sizeComparison": "LARGER"}) == "larger:5000000"
     assert q({"size": 1000, "sizeComparison": "SMALLER"}) == "smaller:1000"

@@ -348,7 +348,7 @@ def _search_operand(value) -> str:
             "cannot match exactly, so mail already there was left unchanged. The "
             "filter acts on new mail; for the mail already there, use bulk_manage "
             "with a search you have checked with search_emails.")
-    return f'"{text}"' if any(c.isspace() for c in text) else text
+    return f'"{text}"' if any(c.isspace() or c in "()" for c in text) else text
 
 
 def criteria_to_query(criteria: dict) -> str:
@@ -363,8 +363,10 @@ def criteria_to_query(criteria: dict) -> str:
     words = [_search_operand(w) for w in criteria.get("containWords") or [] if str(w).strip()]
     if words:
         parts.append(f"({' OR '.join(words)})")
+    # Negated entries split into words, positive ones quote: -a -b excludes at
+    # least what the filter does, so the backfill can only be narrower.
     parts += [f"-{_search_operand(w)}"
-              for w in criteria.get("doesNotContainWords") or [] if str(w).strip()]
+              for entry in criteria.get("doesNotContainWords") or [] for w in str(entry).split()]
     comparison = {"LARGER": "larger", "SMALLER": "smaller"}.get(
         str(criteria.get("sizeComparison") or "").upper())
     if comparison and criteria.get("size"):
