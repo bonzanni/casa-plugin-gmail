@@ -1,5 +1,6 @@
 import contextlib
 import functools
+import inspect
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 import time
 import zipfile
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from auth import GmailAuth, RefreshConfigError, RefreshRetryable, RefreshTerminal
@@ -48,15 +49,25 @@ def _tool(fn):
     transport or file error says what went wrong. So each is raised as the
     SDK's ToolError, whose text reaches the agent.
 
+    The SDK hands the call's Context to a parameter annotated Context, here
+    `ctx` (added to the served signature, never shown in the tool's schema);
+    casa_broker reads the call's id from it while `fn` runs.
+
     Output stays unstructured, the text-only result Casa has always read.
     """
     @functools.wraps(fn)
-    async def call(**kwargs):
-        try:
-            return fn(**kwargs)
-        except Exception as exc:
-            raise ToolError(str(exc) or type(exc).__name__) from exc
+    async def call(ctx: Context, **kwargs):
+        with casa_broker.serving(ctx):
+            try:
+                return fn(**kwargs)
+            except Exception as exc:
+                raise ToolError(str(exc) or type(exc).__name__) from exc
 
+    signature = inspect.signature(fn)
+    call.__signature__ = signature.replace(parameters=[
+        *signature.parameters.values(),
+        inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)])
+    call.__annotations__ = {**fn.__annotations__, "ctx": Context}
     mcp.tool(structured_output=False)(call)
     return fn
 

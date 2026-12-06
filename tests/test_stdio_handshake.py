@@ -136,6 +136,10 @@ def test_server_answers_handshake_era_client(peer):
     # Results stay the text-only form Casa reads the JSON from: no tool
     # advertises structured output.
     assert not [t["name"] for t in listed["result"]["tools"] if "outputSchema" in t]
+    # The Context parameter the wrapper adds is filled by the SDK, never by
+    # the caller.
+    assert not [t["name"] for t in listed["result"]["tools"]
+                if "ctx" in t["inputSchema"].get("properties", {})]
 
 
 def test_failed_call_keeps_recovery_message(peer):
