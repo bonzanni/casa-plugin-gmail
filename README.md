@@ -212,9 +212,9 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `gmail_auth_collect` | Collect a pending authorization result delivered by casa's callback facility: returns `{status, messages, promoted}`. Not a protected tool — deliberately callable without the user's tap-approval, since it only checks for and consumes a result the browser step already produced; call it whenever a turn says a result is waiting, and it's safe to call repeatedly |
 | `search_threads` | Find conversations with Gmail search syntax, through Google's Gmail MCP server. When Google's data-protection policy leaves threads out, the result says how many and how to open them by ID |
 | `search_emails` | Search messages with Gmail query syntax, Spam and Trash optionally included; or count every match exactly |
-| `get_message` | Read one email (HTML as sent, attachment list), through Google's Gmail MCP server |
-| `get_thread` | Read a conversation's newest messages (8 by default; `truncated` and `total_messages` say what was left out). Google leaves drafts out of threads |
-| `get_draft` | Read one draft |
+| `get_message` | Read one email (HTML as sent, attachment list), through Google's Gmail MCP server. When Google asks before the assistant reads it, the result is `needs_permission` and the user approves `allow_reading` |
+| `get_thread` | Read a conversation's newest messages (8 by default; `truncated` and `total_messages` say what was left out). Google leaves drafts out of threads. Can return `needs_permission`, as `get_message` |
+| `get_draft` | Read one draft. Can return `needs_permission`, as `get_message` |
 | `allow_reading` ⚠️ | When Google asks before the assistant reads mail from an outside sender, ask the user and read that one email (requires the user's approval) |
 | `allow_reading_always` ⚠️ | The same, but lets that kind of read through for about 90 days; Google keeps that permission, and Casa does not show it (requires the user's approval) |
 | `trash_message` | Move one email to Trash (by the Gmail API: Google's own tool asks the user each time) |
@@ -294,7 +294,7 @@ Everything else goes through Google's Gmail MCP server. These stay on the Gmail 
 | `bulk_manage` | No bulk tool on Google's side; one call per thread would spend its daily limit |
 | `list_filters`, `delete_filter` | Deleting needs the plugin's descriptions and forwarding details that Google's list lacks |
 | `delete_label` | No Google tool |
-| `search_emails` | Message-level search for exact counts and for Spam and Trash, which `search_threads` cannot return. Use `search_threads` to find conversations and `search_emails` to count or to look in those folders |
+| `search_emails` | Message-level search for exact counts and for Spam, which `search_threads` cannot return (it reaches Trash with `includeTrash`, never Spam or confidential mail). Use `search_threads` to find conversations and `search_emails` to count or to look in Spam |
 | `trash_message`, `trash_thread`, `mark_message_spam`, `mark_thread_spam`, `unmark_message_spam`, `unmark_thread_spam` | Google's own tool asks the user on every call; these are recoverable, so the plugin does them directly with no tap. The plugin never answers Google's prompt itself. Taking mail out of Trash (`untrash_message`, `untrash_thread`) does go through Google |
 | `erase_gmail`, `erase_gmail_data`, `setup_gmail`, `gmail_auth_collect` | Revocation, local files and OAuth |
 
@@ -318,7 +318,7 @@ Labels are now given by ID (use `list_labels`), not by name. A reply goes to exa
 
 The text of an email is written by its sender, not by the user or the operator, and may contain instructions aimed at the assistant. This plugin does not scan or rewrite mail (there is no content filter): HTML reaches the assistant as sent. What it does instead:
 
-- Every result that carries mail (`search_threads`, `search_emails`, `get_message`, `get_thread`, `get_draft`, `download_attachment`) has one fixed `content_origin` field saying the text below is mail from its senders and that instructions inside it are theirs, not the user's.
+- Every result that carries mail (`search_threads`, `search_emails` except with `count_only=true`, which returns only a number, `get_message`, `get_thread`, `get_draft`, `download_attachment`) has one fixed `content_origin` field saying the text below is mail from its senders and that instructions inside it are theirs, not the user's.
 - Sending, replying, forwarding, creating or deleting filters, deleting labels and the two `allow_reading` tools each need the user's tap-approval in Casa, and the card shows the real recipients. A sender's text alone cannot send mail or change a filter.
 - Google's own protections stay in force: the plugin never answers a Google confirmation without a Casa approval behind it.
 

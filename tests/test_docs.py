@@ -868,3 +868,17 @@ def test_readme_lists_rest_exceptions():
     missing = [t for t in _REST_TOOLS if f"`{t}`" not in section]
     assert not missing, f"the section does not name {missing}"
     assert "from_address" in section
+
+
+# ── final review A3: the request_id recipe keeps one ID per email ──────────
+
+def test_the_skill_request_id_is_made_once_per_email_and_kept_for_retries():
+    """A recipe that hashed recipients, subject and the plain body gave two
+    different HTML-only emails (empty body) the same ID, so the second was
+    answered already_sent and never went out."""
+    text = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "keep that exact ID for every retry of that same email" in text
+    assert "never derived from its content" in text
+    assert "A different email gets a new ID" in text
+    for recipe in ("hashlib", "body[:50]", "timestamp_minute"):
+        assert recipe not in text
