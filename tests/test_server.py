@@ -1808,7 +1808,7 @@ def test_a_legacy_entry_does_not_match_a_call_with_cc_or_bcc(monkeypatch, tmp_pa
     _legacy_entry(log_path)
     out = _send(server, request_id="r1", **{field: ["acct@b.com"]})
     assert out["already_sent"] is False and send.call_count == 1
-    legacy, new = json.loads(log_path.read_text())["r1"]      # the legacy receipt is kept
+    legacy, new = json.loads(log_path.read_text())["r1"]["receipts"]  # the legacy one is kept
     assert legacy["message_id"] == "old" and new[field] == ["acct@b.com"]
 
 

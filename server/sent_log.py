@@ -137,13 +137,26 @@ def _is_reply_record(entry: dict) -> bool:
 
 
 def _receipts(value) -> list[dict]:
-    """The receipts kept under one request_id: a list of them (0.17.0), or
-    the single record 0.15.0/0.16.0 kept there."""
-    if isinstance(value, dict):
-        return [value]
-    if isinstance(value, list):
-        return [r for r in value if isinstance(r, dict)]
-    return []
+    """The receipts kept under one request_id: its `receipts` (0.17.0), or the
+    entry itself, the single record 0.15.0/0.16.x kept there."""
+    if not isinstance(value, dict):
+        return []
+    if isinstance(value.get("receipts"), list):
+        return [r for r in value["receipts"] if isinstance(r, dict)]
+    return [value]
+
+
+def _entry(receipts: list[dict]) -> dict:
+    """What one request_id holds on disk: every receipt under `receipts`, and
+    the latest one's fields at the top, as 0.16.x reads them (`to` one string,
+    cc and bcc address lists), so a rollback to 0.16.x reads the log, still
+    knows the latest send, and ignores the rest."""
+    latest = receipts[-1]
+    to = latest.get("to")
+    return {"message_id": latest.get("message_id"), "timestamp": latest.get("timestamp"),
+            "to": to if isinstance(to, str) else ", ".join(to or []),
+            "subject": latest.get("subject"), "cc": latest.get("cc") or [],
+            "bcc": latest.get("bcc") or [], "receipts": receipts}
 
 
 def _same_send(entry: dict, key: tuple, subject: str) -> bool:
@@ -240,7 +253,7 @@ class SentLog:
                 "cc": cc_set,
                 "bcc": bcc_set,
             })
-            self._data[request_id] = receipts
+            self._data[request_id] = _entry(receipts)
             self._save()
             return True
 
@@ -260,11 +273,13 @@ class SentLog:
         with log_lock(self._path):
             self._data = self._load()
             before = sum(len(_receipts(v)) for v in self._data.values())
-            kept = {k: [r for r in _receipts(v)
-                        if datetime.fromisoformat(r["timestamp"]) > cutoff]
-                    for k, v in self._data.items()}
-            kept = {k: v for k, v in kept.items() if v}
-            if sum(len(v) for v in kept.values()) < before:
+            kept = {}
+            for k, v in self._data.items():
+                fresh = [r for r in _receipts(v)
+                         if datetime.fromisoformat(r["timestamp"]) > cutoff]
+                if fresh:
+                    kept[k] = _entry(fresh) if "receipts" in v else v
+            if sum(len(_receipts(v)) for v in kept.values()) < before:
                 self._data = kept
                 self._save()
 
