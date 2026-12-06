@@ -338,6 +338,36 @@ def test_allow_reading_rejects_arguments_the_tool_does_not_take(served, google):
     assert google.requests == []
 
 
+@pytest.mark.parametrize("arguments", [
+    {"threadId": "thr-1", "max_messages": "x"},
+    {"threadId": "thr-1", "max_messages": 2.5},
+    {"threadId": 7},
+    {"threadId": "thr-1", "messageFormat": ["FULL_CONTENT"]},
+    {"max_messages": 2},
+])
+def test_allow_reading_checks_argument_types_before_google(served, google, arguments):
+    """Final review M4: a mistyped relayed argument used to reach the
+    reader after Google had already been given ALLOW_ONCE or
+    ALLOW_TOOL_ALWAYS. It is refused first; Google hears nothing."""
+    google.mail.ask = True
+    for name in ("allow_reading", "allow_reading_always"):
+        text = call_error(name, {"tool": "get_thread", "arguments": arguments})
+        assert "get_thread" in text and "nothing was asked or read" in text
+    assert google.requests == []
+    assert google.mail.answers == []
+
+
+def test_allow_reading_takes_a_number_spelled_as_text(served, google):
+    """What the tool itself would accept, the relay accepts too: "1" reads
+    the newest message, as max_messages=1 does."""
+    google.mail.ask = True
+    result = call("allow_reading_always", {"tool": "get_thread",
+                                           "arguments": {"threadId": "thr-1",
+                                                         "max_messages": "1"}})
+    assert [m["id"] for m in result["messages"]] == ["msg-5"]
+    assert google.mail.answers == [("get_thread", "ALLOW_TOOL_ALWAYS")]
+
+
 # ── A grant adopted mid-call rebuilds the runtime under the call ───────────
 
 def test_runtime_rebuild_during_a_call_keeps_the_call(google, monkeypatch, tmp_path):

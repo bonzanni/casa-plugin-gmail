@@ -14,7 +14,8 @@ import zipfile
 from typing import Annotated, Literal
 
 import anyio
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
+from pydantic_core import ArgsKwargs
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -778,7 +779,15 @@ async def _allowed_read(tool: str, arguments: dict, confirm: str) -> str:
             "blocked read returned.")
     _require_auth()
     try:
-        return _ok(await reader(**arguments, confirm=confirm))
+        # Typed as the read tool types them, before Google is answered: this
+        # validates, then calls `reader`, which returns the read unstarted.
+        read = TypeAdapter(reader).validate_python(
+            ArgsKwargs((), {**arguments, "confirm": confirm}))
+    except ValidationError as exc:
+        raise ValueError(f"The arguments do not fit {tool}, so nothing was asked or "
+                         f"read: {exc}") from None
+    try:
+        return _ok(await read)
     except ConfirmationRequired as exc:
         if confirm == "always":
             raise ValueError(
