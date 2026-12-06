@@ -54,11 +54,16 @@ def _sends_lock_fd(path: str) -> int:
 @asynccontextmanager
 async def sending(path: str):
     """Held by a send over the log at `path` while it may still write a
-    receipt, in any process. Waits (off the event loop) only while an erase
-    holds it, which is a file walk plus at most Google's revocation."""
+    receipt, in any process. Taken before the send first yields to the event
+    loop, so an erase scheduled after it on the same loop cannot overtake it.
+    Waits (off the event loop) only while an erase holds it, which is a file
+    walk plus at most Google's revocation."""
     fd = _sends_lock_fd(path)
     try:
-        await anyio.to_thread.run_sync(fcntl.flock, fd, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            await anyio.to_thread.run_sync(fcntl.flock, fd, fcntl.LOCK_SH)
         yield
     finally:
         os.close(fd)        # closing the descriptor releases the lock

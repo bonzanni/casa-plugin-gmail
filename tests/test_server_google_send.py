@@ -739,6 +739,29 @@ def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, t
     _erase_and_check_nothing_comes_back(served, google, log, "erase_gmail_data")
 
 
+def test_a_retry_scheduled_before_an_erase_is_answered_from_its_receipt(served, google,
+                                                                        tmp_path):
+    """Round 3, Astra S1: the retry is scheduled first and the erase second on
+    one event loop. The retry used to yield to a worker thread for its lock
+    before checking its receipt; the erase then completed, deleted the
+    receipt, and the retry delivered again. It takes the lock before it yields."""
+    log = tmp_path / "sent_log.json"
+    arguments = SEND | {"request_id": "r-1"}
+    assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": False}
+
+    async def scenario():
+        retry = asyncio.create_task(served.mcp.call_tool("send_message", arguments))
+        erase = asyncio.create_task(served.mcp.call_tool("erase_gmail_data", {}))
+        return [json.loads(r.content[0].text) for r in await asyncio.gather(retry, erase)]
+
+    retried, erased = asyncio.run(scenario())
+    assert retried == {"message_id": "sent-1", "already_sent": True}
+    assert google.sent == ["send_message"]
+    assert len(google.calls("send_message")) == 2
+    # Either the erase met the retry (incomplete) or ran after it, leaving nothing.
+    assert erased["erasure"] == "incomplete" or not log.exists(), erased
+
+
 def test_a_send_holds_the_sends_lock_before_it_waits_its_turn(served, google, monkeypatch):
     """The lock is taken before the wait behind an earlier send with the same
     request_id, not after: a retry queued there is a send in progress, and an
