@@ -313,7 +313,8 @@ def test_v1_token_is_verified_and_migrated_in_place_to_v2(
     assert auth.is_authenticated
 
     raw = _raw_active(tmp_path)
-    assert raw["v"] == 2
+    assert raw["v"] == 3
+    assert raw["scopes"] == []               # a legacy grant records none
     assert raw["refresh_token"] == "rt-legacy"
     assert raw["account"] == "User@Workspace.Example.COM"
     assert raw["flow"] is None
@@ -844,3 +845,125 @@ def test_scopes_include_settings_basic(monkeypatch, tmp_path):
     _set_full_env(monkeypatch)
     auth = make_auth(tmp_path)
     assert "https://www.googleapis.com/auth/gmail.settings.basic" in auth.SCOPES
+
+
+def test_scopes_are_exactly_the_four_in_order():
+    from auth import SCOPES
+    assert SCOPES == [
+        "https://www.googleapis.com/auth/gmail.modify",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/gmail.settings.basic",
+    ]
+
+
+def test_build_auth_url_requests_gmail_compose(monkeypatch, tmp_path):
+    import urllib.parse
+    _set_full_env(monkeypatch)
+    auth = make_auth(tmp_path)
+    auth.read_env()
+    url = auth.build_auth_url("https://casa.example.com/cb", "st")
+    scope = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["scope"][0]
+    assert "https://www.googleapis.com/auth/gmail.compose" in scope.split()
+
+
+def test_missing_scopes_names_what_the_grant_lacks():
+    from auth import SCOPES, missing_scopes
+    assert missing_scopes(tuple(SCOPES)) == []
+    assert missing_scopes(tuple(SCOPES[:3])) == [SCOPES[3]]
+    # A grant may carry more than we ask for (e.g. openid); extras never count.
+    assert missing_scopes(tuple(SCOPES) + ("openid",)) == []
+
+
+def test_missing_scopes_of_an_empty_grant_is_everything():
+    """A legacy credential records no scopes: every scope counts as missing."""
+    from auth import SCOPES, missing_scopes
+    assert missing_scopes(()) == SCOPES
+
+
+class _TokenEndpoint:
+    """A google-auth transport Request that answers the token endpoint itself
+    and keeps every request body it was sent."""
+
+    def __init__(self):
+        self.bodies = []
+
+    def __call__(self, url, method="GET", body=None, headers=None, **kwargs):
+        import urllib.parse
+        raw = body.decode() if isinstance(body, bytes) else body
+        self.bodies.append(dict(urllib.parse.parse_qsl(raw)))
+        response = MagicMock()
+        response.status = 200
+        response.headers = {}
+        response.data = json.dumps({"access_token": "at", "expires_in": 3600}).encode()
+        return response
+
+
+def test_legacy_refresh_sends_no_scope_param(monkeypatch, tmp_path):
+    """A v2 credential records no scopes. It must refresh exactly as it did
+    before the upgrade — without a `scope` parameter, which Google answers with
+    whatever was originally granted — or the REST tools stop working the moment
+    the plugin starts asking for a scope this grant never had."""
+    from auth import SCOPES
+    _set_full_env(monkeypatch)
+    auth = make_auth(tmp_path)
+    auth.read_env()
+    endpoint = _TokenEndpoint()
+
+    auth.credentials_for("rt-legacy", ()).refresh(endpoint)
+    assert endpoint.bodies[-1]["grant_type"] == "refresh_token"
+    assert "scope" not in endpoint.bodies[-1]
+
+    auth.credentials_for("rt-new", tuple(SCOPES)).refresh(endpoint)
+    assert endpoint.bodies[-1]["scope"].split() == SCOPES
+
+
+@patch("auth.Credentials")
+def test_invalid_scope_refresh_is_scope_error(mock_creds_cls, monkeypatch, tmp_path):
+    """`invalid_scope`: the grant lacks a scope the refresh asked for. A
+    configuration-side failure (the token is untouched), told apart so a later
+    caller can ask for re-consent instead of reporting a broken client."""
+    from auth import RefreshConfigError, RefreshScopeError
+    _set_full_env(monkeypatch)
+    creds = MagicMock()
+    creds.refresh.side_effect = _refresh_error(
+        "invalid_scope: Some requested scopes were invalid.",
+        {"error": "invalid_scope",
+         "error_description": "Some requested scopes were invalid."})
+    mock_creds_cls.return_value = creds
+    auth = make_auth(tmp_path)
+    auth.read_env()
+
+    with pytest.raises(RefreshScopeError) as info:
+        auth.probe_refresh("rt-abc")
+    assert isinstance(info.value, RefreshConfigError)
+
+
+@patch("auth.Credentials")
+def test_load_active_refreshes_with_the_recorded_scopes(
+        mock_creds_cls, monkeypatch, tmp_path):
+    from auth import SCOPES
+    _set_full_env(monkeypatch)
+    _write_v2(tmp_path, v=3, scopes=SCOPES)
+    auth = make_auth(tmp_path)
+
+    assert auth.validate_and_init() is True
+    assert mock_creds_cls.call_args.kwargs["scopes"] == SCOPES
+    assert auth.active_scopes == tuple(SCOPES)
+
+
+@patch("auth.Credentials")
+def test_load_active_refreshes_a_v2_credential_without_scopes(
+        mock_creds_cls, monkeypatch, tmp_path):
+    _set_full_env(monkeypatch)
+    _write_v2(tmp_path)
+    auth = make_auth(tmp_path)
+
+    assert auth.validate_and_init() is True
+    assert mock_creds_cls.call_args.kwargs["scopes"] is None
+    assert auth.active_scopes == ()
+
+
+def test_active_scopes_is_empty_before_any_activation(monkeypatch, tmp_path):
+    _set_full_env(monkeypatch)
+    assert make_auth(tmp_path).active_scopes == ()

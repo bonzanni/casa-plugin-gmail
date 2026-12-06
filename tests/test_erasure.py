@@ -35,7 +35,7 @@ def _populated(tmp_path, *, staged=False):
     store = TokenStore(str(tmp_path))
     store.write_active(Credential("rt-active", "f1", 1.0, "user@example.com"))
     if staged:
-        store.stage("rt-staged", "f2", 2.0)
+        store.stage("rt-staged", "f2", 2.0, ())
     store.queue_notice("k", "a notice")
     (tmp_path / "sent_log.json").write_text("{}")
     (tmp_path / "saved" / "tax").mkdir(parents=True)
@@ -100,7 +100,7 @@ def test_a_token_left_by_an_interrupted_write_is_revoked_first(tmp_path, monkeyp
         if slot == "oauth_token.json":
             store.write_active(Credential("rt-tmp", "f", 1.0, "user@example.com"))
         else:
-            store.stage("rt-tmp", "f", 1.0)
+            store.stage("rt-tmp", "f", 1.0, ())
     monkeypatch.undo()
     assert _names(tmp_path) == [f".{slot}.tmp"]
     google = _Google(("failed", "Google answered 503"))
@@ -167,7 +167,7 @@ def test_a_short_os_write_still_writes_the_whole_credential(tmp_path, monkeypatc
     real = token_store.os.write
     monkeypatch.setattr(token_store.os, "write", lambda fd, b: real(fd, bytes(b[:5])))
     store = TokenStore(str(tmp_path))
-    store.stage("rt-long-enough-to-need-several-writes", "f", 1.0)
+    store.stage("rt-long-enough-to-need-several-writes", "f", 1.0, ())
     monkeypatch.undo()
     assert store.load_staged().refresh_token == "rt-long-enough-to-need-several-writes"
 
@@ -175,7 +175,7 @@ def test_a_short_os_write_still_writes_the_whole_credential(tmp_path, monkeypatc
 def test_one_token_in_both_slots_is_revoked_once(tmp_path):
     store = TokenStore(str(tmp_path))
     store.write_active(Credential("rt", "f1", 1.0, "user@example.com"))
-    store.stage("rt", "f1", 1.0)
+    store.stage("rt", "f1", 1.0, ())
     google = _Google()
     assert erasure.erase(store, keep_sign_in=False, revoke=google)["erasure"] == "complete"
     assert google.asked == ["rt"]

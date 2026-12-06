@@ -244,7 +244,7 @@ def test_recover_double_activation_builds_attachment_manager_once(monkeypatch, t
     refresh_and_verify) are stubbed, since they'd otherwise hit Google.
     """
     import server
-    from auth import GmailAuth
+    from auth import SCOPES, GmailAuth
     from auth_flow import recover
     from token_store import Credential
 
@@ -272,9 +272,9 @@ def test_recover_double_activation_builds_attachment_manager_once(monkeypatch, t
     auth.store.write_active(Credential(
         refresh_token="rt-active", flow=active_flow, generation=1.0,
         account="user@example.com"))
-    auth.store.stage("rt-staged", staged_flow, time.time())
+    auth.store.stage("rt-staged", staged_flow, time.time(), tuple(SCOPES))
 
-    monkeypatch.setattr(auth, "_refresh", lambda rt: MagicMock())
+    monkeypatch.setattr(auth, "_refresh", lambda rt, scopes: MagicMock())
     monkeypatch.setattr(auth, "refresh_and_verify", lambda rt: "user@example.com")
 
     outcome = recover(auth, MagicMock())

@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from auth import (ExchangeConfigError, ExchangeRetryable, ExchangeTerminal,
-                  RefreshRetryable, RefreshTerminal)
+                  RefreshRetryable, RefreshTerminal, missing_scopes)
 from casa_callback import attempt_order
 from token_store import StagedFlowMismatch
 
@@ -176,6 +176,23 @@ def reconcile_stage(auth, cb, notify: bool = False) -> tuple[str, str]:
         # Post-promote residue: the flow already committed.
         auth.store.discard_staged()
         return "none", ""
+
+    missing = missing_scopes(staged.scopes)
+    if missing:
+        # The user unticked a permission on Google's consent screen. Promoting
+        # would replace a working credential with one that cannot do the job,
+        # so settle like a wrong-account grant: the active credential stays,
+        # the stage goes. Decided from the recorded grant alone — no refresh.
+        names = ", ".join(scope.rsplit("/", 1)[-1] for scope in missing)
+        message = settle(
+            "missing_scopes",
+            f"That authorization did not grant every Gmail permission this "
+            f"plugin needs (missing: {names}). Nothing was changed. Please "
+            "authorize again and leave every permission ticked."
+        )
+        cb.ack(staged.flow)
+        auth.store.discard_staged()
+        return "settled", message
 
     try:
         account = auth.refresh_and_verify(staged.refresh_token)
@@ -492,7 +509,8 @@ def _locked_pass(auth, cb) -> dict:
             return out                    # never fall through: it would
                                           # overwrite the staged slot
 
-        auth.store.stage(token["refresh_token"], h, rec.get("minted_ts"))
+        auth.store.stage(token["refresh_token"], h, rec.get("minted_ts"),
+                         tuple(str(token.get("scope") or "").split()))
         stage_outcome, stage_message = reconcile_stage(auth, cb)
         if stage_message:
             out["messages"].append(stage_message)

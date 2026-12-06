@@ -24,6 +24,14 @@ import pytest
 
 SUBJECT = "user@example.com"
 FLOW = "a" * 64
+# A stage carrying every scope the plugin asks for, so reconcile_stage reaches
+# its verification instead of settling the stage as a partial consent.
+ALL_SCOPES = (
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+)
 
 _HOLDER = r"""
 import fcntl, os, sys
@@ -63,7 +71,7 @@ class _Refresh:
         self.calls = 0
         self.failures = list(failures)
 
-    def __call__(self, refresh_token):
+    def __call__(self, refresh_token, scopes=()):
         self.calls += 1
         if self.failures:
             raise self.failures.pop(0)
@@ -213,7 +221,7 @@ def test_recovery_stops_once_the_process_is_in_service(world, monkeypatch):
 def test_setup_mints_nothing_while_another_process_holds_a_pending_stage(world, monkeypatch):
     """A completed sign-in waits in the staged slot and another process holds
     the lock. Nothing shows that a new sign-in is needed."""
-    world.auth.store.stage("rt-staged", FLOW, time.time())
+    world.auth.store.stage("rt-staged", FLOW, time.time(), ALL_SCOPES)
     monkeypatch.setattr(world.server, "RECOVERY_WAIT_S", 0.3)
     with lock_held_by_another_process(world.dir):
         world.server._startup()
@@ -226,7 +234,7 @@ def test_setup_mints_nothing_while_another_process_holds_a_pending_stage(world, 
 
 def test_setup_mints_nothing_when_a_pending_stage_cannot_be_verified_yet(world, monkeypatch):
     from auth import RefreshRetryable
-    world.auth.store.stage("rt-staged", FLOW, time.time())
+    world.auth.store.stage("rt-staged", FLOW, time.time(), ALL_SCOPES)
 
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
@@ -258,7 +266,7 @@ def test_a_crash_left_sign_in_collected_first_is_kept_as_a_notice(world, monkeyp
     first call is gmail_auth_collect, the outcome must be written down before
     Casa's attempt is acknowledged, as start-up recovery did, so a crash
     before the reply cannot lose it."""
-    world.auth.store.stage("rt-staged", FLOW, time.time())
+    world.auth.store.stage("rt-staged", FLOW, time.time(), ALL_SCOPES)
     monkeypatch.setattr(world.auth, "refresh_and_verify", lambda rt: SUBJECT)
     world.server._startup()
 
@@ -310,7 +318,7 @@ def test_setup_mints_nothing_while_a_newer_sign_in_waits_behind_a_revoked_one(wo
     nothing shows that another is needed."""
     from auth import RefreshRetryable, RefreshTerminal
     _active(world)
-    world.auth.store.stage("rt-staged", "b" * 64, time.time())
+    world.auth.store.stage("rt-staged", "b" * 64, time.time(), ALL_SCOPES)
 
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
@@ -337,7 +345,7 @@ def test_a_tool_call_first_then_setup_still_mints_nothing_behind_a_waiting_sign_
         world, monkeypatch):
     from auth import RefreshRetryable, RefreshTerminal
     _active(world)
-    world.auth.store.stage("rt-staged", "b" * 64, time.time())
+    world.auth.store.stage("rt-staged", "b" * 64, time.time(), ALL_SCOPES)
 
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
@@ -358,7 +366,7 @@ def test_a_tool_call_first_then_setup_still_mints_nothing_behind_a_waiting_sign_
 def test_a_tool_call_behind_an_unconfirmed_sign_in_does_not_ask_for_a_new_one(
         world, monkeypatch):
     from auth import RefreshRetryable
-    world.auth.store.stage("rt-staged", FLOW, time.time())
+    world.auth.store.stage("rt-staged", FLOW, time.time(), ALL_SCOPES)
 
     def unverifiable(refresh_token):
         raise RefreshRetryable("temporarily_unavailable")
@@ -390,7 +398,7 @@ def test_a_settled_stage_left_beside_its_own_credential_blocks_nothing(world, mo
     """A stage whose flow is already the active credential's was promoted;
     only its file is left. It is not a sign-in waiting for anything."""
     from token_store import Credential
-    world.auth.store.stage("rt-active", FLOW, time.time())
+    world.auth.store.stage("rt-active", FLOW, time.time(), ALL_SCOPES)
     world.auth.store.write_active(Credential(
         refresh_token="rt-active", flow=FLOW, generation=1.0, account=SUBJECT))
     monkeypatch.setattr(world.server, "_flow_recover", lambda a, c, wait=0.0: "none")

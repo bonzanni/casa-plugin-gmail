@@ -21,7 +21,7 @@ from pathlib import Path
 ACTIVE_NAME = "oauth_token.json"
 STAGED_NAME = "oauth_token.staged.json"
 NOTICE_NAME = "pending_notices.json"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # How many times a pending notice may be offered before it is retired for good
 # (see "Pending user-facing notices" below). Three covers casa's nudge retrying
@@ -40,6 +40,10 @@ class Credential:
     flow: str | None
     generation: float | None
     account: str | None
+    # The OAuth scopes Google reported granting (v3). Empty for a v1/v2 record,
+    # which never stored them: such a credential refreshes without a scope
+    # parameter, exactly as it did before scopes were recorded.
+    scopes: tuple[str, ...] = ()
 
 
 def _tmp_path(path: Path) -> Path:
@@ -80,11 +84,15 @@ def _read(path: Path) -> Credential | None:
     if not isinstance(rt, str) or not rt:
         return None
     gen = raw.get("generation")
+    scopes = raw.get("scopes")
+    if not (isinstance(scopes, list) and all(isinstance(x, str) for x in scopes)):
+        scopes = []
     return Credential(
         refresh_token=rt,
         flow=raw.get("flow") if isinstance(raw.get("flow"), str) else None,
         generation=float(gen) if isinstance(gen, (int, float)) else None,
         account=raw.get("account") if isinstance(raw.get("account"), str) else None,
+        scopes=tuple(scopes),
     )
 
 
@@ -133,7 +141,8 @@ class TokenStore:
     def load_staged(self) -> Credential | None:
         return _read(self._staged)
 
-    def stage(self, refresh_token: str, flow: str, minted_ts: float | None) -> None:
+    def stage(self, refresh_token: str, flow: str, minted_ts: float | None,
+              scopes: tuple[str, ...]) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
         _durable_write(self._staged, {
             "v": SCHEMA_VERSION,
@@ -142,6 +151,7 @@ class TokenStore:
             # Normalized here, once: casa permits a null mint clock, and a null
             # generation would make the supersession tuple incomparable.
             "generation": minted_ts if minted_ts is not None else 0.0,
+            "scopes": list(scopes),
             "staged_ts": time.time(),
         })
 
@@ -162,6 +172,7 @@ class TokenStore:
             flow=staged.flow,
             generation=staged.generation,
             account=account,
+            scopes=staged.scopes,
         )
         self.write_active(cred)
         self.discard_staged()
@@ -175,6 +186,7 @@ class TokenStore:
             "flow": cred.flow,
             "generation": cred.generation,
             "account": cred.account,
+            "scopes": list(cred.scopes),
             "committed_ts": time.time(),
         }
         _durable_write(self._active, payload)
