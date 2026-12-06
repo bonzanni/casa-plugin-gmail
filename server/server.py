@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from typing import Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -827,14 +828,7 @@ async def allow_reading_always(tool: str, arguments: dict) -> str:
     return await _allowed_read(tool, arguments, "always")
 
 
-# ── Manage ─────────────────────────────────────────────────────────────────
-
-@_tool
-def manage_email(message_id: str, action: str, label: str = "") -> str:
-    """Manage an email. action: archive|trash|mark_read|mark_unread|add_label|remove_label. label (a label name or ID) required for add/remove_label."""
-    _require_auth()
-    return _ok(_client.manage_email(message_id, action, label))
-
+# ── Bulk ───────────────────────────────────────────────────────────────────
 
 @_tool
 def bulk_manage(query: str, action: str, label: str = "", max_messages: int = 500) -> str:
@@ -843,28 +837,196 @@ def bulk_manage(query: str, action: str, label: str = "", max_messages: int = 50
     return _ok(_client.bulk_manage(query, action, label, max_messages))
 
 
-# ── Labels ─────────────────────────────────────────────────────────────────
+# ── Labels, drafts, untrash: Google's own tools ───────────────────────────
+#
+# Passed to Google's Gmail MCP server with Google's names, arguments and
+# descriptions. Label tools take label IDs, system labels included
+# (STARRED, IMPORTANT, CATEGORY_*); list_labels gives them. None of these
+# calls answers a Google confirmation (spec §6.3): Google does not ask for
+# them, and if it ever does, nothing is done and the agent is told so.
+
+_ColorPreset = Literal[
+    "LABEL_COLOR_PRESET_UNSPECIFIED", "LABEL_COLOR_PRESET_BLACK", "LABEL_COLOR_PRESET_DARK_GRAY",
+    "LABEL_COLOR_PRESET_GRAY", "LABEL_COLOR_PRESET_LIGHT_GRAY", "LABEL_COLOR_PRESET_WHITE",
+    "LABEL_COLOR_PRESET_RED", "LABEL_COLOR_PRESET_ORANGE", "LABEL_COLOR_PRESET_YELLOW",
+    "LABEL_COLOR_PRESET_GREEN", "LABEL_COLOR_PRESET_MINT", "LABEL_COLOR_PRESET_TEAL",
+    "LABEL_COLOR_PRESET_BLUE", "LABEL_COLOR_PRESET_PURPLE", "LABEL_COLOR_PRESET_PINK",
+    "LABEL_COLOR_PRESET_DARK_RED", "LABEL_COLOR_PRESET_DARK_ORANGE", "LABEL_COLOR_PRESET_DARK_GREEN",
+    "LABEL_COLOR_PRESET_DARK_BLUE", "LABEL_COLOR_PRESET_DARK_PURPLE", "LABEL_COLOR_PRESET_DARK_PINK",
+    "LABEL_COLOR_PRESET_BROWN"
+]
+_LabelListVisibility = Literal[
+    "LABEL_LIST_VISIBILITY_UNSPECIFIED", "LABEL_SHOW", "LABEL_SHOW_IF_UNREAD",
+    "LABEL_HIDE"
+]
+_MessageListVisibility = Literal["MESSAGE_LIST_VISIBILITY_UNSPECIFIED", "SHOW", "HIDE"]
+_DraftView = Literal["DRAFT_VIEW_UNSPECIFIED", "DRAFT_VIEW_METADATA_ONLY", "DRAFT_VIEW_FULL"]
+
+
+async def _passthrough(tool: str, arguments: dict) -> str:
+    """Google's `tool` with the agent's arguments; one left unset (None, or an
+    empty string) is left out, so Google applies its own default. Each tool
+    below passes its own parameters, `locals()` as its first statement.
+
+    Optional text parameters default to "" rather than None: the SDK
+    JSON-decodes a string sent for any parameter not annotated plain `str`,
+    so a subject of "null" or "true" would otherwise not arrive as sent."""
+    _require_auth()
+    try:
+        return _ok(await _google.call(
+            tool, {k: v for k, v in arguments.items() if v is not None and v != ""},
+            confirm="none"))
+    except ConfirmationRequired:
+        raise ValueError(
+            "Google asked for a confirmation this plugin does not relay, so "
+            f"{tool} did nothing.") from None
+
 
 @_tool
-def list_labels() -> str:
-    """List the mailbox's labels: id, name, type (user or system) and colour. Nested labels have names like 'Receipts/2026'."""
-    _require_auth()
-    return _ok(_client.list_labels())
+async def list_labels() -> str:
+    """Lists all labels available in the authenticated user's Gmail account. Use this tool to discover the `labelId` and display `name` of each label in `labels` before calling `label_thread`, `unlabel_thread`, `label_message`, or `unlabel_message`. Note: the system labels, `DRAFT` and `SENT`, cannot be set on messages and are read only. Inbox category tabs are represented by system labels: `CATEGORY_PERSONAL` (Primary), `CATEGORY_SOCIAL` (Social), `CATEGORY_PROMOTIONS` (Promotions), `CATEGORY_UPDATES` (Updates), and `CATEGORY_FORUMS` (Forums). A message has at most one category: adding a category label moves the message to that tab and automatically removes its previous category, and removing a category label without adding another moves the message to Primary. Note: An empty JSON object `{}` represents zero matching items, not an error."""
+    return await _passthrough("list_labels", locals())
 
 
 @_tool
-def create_label(name: str, background_color: str = "", text_color: str = "") -> str:
-    """Create a label (nest it with '/', e.g. 'Receipts/2026'). If one with that name already exists it is returned with created=false. Colours are optional and must be pairs from Gmail's label palette (hex like '#fb4c2f')."""
-    _require_auth()
-    return _ok(_client.create_label(name, background_color, text_color))
+async def create_label(displayName: str, autoCreateParentLabels: bool | None = None,
+                       colorPreset: _ColorPreset | None = None,
+                       labelListVisibility: _LabelListVisibility | None = None,
+                       messageListVisibility: _MessageListVisibility | None = None) -> str:
+    """Creates a new label in the authenticated user's Gmail account. Supports creating nested labels (sub-labels) using a forward slash (e.g., 'Projects/Alpha/Sprint-1'). By default, parent labels will be automatically created if they do not exist."""
+    return await _passthrough("create_label", locals())
 
 
 @_tool
-def update_label(label: str, new_name: str = "", background_color: str = "", text_color: str = "") -> str:
-    """Rename or recolour a user label. label is its name or ID. Colours come as a pair from Gmail's label palette."""
-    _require_auth()
-    return _ok(_client.update_label(label, new_name, background_color, text_color))
+async def update_label(labelId: str, displayName: str = "",
+                       colorPreset: _ColorPreset | None = None,
+                       labelListVisibility: _LabelListVisibility | None = None,
+                       messageListVisibility: _MessageListVisibility | None = None) -> str:
+    """Modifies an existing label's name, color, and visibility settings in the user's Gmail account. Use list_labels for label IDs."""
+    return await _passthrough("update_label", locals())
 
+
+@_tool
+async def label_message(messageId: str, labelIds: list[str]) -> str:
+    """Adds one or more labels to a specific message in the authenticated user's Gmail account. To find the message ID, use the `get_thread` tool. If unsure of a user label's ID, use the `list_labels` tool first to discover available labels and their IDs. To move a message to a different inbox category tab, add the target `CATEGORY_*` label (e.g. `CATEGORY_PERSONAL` for Primary); Gmail automatically removes the previous category. To move a specific message to Trash or mark it as Spam, please use the `trash_message` or `mark_message_spam` tool instead. Use list_labels for label IDs."""
+    return await _passthrough("label_message", locals())
+
+
+@_tool
+async def unlabel_message(messageId: str, labelIds: list[str]) -> str:
+    """Removes one or more labels from a specific message in the authenticated user's Gmail account. To find the message ID, use the `get_thread` tool. If unsure of a user label's ID, use the `list_labels` tool first to discover available labels and their IDs. Use list_labels for label IDs."""
+    return await _passthrough("unlabel_message", locals())
+
+
+@_tool
+async def update_message_labels(messageId: str, addLabelIds: list[str] | None = None,
+                                removeLabelIds: list[str] | None = None) -> str:
+    """Atomically adds and/or removes labels from a specific message in the authenticated user's Gmail account. Requires at least one of `addLabelIds` or `removeLabelIds` to be provided. Moving an email between labels can be accomplished in a single call by specifying the target label in `addLabelIds` and the current label in `removeLabelIds`. For inbox category tabs, adding the target `CATEGORY_*` label (e.g. `CATEGORY_PERSONAL` for Primary) is sufficient; Gmail automatically removes the previous category. `TRASH` and `SPAM` cannot be added or removed with this tool. Use list_labels for label IDs."""
+    return await _passthrough("update_message_labels", locals())
+
+
+@_tool
+async def label_thread(threadId: str, labelIds: list[str]) -> str:
+    """Adds labels to an entire thread in the authenticated user's Gmail account. This operation affects all messages currently in the thread and any future messages added to it. If unsure of a user label's ID, use the `list_labels` tool first to discover available labels and their IDs. To move a thread to a different inbox category tab, add the target `CATEGORY_*` label (e.g. `CATEGORY_PERSONAL` for Primary); Gmail automatically removes the previous category. To move a thread to Trash or mark it as Spam, please use the `trash_thread` or `mark_thread_spam` tool instead. Use list_labels for label IDs."""
+    return await _passthrough("label_thread", locals())
+
+
+@_tool
+async def unlabel_thread(threadId: str, labelIds: list[str]) -> str:
+    """Removes labels from an entire thread in the authenticated user's Gmail account. This operation affects all messages currently in the thread. Use `unlabel_thread` when removing labels from an email or thread (such as marking it as read by removing `UNREAD`, archiving it by removing `INBOX`, or removing user-defined labels), even if the thread currently contains only 1 message. If unsure of a user label's ID, use the `list_labels` tool first. Use list_labels for label IDs."""
+    return await _passthrough("unlabel_thread", locals())
+
+
+@_tool
+async def create_draft(to: list[str] | None = None, cc: list[str] | None = None,
+                       bcc: list[str] | None = None, subject: str = "",
+                       body: str = "", htmlBody: str = "",
+                       replyToMessageId: str = "",
+                       includeSignature: bool | None = None,
+                       attachments: list[dict] | None = None) -> str:
+    """Creates a new draft email in the authenticated user's Gmail account. This tool takes recipient addresses (`to`, `cc`, `bcc`), a `subject`, and body content as inputs. Plain text body content can be provided in `body` (do NOT format `body` with Markdown), and rich-text HTML content can be provided in `htmlBody` (use valid HTML tags for formatting; if both are provided, `body` serves as the plain-text alternative). If the draft is created as a reply to an existing message, the ID of the original message should be passed to the tool in the `replyToMessageId` field. Set `includeSignature` to true to append the user's configured Gmail web signature to the draft. Returns a Draft object with the `id`, `threadId`, and `viewUrl` fields populated."""
+    return await _passthrough("create_draft", locals())
+
+
+@_tool
+async def update_draft(draftId: str, to: list[str] | None = None,
+                       cc: list[str] | None = None, bcc: list[str] | None = None,
+                       subject: str = "", body: str = "",
+                       htmlBody: str = "",
+                       attachments: list[dict] | None = None) -> str:
+    """Updates an existing draft email in the authenticated user's Gmail account. This operation supports merge semantics: fields provided in the request (non-empty) will overwrite the corresponding fields in the draft, while omitted (or empty) fields will preserve their existing values. Plain text body content can be provided in `body` (do NOT format `body` with Markdown), and rich-text HTML content can be provided in `htmlBody` (use valid HTML tags for formatting; if only one is provided, the other is cleared to keep content in sync). WARNING: Attachments are NOT merged. If the draft contains attachments, they will be removed unless they are explicitly re-provided in the `attachments` field of this request. Returns a Draft object with the `id`, `threadId`, and `viewUrl` fields populated."""
+    return await _passthrough("update_draft", locals())
+
+
+@_tool
+async def list_drafts(query: str = "", pageSize: int | None = None,
+                      pageToken: str = "",
+                      view: _DraftView | None = None) -> str:
+    """Lists draft emails from the authenticated user's Gmail account, optionally filtered by a query string. Note: An empty JSON object `{}` represents zero matching items, not an error."""
+    return await _passthrough("list_drafts", locals())
+
+
+@_tool
+async def untrash_message(messageId: str) -> str:
+    """Removes a specific message from the Trash in the authenticated user's Gmail account. This does not return the message to the Inbox; to move it to the Inbox, add the `INBOX` label separately. To find the message ID, use the `get_thread` tool."""
+    return await _passthrough("untrash_message", locals())
+
+
+@_tool
+async def untrash_thread(threadId: str) -> str:
+    """Removes an entire thread from the Trash in the authenticated user's Gmail account. This does not return the thread to the Inbox; to move it to the Inbox, add the `INBOX` label separately."""
+    return await _passthrough("untrash_thread", locals())
+
+
+# ── Trash and spam: Gmail REST API ────────────────────────────────────────
+#
+# Google's own tools ask the user before every trash, spam and unspam (measured
+# live). These are recoverable, so they go by REST and need no tap, as
+# manage_email's trash did. Google's names, arguments and descriptions.
+
+@_tool
+def trash_message(messageId: str) -> str:
+    """Moves a specific message to the Trash (soft delete) in the authenticated user's Gmail account. This is the default tool (along with `trash_thread`) when a user asks to 'delete', 'remove', or 'get rid of' a message without explicitly requesting permanent, irreversible deletion. Use `trash_message` when targeting a specific message within a thread. To trash an entire thread or a single-message thread, prefer `trash_thread`. To find the message ID, use the `get_thread` tool. To find the draft message ID, use tools like `list_drafts`."""
+    _require_auth()
+    return _ok(_client.trash("message", messageId))
+
+
+@_tool
+def trash_thread(threadId: str) -> str:
+    """Moves an entire thread to the Trash (soft delete) in the authenticated user's Gmail account. This operation affects all messages currently in the thread. This is the default tool (along with `trash_message`) when a user asks to 'delete', 'remove', or 'get rid of' an email or thread without explicitly requesting permanent, irreversible deletion. Use `trash_thread` when trashing a thread, even if it currently contains only 1 message. Trashing at the thread level ensures all current messages in the thread are moved to Trash."""
+    _require_auth()
+    return _ok(_client.trash("thread", threadId))
+
+
+@_tool
+def mark_message_spam(messageId: str) -> str:
+    """Marks a specific message as Spam in the authenticated user's Gmail account. To find the message ID, use the `get_thread` tool."""
+    _require_auth()
+    return _ok(_client.set_spam("message", messageId, True))
+
+
+@_tool
+def mark_thread_spam(threadId: str) -> str:
+    """Marks an entire thread as Spam in the authenticated user's Gmail account. This operation affects all messages currently in the thread. Use `mark_thread_spam` when marking a thread as spam, even if it currently contains only 1 message. Marking spam at the thread level ensures all current messages in the thread are marked as Spam."""
+    _require_auth()
+    return _ok(_client.set_spam("thread", threadId, True))
+
+
+@_tool
+def unmark_message_spam(messageId: str) -> str:
+    """Unmarks a specific message as Spam in the authenticated user's Gmail account. This does not return the message to the Inbox; to move it to the Inbox, add the `INBOX` label separately. To find the message ID, use the `get_thread` tool."""
+    _require_auth()
+    return _ok(_client.set_spam("message", messageId, False))
+
+
+@_tool
+def unmark_thread_spam(threadId: str) -> str:
+    """Unmarks an entire thread as Spam in the authenticated user's Gmail account. This does not return the thread to the Inbox; to move it to the Inbox, add the `INBOX` label separately."""
+    _require_auth()
+    return _ok(_client.set_spam("thread", threadId, False))
+
+
+# ── Labels the Gmail API keeps ────────────────────────────────────────────
 
 @_tool
 def delete_label(label: str) -> str:

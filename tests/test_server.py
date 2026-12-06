@@ -3,6 +3,7 @@ import os
 import json
 import re
 import time
+import typing
 from pathlib import Path
 
 import pytest
@@ -383,7 +384,7 @@ def test_manifest_result_contract_covers_exactly_the_non_setup_tools():
 _READ_TOOLS = ["search_threads", "search_emails", "get_message", "get_thread",
                "get_draft", "allow_reading", "allow_reading_always", "list_attachments",
                "download_attachment", "send_attachment_to_chat", "list_send_as",
-               "list_labels", "list_filters"]
+               "list_labels", "list_drafts", "list_filters"]
 
 
 def _qualified(tool):
@@ -400,7 +401,7 @@ def test_manifest_provides_every_served_tool_fully_qualified():
     for tool in _registered_tool_names():
         expected |= _qualified(tool)
     assert set(declared) == expected
-    assert len(declared) == 27
+    assert len(declared) == 42
 
 
 def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
@@ -410,10 +411,14 @@ def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
     assert set(_READ_TOOLS) <= served
     # Everything else sends, changes, saves or erases mail, or signs in.
     assert served - set(_READ_TOOLS) == {
-        "send_email", "reply_to_thread", "manage_email", "save_attachment",
+        "send_email", "reply_to_thread", "save_attachment",
         "erase_gmail", "erase_gmail_data", "setup_gmail", "gmail_auth_collect",
         "create_label", "update_label", "delete_label", "bulk_manage", "create_filter",
-        "delete_filter"}
+        "delete_filter", "label_message", "unlabel_message", "update_message_labels",
+        "label_thread", "unlabel_thread", "create_draft", "update_draft",
+        "untrash_message", "untrash_thread", "trash_message", "trash_thread",
+        "mark_message_spam", "mark_thread_spam", "unmark_message_spam",
+        "unmark_thread_spam"}
 
 
 def test_manifest_profiles_pass_casas_shape_rules():
@@ -1599,7 +1604,8 @@ def test_every_str_parameter_of_every_tool_keeps_json_shaped_values():
                 continue
             for value in _JSON_SHAPED:
                 kwargs = meta.validate_arguments({field: value} | {
-                    f: {} if i.annotation is dict else "x"
+                    f: {} if i.annotation is dict
+                    else [] if typing.get_origin(i.annotation) is list else "x"
                     for f, i in meta.arg_model.model_fields.items()
                     if f != field and i.is_required()})
                 assert kwargs[field] == value, (tool.name, field, value)
@@ -1628,17 +1634,17 @@ def test_sync_tools_do_not_overlap(monkeypatch):
         return run
 
     client = MagicMock()
-    client.list_labels.side_effect = backend("list_labels")
+    client.list_send_as.side_effect = backend("list_send_as")
     client.list_filters.side_effect = backend("list_filters")
     monkeypatch.setattr(server, "_client", client)
 
     async def both():
-        await asyncio.gather(server.mcp.call_tool("list_labels", {}),
+        await asyncio.gather(server.mcp.call_tool("list_send_as", {}),
                              server.mcp.call_tool("list_filters", {}))
         return threading.get_ident()
 
     loop_thread = asyncio.run(both())
-    assert sorted(c[0] for c in calls) == ["list_filters", "list_labels"]
+    assert sorted(c[0] for c in calls) == ["list_filters", "list_send_as"]
     assert {c[1] for c in calls} == {loop_thread}
     first, second = sorted(calls, key=lambda c: c[2])
     assert first[3] <= second[2], (first, second)

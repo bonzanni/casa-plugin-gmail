@@ -483,35 +483,37 @@ class GmailClient:
 
     # ── Manage ─────────────────────────────────────────────────────────────
 
-    def manage_email(self, message_id: str, action: str, label: str = "") -> dict:
-        valid = {"archive", "trash", "mark_read", "mark_unread", "add_label", "remove_label"}
-        if action not in valid:
-            raise ValueError(f"Unknown action '{action}'. Valid: {', '.join(sorted(valid))}")
-        if action in ("add_label", "remove_label"):
-            if not label:
-                raise ValueError(f"label is required for action '{action}'.")
-            _refuse_system_label(label)
-            label = self.resolve_label(label)["id"]
-            _refuse_system_label(label)
+    def _one(self, kind: str):
+        """The REST collection for one message or one thread."""
+        if kind == "message":
+            return self._service.users().messages()
+        if kind == "thread":
+            return self._service.users().threads()
+        raise ValueError(f"kind must be message or thread, not {kind!r}.")
+
+    def _act(self, kind: str, item_id: str, run) -> dict:
+        api = self._one(kind)
         try:
-            svc = self._service.users().messages()
-            if action == "archive":
-                svc.modify(userId="me", id=message_id, body={"removeLabelIds": ["INBOX"]}).execute()
-            elif action == "trash":
-                svc.trash(userId="me", id=message_id).execute()
-            elif action == "mark_read":
-                svc.modify(userId="me", id=message_id, body={"removeLabelIds": ["UNREAD"]}).execute()
-            elif action == "mark_unread":
-                svc.modify(userId="me", id=message_id, body={"addLabelIds": ["UNREAD"]}).execute()
-            elif action == "add_label":
-                svc.modify(userId="me", id=message_id, body={"addLabelIds": [label]}).execute()
-            elif action == "remove_label":
-                svc.modify(userId="me", id=message_id, body={"removeLabelIds": [label]}).execute()
+            run(api).execute()
         except HttpError as exc:
             if exc.resp.status == 404:
-                raise ValueError(f"Message {message_id} not found or no longer accessible.")
+                raise ValueError(f"{kind.capitalize()} {item_id} not found or no "
+                                 "longer accessible.")
             raise _translate_error(exc)
         return {"success": True}
+
+    def trash(self, kind: str, item_id: str) -> dict:
+        """Move one message or a whole thread to Trash."""
+        return self._act(kind, item_id,
+                         lambda api: api.trash(userId="me", id=item_id))
+
+    def set_spam(self, kind: str, item_id: str, spam: bool) -> dict:
+        """Mark one message or a whole thread as spam, or unmark it. As Google's
+        unmark_*_spam, unmarking does not return the mail to the Inbox."""
+        body = ({"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]} if spam
+                else {"removeLabelIds": ["SPAM"]})
+        return self._act(kind, item_id,
+                         lambda api: api.modify(userId="me", id=item_id, body=body))
 
     # ── Labels ─────────────────────────────────────────────────────────────
 

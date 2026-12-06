@@ -319,48 +319,62 @@ def test_get_thread_messages_include_links():
     ]
 
 
-# --- manage_email ---
+# --- trash and spam (REST; manage_email's trash, plus spam) ---
 
-def test_manage_archive_calls_modify():
-    client = make_client()
-    client._service.users.return_value.messages.return_value.modify.return_value.execute.return_value = {}
-    client.manage_email("msg1", "archive")
-    call_args = client._service.users.return_value.messages.return_value.modify.call_args
-    assert "INBOX" in call_args.kwargs["body"]["removeLabelIds"]
+def _api(client, kind):
+    users = client._service.users.return_value
+    return users.messages.return_value if kind == "message" else users.threads.return_value
 
-def test_manage_mark_read():
-    client = make_client()
-    client._service.users.return_value.messages.return_value.modify.return_value.execute.return_value = {}
-    client.manage_email("msg1", "mark_read")
-    call_args = client._service.users.return_value.messages.return_value.modify.call_args
-    assert "UNREAD" in call_args.kwargs["body"]["removeLabelIds"]
 
-def test_manage_rejects_system_label_inbox():
+@pytest.mark.parametrize("kind", ["message", "thread"])
+def test_trash_calls_trash(kind):
     client = make_client()
-    with pytest.raises(ValueError, match="action='archive'"):
-        client.manage_email("msg1", "add_label", label="INBOX")
+    assert client.trash(kind, "id1") == {"success": True}
+    _api(client, kind).trash.assert_called_once_with(userId="me", id="id1")
 
-def test_manage_rejects_system_label_starred():
-    client = make_client()
-    with pytest.raises(ValueError, match="system label"):
-        client.manage_email("msg1", "add_label", label="STARRED")
 
-def test_manage_unknown_action_raises():
+@pytest.mark.parametrize("kind", ["message", "thread"])
+def test_trash_twice_does_not_raise(kind):
     client = make_client()
-    with pytest.raises(ValueError, match="Unknown action"):
-        client.manage_email("msg1", "delete_forever")
+    client.trash(kind, "id1")
+    client.trash(kind, "id1")
+    assert _api(client, kind).trash.call_count == 2
 
-def test_manage_add_label_requires_non_empty_label():
-    client = make_client()
-    with pytest.raises(ValueError, match="label is required"):
-        client.manage_email("msg1", "add_label", label="")
 
-def test_manage_idempotent_archive_does_not_raise():
+@pytest.mark.parametrize("kind,word", [("message", "Message"), ("thread", "Thread")])
+def test_trash_not_found_says_so(kind, word):
+    from googleapiclient.errors import HttpError
     client = make_client()
-    client._service.users.return_value.messages.return_value.modify.return_value.execute.return_value = {}
-    # Calling archive twice should not raise
-    client.manage_email("msg1", "archive")
-    client.manage_email("msg1", "archive")
+    resp = MagicMock(status=404)
+    _api(client, kind).trash.return_value.execute.side_effect = HttpError(resp, b"not found")
+    with pytest.raises(ValueError, match=f"{word} id9 not found or no longer accessible"):
+        client.trash(kind, "id9")
+
+
+@pytest.mark.parametrize("kind", ["message", "thread"])
+def test_set_spam_marks_and_leaves_inbox(kind):
+    client = make_client()
+    assert client.set_spam(kind, "id1", True) == {"success": True}
+    _api(client, kind).modify.assert_called_once_with(
+        userId="me", id="id1", body={"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]})
+
+
+@pytest.mark.parametrize("kind", ["message", "thread"])
+def test_set_spam_false_unmarks_only(kind):
+    # As Google's unmark_*_spam: it does not return the mail to the Inbox.
+    client = make_client()
+    client.set_spam(kind, "id1", False)
+    _api(client, kind).modify.assert_called_once_with(
+        userId="me", id="id1", body={"removeLabelIds": ["SPAM"]})
+
+
+def test_trash_and_spam_refuse_unknown_kind():
+    client = make_client()
+    with pytest.raises(ValueError, match="kind"):
+        client.trash("draft", "id1")
+    with pytest.raises(ValueError, match="kind"):
+        client.set_spam("label", "id1", True)
+    client._service.users.assert_not_called()
 
 
 # --- send_email ---
@@ -897,25 +911,6 @@ def test_delete_label_refuses_system_label():
     with pytest.raises(ValueError):
         client.delete_label("INBOX")
     _labels_api(client).delete.assert_not_called()
-
-
-def test_manage_email_add_label_by_name():
-    client = make_client()
-    set_labels(client)
-    client.manage_email("msg1", "add_label", label="News")
-    body = client._service.users.return_value.messages.return_value.modify.call_args.kwargs["body"]
-    assert body == {"addLabelIds": ["Label_1"]}
-
-
-def test_manage_email_refuses_resolved_system_label():
-    client = make_client()
-    set_labels(client)
-    with pytest.raises(ValueError, match="system label"):
-        client.manage_email("msg1", "add_label", label="starred")
-    client.manage_email("msg1", "add_label", label="IMPORTANT")
-    client.manage_email("msg1", "add_label", label="CATEGORY_PROMOTIONS")
-    calls = client._service.users.return_value.messages.return_value.modify.call_args_list
-    assert [c.kwargs["body"]["addLabelIds"] for c in calls] == [["IMPORTANT"], ["CATEGORY_PROMOTIONS"]]
 
 
 # --- bulk (0.13.0) ---

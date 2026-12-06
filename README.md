@@ -199,11 +199,26 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `get_draft` | Read one draft |
 | `allow_reading` ⚠️ | When Google asks before the assistant reads mail from an outside sender, ask the user and read that one email (requires the user's approval) |
 | `allow_reading_always` ⚠️ | The same, but lets that kind of read through for about 90 days; Google keeps that permission, and Casa does not show it (requires the user's approval) |
-| `manage_email` | Archive, trash, label, mark read/unread (`label` takes a name or an ID) |
+| `trash_message` | Move one email to Trash (by the Gmail API: Google's own tool asks the user each time) |
+| `trash_thread` | Move a whole conversation to Trash (Gmail API, as `trash_message`) |
+| `mark_message_spam` | Mark an email as spam (Gmail API) |
+| `mark_thread_spam` | Mark a whole conversation as spam (Gmail API) |
+| `unmark_message_spam` | Take an email out of Spam; it does not go back to the inbox (Gmail API) |
+| `unmark_thread_spam` | The same for a whole conversation (Gmail API) |
+| `untrash_message` | Take an email out of Trash, through Google's Gmail MCP server; it does not go back to the inbox |
+| `untrash_thread` | The same for a whole conversation |
 | `bulk_manage` | Archive, trash, label or mark read/unread every email matching a Gmail search (500 by default, at most 5000 per call; only mail that still needs the change is selected, so calling again continues) |
-| `list_labels` | List labels (id, name, user/system, colour) |
-| `create_label` | Create a label, nested with `/` (`Receipts/2026`); an existing one is returned, not duplicated |
-| `update_label` | Rename or recolour a user label |
+| `list_labels` | List labels with their IDs, system labels and inbox categories included, through Google's Gmail MCP server. The label tools below take these IDs |
+| `create_label` | Create a label, nested with `/` (`Projects/Alpha`), with an optional colour preset |
+| `update_label` | Rename, recolour or hide a label |
+| `label_message` | Add labels to one email by label ID, system labels too (`STARRED`, `UNREAD` marks it unread, `CATEGORY_*` moves it to that tab) |
+| `unlabel_message` | Remove labels from one email by label ID (removing `INBOX` archives, removing `UNREAD` marks it read) |
+| `update_message_labels` | Add and remove labels on one email in one call |
+| `label_thread` | Add labels to a whole conversation, as `label_message` |
+| `unlabel_thread` | Remove labels from a whole conversation, as `unlabel_message` |
+| `list_drafts` | List drafts, optionally filtered with Gmail search syntax |
+| `create_draft` | Create a draft (or a reply draft) for the user to review and send in Gmail |
+| `update_draft` | Change a draft; fields left out keep their value, attachments are replaced |
 | `delete_label` ⚠️ | Delete a user label; the mail stays, the label comes off every message (requires the user's approval) |
 | `list_filters` | List Gmail filters, each with a one-line description and Gmail's full criteria and action |
 | `create_filter` ⚠️ | Create a filter for future mail matching a Gmail search: label it (the label is created if missing), skip the inbox, mark read and/or star; optionally apply the same to matching mail already there. It cannot trash or forward. An identical filter is not created twice (requires the user's approval) |
@@ -231,18 +246,18 @@ to, so this tool stages the attachment in the outbox and Casa claims and posts i
 The manifest declares one access profile, `read`: `search_threads`, `search_emails`,
 `get_message`, `get_thread`, `get_draft`, `allow_reading`, `allow_reading_always`,
 `list_attachments`, `download_attachment`, `send_attachment_to_chat`, `list_send_as`,
-`list_labels` and `list_filters`.
-An agent assigned Gmail with that profile can search and read mail, list labels and filters,
-download attachments and send one to the chat, and Casa denies it the other fourteen tools: sending, replying,
-archiving, trashing, marking or labelling mail (one at a time or in bulk), changing labels or
+`list_labels`, `list_drafts` and `list_filters`.
+An agent assigned Gmail with that profile can search and read mail, list labels, drafts and filters,
+download attachments and send one to the chat, and Casa denies it the other twenty-eight tools: sending, replying,
+archiving, trashing, marking or labelling mail (one at a time or in bulk), writing drafts, changing labels or
 filters, saving attachments, the erasers, and sign-in setup. An assignment without a
 profile gets every tool, as before. Casa sets a profile only on a new assignment, so
 narrowing an existing one means unassigning and assigning again with `profile="read"`.
-`casa.provides_tools` lists all twenty-seven tools by their full names. Casa requires the list
+`casa.provides_tools` lists all forty-two tools by their full names. Casa requires the list
 once a profile is declared and checks that it names every tool the profile lists, but it
 does not check that the list is complete. The completeness matters, though: the tools Casa
 hides from a read-profiled agent are the ones in this list and not in the profile, and the
-plugin's own tests pin all twenty-seven.
+plugin's own tests pin all forty-two.
 
 ⚠️ Protected tools — require tap-approval from the user before execution.
 
