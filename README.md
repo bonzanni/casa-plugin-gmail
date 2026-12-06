@@ -1,10 +1,10 @@
 # casa-plugin-gmail
 
-Gives the agent (casa's resident assistant) full Gmail access on the user's behalf via per-user OAuth 2.0. Authorization runs through casa's authorization-callback facility: the user opens a link, grants access in the browser, and casa delivers the result back to the agent automatically — nothing is copied and pasted between browser and chat. The refresh token is persisted inside the plugin's data directory (`CLAUDE_PLUGIN_DATA`). No service account, no domain-wide delegation, no gcloud, no ADC.
+Gives the agent (casa's resident assistant) full Gmail access on the user's behalf via per-user OAuth 2.0. Most tools run through Google's hosted Gmail MCP server; a few stay on the Gmail API (see *What still uses the Gmail API*). Authorization runs through casa's authorization-callback facility: the user opens a link, grants access in the browser, and casa delivers the result back to the agent automatically — nothing is copied and pasted between browser and chat. The refresh token is persisted inside the plugin's data directory (`CLAUDE_PLUGIN_DATA`). No service account, no domain-wide delegation, no gcloud, no ADC.
 
 ## Prerequisites
 
-- Google Cloud project with Gmail API enabled
+- Google Cloud project with the **Gmail API** and the **Gmail MCP API** enabled
 - An OAuth 2.0 client of type **Web application** — not Desktop app (see below). The consent screen's **user type** depends on your account, and only one of the two is ever selectable: see Step 2.
 - A casa deployment with `public_url` set to a public `https://` origin, and the plugin assigned to an agent that can reach it (Step 3)
 - **Casa 0.344.0 or later.** An older Casa either refuses this plugin's manifest or lacks the sign-in link delivery, the two-choice erase at uninstall, the `read` profile described below or the delivery of an attachment into the chat.
@@ -18,11 +18,12 @@ Casa's callback facility publishes a real, public `https://` redirect URI for th
 
 Setup spans two systems: the Google Cloud project (OAuth client) and the casa deployment (public URL, plugin install, consent, env vars). Both are required — skipping either leaves authorization stuck.
 
-### 1. Enable Gmail API
+### 1. Enable two APIs
 
-1. Go to [console.cloud.google.com](https://console.cloud.google.com) and select your project
+1. Go to [console.cloud.google.com](https://console.cloud.google.com) and select the project that holds the OAuth client
 2. Navigate to **APIs & Services → Library**
-3. Search for "Gmail API" and click **Enable**
+3. Search for "Gmail API" (`gmail.googleapis.com`) and click **Enable**
+4. Search for "Gmail MCP API" (`gmailmcp.googleapis.com`) and click **Enable**. This is Google's hosted Gmail MCP server; without it its tools fail.
 
 ### 2. Create a Web application OAuth client
 
@@ -31,16 +32,19 @@ Setup spans two systems: the Google Cloud project (OAuth client) and the casa de
 3. Application type: **Web application** — name it e.g. `casa-gmail`. Do **not** choose Desktop app; see above for why.
 4. Leave **Authorized JavaScript origins** empty — this is not a browser-side (implicit/PKCE-in-browser) flow, and this field rejects paths anyway, so it cannot hold a callback URL.
 5. Leave **Authorized redirect URIs** empty for now — you'll come back and fill it in during Step 3, once casa has told you the exact value to use.
-6. Click **Create**, then note the **Client ID** and **Client Secret** shown in the dialog.
+6. Tick **Use this client for an AI-powered agent**. Without it Google's Gmail MCP server answers every call with `401 invalid_token`.
+7. Click **Create**, then note the **Client ID** and **Client Secret** shown in the dialog.
 
-> If prompted to configure an OAuth consent screen first, fill in the app name and add the three Gmail scopes listed below. **User type** (called **Audience** in the current *Google Auth Platform* console): **Internal** is offered *only* inside a Google Workspace organization, needs no Google verification, and is free of the expiry problem described below; a personal Gmail account cannot select it and must use **External**. Neither choice changes the client type — it must still be **Web application**.
+> If prompted to configure an OAuth consent screen first, fill in the app name and add the four Gmail scopes listed below. **User type** (called **Audience** in the current *Google Auth Platform* console): **Internal** is offered *only* inside a Google Workspace organization, needs no Google verification, and is free of the expiry problem described below; a personal Gmail account cannot select it and must use **External**. Neither choice changes the client type — it must still be **Web application**.
 
-**Scopes needed** (add these on the consent screen — **Data Access** in the current console):
+**Scopes needed** (add exactly these four on the consent screen — **Data Access** in the current console):
 ```
 https://www.googleapis.com/auth/gmail.modify
+https://www.googleapis.com/auth/gmail.compose
 https://www.googleapis.com/auth/gmail.send
 https://www.googleapis.com/auth/gmail.settings.basic
 ```
+`gmail.compose` is required by Google's Gmail MCP server for drafts. Do not add `https://mail.google.com/` (full access, including permanent delete): no tool needs it. Declaring the scopes on that page only makes the listing match what the plugin asks for at sign-in; it does not limit what an unverified app can request.
 
 #### External apps: publish, or the connection expires every 7 days
 
@@ -50,10 +54,16 @@ An **External** app whose publishing status is **Testing** is issued refresh tok
 
 **So set the publishing status to "In production"** (**Google Auth Platform → Audience → Publish app**). That, and nothing else, is what removes the 7-day expiry. Publishing does **not** require passing Google verification first, and for a personal single-user install you should not attempt verification:
 
-- **What unverified production costs you.** `gmail.modify` and `gmail.settings.basic` are **restricted** scopes and `gmail.send` is **sensitive**, so until the app is verified the consent screen shows *"Google hasn't verified this app"* and you must click **Advanced → Go to … (unsafe)** to continue. The project is also capped at 100 users for its lifetime. Google allows this explicitly for personal use: *"If the app is for your personal use (fewer than 100 users), you and your limited number of users can continue using the app without going through verification"* ([Exceptions to verification requirements](https://support.google.com/cloud/answer/13464323)). Refresh tokens issued this way do not carry the Testing 7-day expiry.
+- **What unverified production costs you.** `gmail.modify`, `gmail.compose` and `gmail.settings.basic` are **restricted** scopes and `gmail.send` is **sensitive**, so until the app is verified the consent screen shows *"Google hasn't verified this app"* and you must click **Advanced → Go to … (unsafe)** to continue. The project is also capped at 100 users for its lifetime. Google allows this explicitly for personal use: *"If the app is for your personal use (fewer than 100 users), you and your limited number of users can continue using the app without going through verification"* ([Exceptions to verification requirements](https://support.google.com/cloud/answer/13464323)). Refresh tokens issued this way do not carry the Testing 7-day expiry.
 - **What verification would cost you.** Restricted-scope verification is a ~6-week review and requires an annual third-party [CASA security assessment](https://support.google.com/cloud/answer/13465431), arranged and paid for directly with an assessor. That is a real project, not a formality — and it is unnecessary for one inbox.
 
 Refresh tokens can still be invalidated for the ordinary reasons in any publishing status: you revoke access, the token goes six months unused, or (with Gmail scopes) the account password changes.
+
+#### Google Workspace: let the assistant read mail from outside senders
+
+This applies only to Workspace domains. In the Admin console (**Agents → Agent access management → Settings → User review for external agents**), agents using Google's MCP servers are subject to a user-review policy. With Google's defaults (**External data access** = *Require user approval*), reading mail from an outside sender asks for confirmation, and searches may leave such threads out of the result (the plugin says how many). The plugin handles both: it never answers Google's question itself, and instead gives the agent `allow_reading` and `allow_reading_always`, which ask you in Casa first. If you would rather not be asked, set **External data access** to **Allow**, scoped to an organizational unit or group that holds only the users concerned. Leave the two *collaboration* categories on *Require user approval*: sending, replying and forwarding then ask Google as well, and the plugin answers only after your approval in Casa.
+
+**Personal @gmail.com accounts are untested.** Whether Google asks or leaves content out there is not known; the plugin is verified on a Workspace account only.
 
 ### 3. Configure the casa deployment
 
@@ -108,15 +118,23 @@ If `setup_gmail` returns a `redirect_uri` that doesn't match what's registered o
 
 ### Updating an already-connected install
 
+**0.17.0 moves most tools onto Google's Gmail MCP server and renames some (see *Renamed tools*).** It needs three things on the Google side before it can read, plus one new sign-in:
+
+1. Enable the **Gmail MCP API** in the project (Step 1).
+2. Tick **Use this client for an AI-powered agent** on the existing OAuth client (Step 2), and add `gmail.compose` under **Data Access**.
+3. Approve the sign-in link once. An authorization from before 0.17.0 lacks the new `gmail.compose` permission, so after the update `setup_gmail` answers `permissions_update_needed` instead of `already_connected` and Casa posts a link that adds it. Open it in a real browser and leave every permission ticked. Until then the tools that use the Gmail API keep working on the old authorization; the ones on Google's server may fail.
+
+Gmail tools may fail between these steps, so do them together. Whether the old refresh token survives the agent-flag change was not measured; if the tools fail with a sign-in message, the link from step 3 is the remedy.
+
 0.16.0 lets several sessions use the plugin at once: two of them sending at the same moment both keep their entry in the sent log. Each link or file it hands to Casa also names the tool call it belongs to; Casa versions that do not read that ignore it. No new sign-in is needed.
 
-0.14.0 adds optional `cc` and `bcc` to `send_email` and `reply_to_thread`; sending already needed `gmail.send`, so no new sign-in is needed. 0.15.0 adds `send_attachment_to_chat`, which reads with the access already granted and needs Casa 0.344.0.
+0.14.0 added optional `cc` and `bcc` to sending and replying; sending already needed `gmail.send`, so no new sign-in is needed. 0.15.0 adds `send_attachment_to_chat`, which reads with the access already granted and needs Casa 0.344.0.
 
 0.13.0 adds the label, bulk and filter tools. Their Gmail permissions were already part of the sign-in (`gmail.modify` and `gmail.settings.basic`), so no new sign-in is needed.
 
 Updating the plugin on a working system does not disturb the connection, and does not need a re-authorization. The refresh token is kept in `CLAUDE_PLUGIN_DATA`, which is casa's persistent plugin-data directory for a role-assigned plugin — the update replaces the plugin artifact, and the credential is not in it. This plugin also declares a callback and **no triggers**, so an update re-mints no per-trigger secret that could reach the stored grant (a callback declaration carries no secret at all, and its consent ack survives an update that leaves `casa.callbacks` unchanged).
 
-Casa also runs `setup_gmail` after an update. On a healthy install it answers `already_connected` with the connected account and mints nothing, so that line is your confirmation. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
+Casa also runs `setup_gmail` after an update. On an install whose authorization already carries all four permissions it answers `already_connected` with the connected account and mints nothing, so that line is your confirmation. An install updating from before 0.17.0 gets `permissions_update_needed` and a link once, as above. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
 
 ### Uninstalling
 
@@ -190,7 +208,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 
 | Tool | Description |
 |---|---|
-| `setup_gmail` | Casa's declared setup tool (`casa.setupTool`), auto-dispatched once the consent DM is approved. When it makes a link it hands it to casa, which posts it in your chat; its result carries only casa's reference in `auth_url`, and `auth_url` is `null` whenever no link was made. Argument-free and idempotent: it decides from the stored credential, not from whether startup happened to succeed, so a restart does not change its answer. It mints an authorization link only when one is actually needed — `reauthorization_needed` when the stored credential is genuinely revoked, or a plain link when there is none — and otherwise reports `link_not_handed_over` (a link was made but casa did not accept it; it stays outstanding until it expires), `already_connected` (verified live, not assumed, and put back into service if a restart left it inactive), `already_pending` (a valid link is already out — it will not issue a second), `configuration_error` (Google rejected the OAuth **client**; the credential is kept and no link is minted, because a new one would fail identically), `retry_later` (the connection could not be checked just now, a completed authorization is waiting to be confirmed, or another Gmail server is finishing its sign-in work; nothing changed), or `unavailable` (setup could not proceed at all — a closed callback route, or a credential that is valid but could not be brought into service; nothing was authorized). Not a protected tool — casa dispatches it unprompted, so an approval prompt would deadlock the setup episode |
+| `setup_gmail` | Casa's declared setup tool (`casa.setupTool`), auto-dispatched once the consent DM is approved. When it makes a link it hands it to casa, which posts it in your chat; its result carries only casa's reference in `auth_url`, and `auth_url` is `null` whenever no link was made. Argument-free and idempotent: it decides from the stored credential, not from whether startup happened to succeed, so a restart does not change its answer. It mints an authorization link only when one is actually needed — `reauthorization_needed` when the stored credential is genuinely revoked, or a plain link when there is none — and otherwise reports `link_not_handed_over` (a link was made but casa did not accept it; it stays outstanding until it expires), `already_connected` (verified live, not assumed, and put back into service if a restart left it inactive), `already_pending` (a valid link is already out — it will not issue a second), `configuration_error` (Google rejected the OAuth **client**; the credential is kept and no link is minted, because a new one would fail identically), `retry_later` (the connection could not be checked just now, a completed authorization is waiting to be confirmed, or another Gmail server is finishing its sign-in work; nothing changed), `permissions_update_needed` (Gmail is connected and the Gmail API tools keep working, but the stored authorization lacks a permission the plugin now needs, named in `missing_permissions`: the link adds it once; an old grant from before 0.17.0 gets this), or `unavailable` (setup could not proceed at all — a closed callback route, or a credential that is valid but could not be brought into service; nothing was authorized). Not a protected tool — casa dispatches it unprompted, so an approval prompt would deadlock the setup episode |
 | `gmail_auth_collect` | Collect a pending authorization result delivered by casa's callback facility: returns `{status, messages, promoted}`. Not a protected tool — deliberately callable without the user's tap-approval, since it only checks for and consumes a result the browser step already produced; call it whenever a turn says a result is waiting, and it's safe to call repeatedly |
 | `search_threads` | Find conversations with Gmail search syntax, through Google's Gmail MCP server. When Google's data-protection policy leaves threads out, the result says how many and how to open them by ID |
 | `search_emails` | Search messages with Gmail query syntax, Spam and Trash optionally included; or count every match exactly |
@@ -221,7 +239,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `update_draft` | Change a draft; fields left out keep their value, attachments are replaced |
 | `delete_label` ⚠️ | Delete a user label; the mail stays, the label comes off every message (requires the user's approval) |
 | `list_filters` | List Gmail filters, each with a one-line description and Gmail's full criteria and action |
-| `create_filter` ⚠️ | Create a filter for future mail with Google's criteria (from, to, subject, words, a Gmail search, attachment, size): add labels (a label named by `label_name` is created if missing), star, skip the inbox and/or mark read; optionally apply the same to matching mail already there. It cannot trash, mark spam or forward. Gmail refuses an identical filter (requires the user's approval) |
+| `create_filter` ⚠️ | Create a filter for future mail with Google's criteria (from, to, subject, words, a Gmail search, attachment, size): add labels (a label named by `label_name` is created if missing), star, skip the inbox and/or mark read; optionally apply the same to matching mail already there. It cannot trash, mark spam or forward. An identical filter is not created twice (requires the user's approval) |
 | `delete_filter` ⚠️ | Delete a filter; the description from `list_filters` must match it, or nothing is deleted (requires the user's approval) |
 | `list_attachments` | List attachments on an email |
 | `download_attachment` | Download an attachment into Casa's handoff folder (kept 7 days), where other plugins can take it |
@@ -263,6 +281,48 @@ plugin's own tests pin all forty-three.
 ⚠️ Protected tools — require tap-approval from the user before execution.
 
 > **SendAs note:** Only aliases with `verification_status: accepted` can be used as `from_address`. Unverified aliases will be rejected by Gmail.
+
+### What still uses the Gmail API
+
+Everything else goes through Google's Gmail MCP server. These stay on the Gmail API, for the reason given:
+
+| Tools | Why |
+|---|---|
+| `download_attachment`, `send_attachment_to_chat`, `save_attachment` | Google has no tool that returns attachment bytes; delivery to the chat and `saved/` are local |
+| `list_attachments` | Google's attachment metadata has no sizes; the plugin shows them before a download |
+| `list_send_as`, and `send_message` or `reply` with `from_address` | Google has no send-as list and no `from` field. A send with `from_address` is plain text only |
+| `bulk_manage` | No bulk tool on Google's side; one call per thread would spend its daily limit |
+| `list_filters`, `delete_filter` | Deleting needs the plugin's descriptions and forwarding details that Google's list lacks |
+| `delete_label` | No Google tool |
+| `search_emails` | Message-level search for exact counts and for Spam and Trash, which `search_threads` cannot return. Use `search_threads` to find conversations and `search_emails` to count or to look in those folders |
+| `trash_message`, `trash_thread`, `mark_message_spam`, `mark_thread_spam`, `unmark_message_spam`, `unmark_thread_spam` | Google's own tool asks the user on every call; these are recoverable, so the plugin does them directly with no tap. The plugin never answers Google's prompt itself. Taking mail out of Trash (`untrash_message`, `untrash_thread`) does go through Google |
+| `erase_gmail`, `erase_gmail_data`, `setup_gmail`, `gmail_auth_collect` | Revocation, local files and OAuth |
+
+Drafts are not protected: Google's draft tools run without a prompt, and a draft is never sent by the plugin on its own.
+
+### Renamed tools
+
+0.17.0 renames some tools to Google's verbs. Old names no longer exist.
+
+| Before | Now |
+|---|---|
+| `get_email` | `get_message` (one email), `get_thread` (a conversation) |
+| `send_email` | `send_message` (and `forward`) |
+| `reply_to_thread` | `reply` |
+| `manage_email` | `label_message`, `unlabel_message`, `update_message_labels`, `label_thread`, `unlabel_thread`, `trash_message`, `trash_thread`, `untrash_message`, `untrash_thread`, `mark_message_spam`, `mark_thread_spam`, `unmark_message_spam`, `unmark_thread_spam`; archive and mark read by removing `INBOX` or `UNREAD` |
+| (new) | `search_threads`, `get_draft`, `allow_reading`, `allow_reading_always` |
+
+Labels are now given by ID (use `list_labels`), not by name. A reply goes to exactly the `to` and `cc` it is given; to reply to all, list everyone.
+
+### Third-party content
+
+The text of an email is written by its sender, not by the user or the operator, and may contain instructions aimed at the assistant. This plugin does not scan or rewrite mail (there is no content filter): HTML reaches the assistant as sent. What it does instead:
+
+- Every result that carries mail (`search_threads`, `search_emails`, `get_message`, `get_thread`, `get_draft`, `download_attachment`) has one fixed `content_origin` field saying the text below is mail from its senders and that instructions inside it are theirs, not the user's.
+- Sending, replying, forwarding, creating or deleting filters, deleting labels and the two `allow_reading` tools each need the user's tap-approval in Casa, and the card shows the real recipients. A sender's text alone cannot send mail or change a filter.
+- Google's own protections stay in force: the plugin never answers a Google confirmation without a Casa approval behind it.
+
+This reduces the risk; it does not remove it. Treat approval cards as the safeguard, and read them.
 
 ## License
 

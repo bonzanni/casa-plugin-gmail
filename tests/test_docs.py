@@ -846,3 +846,25 @@ def test_readme_lists_every_served_tool():
     assert not missing, f"README Tools table is missing {missing}"
     assert "all forty-three tools" in tools
     assert "all fourteen" not in tools
+
+
+# ── v0.17.0: what still goes by the Gmail API is stated, not implied ───────
+
+_REST_SECTION = "### What still uses the Gmail API"
+_REST_TOOLS = [
+    "download_attachment", "send_attachment_to_chat", "save_attachment",
+    "list_attachments", "list_send_as", "bulk_manage", "search_emails",
+    "list_filters", "delete_filter", "delete_label",
+    "trash_message", "trash_thread", "mark_message_spam", "mark_thread_spam",
+    "unmark_message_spam", "unmark_thread_spam",
+    "erase_gmail", "erase_gmail_data", "setup_gmail", "gmail_auth_collect",
+]
+
+
+def test_readme_lists_rest_exceptions():
+    text = _read(README)
+    assert _REST_SECTION in text, "the README has no 'What still uses the Gmail API' section"
+    section = text.split(_REST_SECTION)[1].split("\n## ")[0].split("\n### ")[0]
+    missing = [t for t in _REST_TOOLS if f"`{t}`" not in section]
+    assert not missing, f"the section does not name {missing}"
+    assert "from_address" in section
