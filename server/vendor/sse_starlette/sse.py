@@ -24,6 +24,13 @@ are deliberate divergences — DO NOT "fix" them without reading the rationale:
 
 3. ``collapse_excgroups()`` is vendored in ``sse_starlette._utils`` rather
    than imported from ``starlette._utils`` (private module).
+
+4. HEAD is answered with headers and an empty body; the stream never starts
+   (Issue #218). Upstream ``StreamingResponse`` streams on HEAD too, which is
+   harmless for finite bodies but never completes for an endless SSE
+   generator, wedging keep-alive connections. Same contract as Starlette's
+   ``FileResponse``: headers match GET, the background task still runs, and
+   neither the iterator nor ``data_sender_callable`` is touched.
 """
 
 import asyncio
@@ -118,20 +125,24 @@ async def _shutdown_watcher() -> None:
     When either becomes True, signals all registered events.
     """
     state = _get_shutdown_state()
-    uvicorn_server = _get_uvicorn_server()
 
     try:
         while True:
+            # Re-resolve each poll (Issue #211): a watcher can outlive the server it
+            # first saw. uvicorn restores the SIGTERM handler only after serve()
+            # returns, so a draining server is still found here.
+            uvicorn_server = _get_uvicorn_server()
             # Check our flag (monkey-patch worked or manually set)
             if AppStatus.should_exit:
                 break
-            # Check uvicorn's flag directly (monkey-patch failed - Issue #132)
+            # Check uvicorn's flag directly (monkey-patch failed - Issue #132).
+            # Issue #211: do NOT copy it into the process-global AppStatus.should_exit;
+            # nothing resets it, so every later server in the process would be cancelled.
             if (
                 AppStatus.enable_automatic_graceful_drain
                 and uvicorn_server is not None
                 and uvicorn_server.should_exit
             ):
-                AppStatus.should_exit = True  # Sync state for consistency
                 break
             await anyio.sleep(0.5)
 
@@ -220,7 +231,7 @@ try:
     from uvicorn.main import Server
 
     AppStatus.original_handler = Server.handle_exit
-    Server.handle_exit = AppStatus.handle_exit  # type: ignore
+    Server.handle_exit = AppStatus.handle_exit
 except ImportError:
     logger.debug(
         "Uvicorn not installed. Graceful shutdown on server termination disabled."
@@ -241,11 +252,12 @@ class EventSourceResponse(Response):
         headers: Additional HTTP headers.
         media_type: Response media type. Default: "text/event-stream".
         background: Background task to run after response completes.
-        ping: Ping interval in seconds (0 to disable). Default: 15.
+        ping: Ping interval in seconds. Default: 15. Set to 0 to disable
+            keep-alive pings entirely (no ping task is started).
         sep: Line separator for SSE messages ("\\r\\n", "\\r", or "\\n").
         ping_message_factory: Callable returning custom ping ServerSentEvent.
         data_sender_callable: Async callable for push-based data sending.
-        send_timeout: Timeout in seconds for individual send operations.
+        send_timeout: Timeout in seconds for individual data or heartbeat sends.
         client_close_handler_callable: Async callback on client disconnect.
         shutdown_event: Optional ``anyio.Event`` set by the library when server
             shutdown is detected. Generators can watch this event to send farewell
@@ -254,10 +266,17 @@ class EventSourceResponse(Response):
             before force-cancelling the generator. Must be >= 0. Should be less
             than your ASGI server's graceful shutdown timeout. Default: 0
             (immediate cancel, identical to pre-v3.3.0 behavior).
+        cleanup_timeout: Seconds to wait for the body iterator's ``aclose()`` after
+            an encoding failure or an interrupted send. On expiry the cleanup is
+            cancelled, a warning is logged and the original interruption continues.
+            Must be >= 0; ``None`` means no limit. Only cleanup that can be cancelled
+            is bounded: a nested shield or a blocking call can still hang.
+            Default: ``DEFAULT_CLEANUP_TIMEOUT``.
     """
 
     DEFAULT_PING_INTERVAL = 15
     DEFAULT_SEPARATOR = "\r\n"
+    DEFAULT_CLEANUP_TIMEOUT = 30.0
 
     def __init__(
         self,
@@ -266,7 +285,7 @@ class EventSourceResponse(Response):
         headers: Optional[Mapping[str, str]] = None,
         media_type: str = "text/event-stream",
         background: Optional[BackgroundTask] = None,
-        ping: Optional[int] = None,
+        ping: Optional[Union[int, float]] = None,
         sep: Optional[str] = None,
         ping_message_factory: Optional[Callable[[], ServerSentEvent]] = None,
         data_sender_callable: Optional[
@@ -278,6 +297,7 @@ class EventSourceResponse(Response):
         ] = None,
         shutdown_event: Optional[anyio.Event] = None,
         shutdown_grace_period: float = 0,
+        cleanup_timeout: Optional[float] = DEFAULT_CLEANUP_TIMEOUT,
     ) -> None:
         # Validate separator
         if sep not in (None, "\r\n", "\r", "\n"):
@@ -328,7 +348,21 @@ class EventSourceResponse(Response):
         self._shutdown_event = shutdown_event
         self._shutdown_grace_period = shutdown_grace_period
 
+        # Issue #217: nothing outside a shield can cancel it, so the shielded
+        # aclose() in _stream_response needs its own deadline.
+        if cleanup_timeout is not None and cleanup_timeout < 0:
+            raise ValueError("cleanup_timeout must be >= 0")
+        self._cleanup_timeout = cleanup_timeout
+
         self.active = True
+        # Response lifecycle, so a stream cut short by the exit signal can still be
+        # ended with the closing empty body. _send_interrupted marks a send that never
+        # returned (stalled peer, timeout, send error): the transport is then in an
+        # unknown state and another send could block shutdown, so none is attempted.
+        self._response_started = False
+        self._response_complete = False
+        self._client_disconnected = False
+        self._send_interrupted = False
         # https://github.com/sysid/sse-starlette/pull/55#issuecomment-1732374113
         self._send_lock = anyio.Lock()
 
@@ -339,13 +373,26 @@ class EventSourceResponse(Response):
     @ping_interval.setter
     def ping_interval(self, value: Union[int, float]) -> None:
         if not isinstance(value, (int, float)):
-            raise TypeError("ping interval must be int")
+            raise TypeError("ping interval must be int or float")
         if value < 0:
-            raise ValueError("ping interval must be greater than 0")
+            raise ValueError("ping interval must be >= 0 (0 disables ping)")
         self._ping_interval = value
 
     def enable_compression(self, force: bool = False) -> None:
         raise NotImplementedError("Compression is not supported for SSE streams.")
+
+    async def _send_with_timeout(self, send: Send, message: Message) -> None:
+        """Send one ASGI message, applying the response's per-send timeout."""
+        try:
+            with anyio.move_on_after(self.send_timeout) as cancel_scope:
+                await send(message)
+        except BaseException:
+            self._send_interrupted = True
+            raise
+
+        if cancel_scope and cancel_scope.cancel_called:
+            self._send_interrupted = True
+            raise SendTimeoutError()
 
     async def _stream_response(self, send: Send) -> None:
         """Send out SSE data to the client as it becomes available in the iterator."""
@@ -356,24 +403,53 @@ class EventSourceResponse(Response):
                 "headers": self.raw_headers,
             }
         )
+        self._response_started = True
 
         async for data in self.body_iterator:
-            chunk = ensure_bytes(data, self.sep)
-            logger.debug("chunk: %s", chunk)
-            with anyio.move_on_after(self.send_timeout) as cancel_scope:
-                await send(
-                    {"type": "http.response.body", "body": chunk, "more_body": True}
+            try:
+                chunk = ensure_bytes(data, self.sep)
+                logger.debug("chunk: %s", chunk)
+                await self._send_with_timeout(
+                    send,
+                    {"type": "http.response.body", "body": chunk, "more_body": True},
                 )
-
-            if cancel_scope and cancel_scope.cancel_called:
+            except BaseException:
+                # The iterator is suspended at yield during encoding and sending.
+                # Close it on failure so its cleanup runs before the error escapes.
                 aclose = getattr(self.body_iterator, "aclose", None)
                 if aclose is not None:
-                    await aclose()
-                raise SendTimeoutError()
+                    with anyio.move_on_after(
+                        self._cleanup_timeout, shield=True
+                    ) as cleanup_scope:
+                        try:
+                            await aclose()
+                        except Exception:
+                            logger.exception(
+                                "Error closing body iterator after encoding or send failure"
+                            )
+                    # cancel_called, not cancelled_caught: a generator that swallows
+                    # the cancellation has still had its cleanup cut short.
+                    if cleanup_scope.cancel_called:
+                        logger.warning(
+                            "Body iterator cleanup cancelled after %s seconds",
+                            self._cleanup_timeout,
+                        )
+                raise
 
         async with self._send_lock:
+            # Flip `active` only after the closing send returns. If it flipped first,
+            # _listen_for_disconnect could wake on any non-disconnect message during
+            # that send, see active=False, return, and cancel_on_finish would cancel
+            # the closing send itself.
+            try:
+                await send(
+                    {"type": "http.response.body", "body": b"", "more_body": False}
+                )
+            except BaseException:
+                self._send_interrupted = True
+                raise
+            self._response_complete = True
             self.active = False
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def _listen_for_disconnect(self, receive: Receive) -> None:
         """Watch for a disconnect message from the client.
@@ -387,6 +463,7 @@ class EventSourceResponse(Response):
             message = await receive()
             if message["type"] == "http.disconnect":
                 self.active = False
+                self._client_disconnected = True
                 logger.debug("Got event: http.disconnect. Stop streaming.")
                 if self.client_close_handler_callable:
                     await self.client_close_handler_callable(message)
@@ -434,8 +511,15 @@ class EventSourceResponse(Response):
 
     async def _ping(self, send: Send) -> None:
         """Periodically send ping messages to keep the connection alive on proxies.
-        - frequenccy ca every 15 seconds.
+        - frequency ca every 15 seconds.
         - Alternatively one can send periodically a comment line (one starting with a ':' character)
+
+        Invariant (Issue #206): must NOT be started when ``ping_interval == 0``
+        (ping disabled), because ``anyio.sleep(0)`` is a bare checkpoint and the
+        loop would busy-spin, flooding the client with pings and contending for
+        ``_send_lock`` with the data stream. ``__call__`` skips the task instead
+        of returning early here, since ``_ping`` runs under ``cancel_on_finish``
+        and any return would tear down the whole response.
         """
         while self.active:
             await anyio.sleep(self._ping_interval)
@@ -451,12 +535,23 @@ class EventSourceResponse(Response):
 
             async with self._send_lock:
                 if self.active:
-                    await send(
+                    # A SendTimeoutError raised here deliberately does NOT
+                    # aclose() the body iterator, unlike _stream_response. When a
+                    # heartbeat times out, _stream_response is normally suspended
+                    # inside body_iterator.__anext__(), where ag_running_async is
+                    # set, so aclose() would raise "RuntimeError: aclose():
+                    # asynchronous generator is already running" (verified).
+                    # Propagating instead lets the task group cancel
+                    # _stream_response, which throws into the suspended
+                    # __anext__ and runs the generator's finally block -- see
+                    # test_ping_whenSendTimesOut_thenTearsDownResponseAndRunsCleanup.
+                    await self._send_with_timeout(
+                        send,
                         {
                             "type": "http.response.body",
                             "body": ping_bytes,
                             "more_body": True,
-                        }
+                        },
                     )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -472,6 +567,35 @@ class EventSourceResponse(Response):
         if scope["type"] == "websocket":
             send = _wrap_websocket_denial_send(send)
 
+        # HEAD must not open a stream (Issue #218, divergence #4 in the
+        # module docstring).
+        #
+        # Starlette adds HEAD to every GET route, so an SSE endpoint also
+        # answers HEAD. Streaming on HEAD never completes: the ASGI server
+        # discards the body bytes but still waits for ``more_body=False``,
+        # which the stream only sends once the generator ends. The response
+        # therefore hangs for the client, and the handler, its session and
+        # its socket leak.
+        #
+        # Starlette's FileResponse answers HEAD the same way -- headers and
+        # an empty body -- and both Response and FileResponse still run the
+        # background task, so this follows the same contract.
+        if scope["type"] == "http" and scope["method"].upper() == "HEAD":
+            await self._send_with_timeout(
+                send,
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                },
+            )
+            await self._send_with_timeout(
+                send, {"type": "http.response.body", "body": b"", "more_body": False}
+            )
+            if self.background is not None:
+                await self.background()
+            return
+
         # collapse_excgroups parity with Starlette's StreamingResponse: anyio
         # v4 wraps task-group failures in ExceptionGroup; user middleware
         # expects the bare exception.
@@ -485,7 +609,9 @@ class EventSourceResponse(Response):
                 task_group.start_soon(
                     cancel_on_finish, lambda: self._stream_response(send)
                 )
-                task_group.start_soon(cancel_on_finish, lambda: self._ping(send))
+                # ping_interval == 0 disables keep-alive pings entirely (#206)
+                if self._ping_interval > 0:
+                    task_group.start_soon(cancel_on_finish, lambda: self._ping(send))
                 task_group.start_soon(
                     cancel_on_finish, self._listen_for_exit_signal_with_grace
                 )
@@ -497,6 +623,28 @@ class EventSourceResponse(Response):
                 task_group.start_soon(
                     cancel_on_finish, lambda: self._listen_for_disconnect(receive)
                 )
+
+        # The exit signal cancels _stream_response while it waits for the next event,
+        # before it sends the closing body. Without one the ASGI server sees a started
+        # response that never finished: uvicorn logs "ASGI callable returned without
+        # completing response" and the client gets a truncated chunked body instead
+        # of a clean end of stream.
+        if (
+            self._response_started
+            and not self._response_complete
+            and not self._client_disconnected
+            and not self._send_interrupted
+        ):
+            try:
+                await self._send_with_timeout(
+                    send,
+                    {"type": "http.response.body", "body": b"", "more_body": False},
+                )
+                self._response_complete = True
+            except OSError:
+                # Best effort during shutdown: ASGI 2.4 servers raise OSError when the
+                # peer has already gone, and SendTimeoutError is an OSError too.
+                pass
 
         if self.background is not None:
             await self.background()

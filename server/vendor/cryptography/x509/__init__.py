@@ -40,6 +40,7 @@ from cryptography.x509.extensions import (
     CRLDistributionPoints,
     CRLNumber,
     CRLReason,
+    CustomExtensionType,
     DeltaCRLIndicator,
     DistributionPoint,
     DuplicateExtension,
@@ -199,6 +200,7 @@ __all__ = [
     "CertificateRevocationListBuilder",
     "CertificateSigningRequest",
     "CertificateSigningRequestBuilder",
+    "CustomExtensionType",
     "DNSName",
     "DeltaCRLIndicator",
     "DirectoryName",
@@ -266,6 +268,5 @@ __all__ = [
     "load_pem_x509_csr",
     "oid",
     "random_serial_number",
-    "verification",
     "verification",
 ]

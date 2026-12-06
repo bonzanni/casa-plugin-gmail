@@ -5,9 +5,6 @@ import logging
 import unicodedata
 from bisect import bisect_right
 from codecs import IncrementalDecoder
-from encodings.aliases import aliases
-from functools import lru_cache
-from re import findall
 from typing import Generator
 
 from .constant import (
@@ -16,18 +13,25 @@ from .constant import (
     RE_POSSIBLE_ENCODING_INDICATION,
     UNICODE_RANGES_COMBINED,
     _SECONDARY_RANGE_NAMES,
-    UTF8_MAXIMAL_ALLOCATION,
     COMMON_CJK_CHARACTERS,
     _LATIN,
     _CJK,
     _HANGUL,
     _KATAKANA,
     _HIRAGANA,
+    _HALFWIDTH_KATAKANA,
     _THAI,
     _ARABIC,
     _ARABIC_ISOLATED_FORM,
+    _LIGATURE,
+    _SUPERSCRIPT,
+    _SENTENCE_OPEN_PUNCTUATION,
     _ACCENT_KEYWORDS,
     _ACCENTUATED,
+    _KNOWN_MB_DECODERS,
+    _SINGLE_BYTE_DECODERS,
+    _IANA_NAMES,
+    _MULTIBYTE_SEARCH_RADIUS,
 )
 
 
@@ -37,6 +41,11 @@ def _character_flags(character: str) -> int:
         desc: str = unicodedata.name(character)
     except ValueError:
         return 0
+
+    if desc.startswith(("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")):
+        return _CJK
+    if desc.startswith("HANGUL SYLLABLE "):
+        return _HANGUL
 
     flags: int = 0
 
@@ -48,6 +57,8 @@ def _character_flags(character: str) -> int:
         flags |= _HANGUL
     if "KATAKANA" in desc:
         flags |= _KATAKANA
+        if "HALFWIDTH" in desc:
+            flags |= _HALFWIDTH_KATAKANA
     if "HIRAGANA" in desc:
         flags |= _HIRAGANA
     if "THAI" in desc:
@@ -56,6 +67,12 @@ def _character_flags(character: str) -> int:
         flags |= _ARABIC
         if "ISOLATED FORM" in desc:
             flags |= _ARABIC_ISOLATED_FORM
+    if "LIGATURE" in desc or desc.endswith("LETTER AE"):
+        flags |= _LIGATURE
+    if "SUPERSCRIPT" in desc:
+        flags |= _SUPERSCRIPT
+    if desc in {"INVERTED QUESTION MARK", "INVERTED EXCLAMATION MARK"}:
+        flags |= _SENTENCE_OPEN_PUNCTUATION
 
     for kw in _ACCENT_KEYWORDS:
         if kw in desc:
@@ -69,7 +86,6 @@ def is_accentuated(character: str) -> bool:
     return bool(_character_flags(character) & _ACCENTUATED)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def remove_accent(character: str) -> str:
     decomposed: str = unicodedata.decomposition(character)
     if not decomposed:
@@ -94,6 +110,11 @@ def unicode_range(character: str) -> str | None:
     Retrieve the Unicode range official name from a single character.
     """
     character_ord: int = ord(character)
+
+    if character_ord < 32:
+        return "Control character"
+    if character_ord < 128:
+        return "Basic Latin"
 
     # Binary search: find the rightmost range whose start <= character_ord
     idx = bisect_right(_UNICODE_RANGE_STARTS, character_ord) - 1
@@ -155,47 +176,38 @@ def is_separator(character: str) -> bool:
     return "Z" in character_category or character_category in {"Po", "Pd", "Pc"}
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_case_variable(character: str) -> bool:
     return character.islower() != character.isupper()
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_cjk(character: str) -> bool:
     return bool(_character_flags(character) & _CJK)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_hiragana(character: str) -> bool:
     return bool(_character_flags(character) & _HIRAGANA)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_katakana(character: str) -> bool:
     return bool(_character_flags(character) & _KATAKANA)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_hangul(character: str) -> bool:
     return bool(_character_flags(character) & _HANGUL)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_thai(character: str) -> bool:
     return bool(_character_flags(character) & _THAI)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_arabic(character: str) -> bool:
     return bool(_character_flags(character) & _ARABIC)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_arabic_isolated_form(character: str) -> bool:
     return bool(_character_flags(character) & _ARABIC_ISOLATED_FORM)
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_cjk_uncommon(character: str) -> bool:
     return character not in COMMON_CJK_CHARACTERS
 
@@ -204,7 +216,6 @@ def is_unicode_range_secondary(range_name: str) -> bool:
     return range_name in _SECONDARY_RANGE_NAMES
 
 
-@lru_cache(maxsize=UTF8_MAXIMAL_ALLOCATION)
 def is_unprintable(character: str) -> bool:
     return (
         not character.isspace()  # includes \n \t \r \v
@@ -226,78 +237,26 @@ def any_specified_encoding(
 
     seq_len: int = len(sequence)
 
-    decoded_zone: str = sequence[: min(seq_len, search_zone)].decode(
-        "ascii", errors="ignore"
-    )
-
     # Cheap literal pre-filter.
-    lowered_zone: str = decoded_zone.lower()
-    if "coding" not in lowered_zone and "charset" not in lowered_zone:
+    search_bytes = sequence[: min(seq_len, search_zone)]
+    lowered_bytes = search_bytes.lower()
+    if b"coding" not in lowered_bytes and b"charset" not in lowered_bytes:
         return None
 
-    results: list[str] = findall(
-        RE_POSSIBLE_ENCODING_INDICATION,
-        decoded_zone,
-    )
+    decoded_zone: str = search_bytes.decode("ascii", errors="ignore")
 
-    if len(results) == 0:
-        return None
-
-    for specified_encoding in results:
-        specified_encoding = specified_encoding.lower().replace("-", "_")
-
-        encoding_alias: str
-        encoding_iana: str
-
-        for encoding_alias, encoding_iana in aliases.items():
-            if encoding_alias == specified_encoding:
-                return encoding_iana
-            if encoding_iana == specified_encoding:
-                return encoding_iana
+    for match in RE_POSSIBLE_ENCODING_INDICATION.finditer(decoded_zone):
+        specified_encoding = match.group(1).lower().replace("-", "_")
+        encoding_iana = _IANA_NAMES.get(specified_encoding)
+        if encoding_iana is not None:
+            return encoding_iana
 
     return None
 
 
-@lru_cache(maxsize=128)
 def is_multi_byte_encoding(name: str) -> bool:
-    """
-    Verify is a specific encoding is a multi byte one based on it IANA name
-    """
-    if name in {
-        "utf_8",
-        "utf_8_sig",
-        "utf_16",
-        "utf_16_be",
-        "utf_16_le",
-        "utf_32",
-        "utf_32_le",
-        "utf_32_be",
-        "utf_7",
-    }:
-        return True
-
-    # Besides the Unicode family above, every multibyte codec shipped with
-    # Python is implemented by _multibytecodec through exactly one of the six
-    # cjkcodecs providers below. Probing those providers directly (getcodec)
-    # classifies a name without importing its "encodings.<name>" module:
-    # classifying the whole IANA_SUPPORTED list would otherwise import many
-    # modules and dominate "import charset_normalizer" wall time.
-    # see https://github.com/jawah/charset_normalizer/issues/742
-    for provider in (
-        "_codecs_cn",
-        "_codecs_hk",
-        "_codecs_iso2022",
-        "_codecs_jp",
-        "_codecs_kr",
-        "_codecs_tw",
-    ):
-        try:
-            importlib.import_module(provider).getcodec(name)  # type: ignore[attr-defined]
-        except (ImportError, AttributeError, LookupError):  # Defensive: edge cases
-            continue
-        return True
-
-    return False
+    """Return whether the codec may be multibyte, resolving known aliases."""
+    return iana_name(name, False) not in _SINGLE_BYTE_DECODERS
 
 
 def identify_sig_or_bom(sequence: bytes | bytearray) -> tuple[str | None, bytes]:
@@ -326,12 +285,9 @@ def iana_name(cp_name: str, strict: bool = True) -> str:
     """Returns the Python normalized encoding name (Not the IANA official name)."""
     cp_name = cp_name.lower().replace("-", "_")
 
-    encoding_alias: str
-    encoding_iana: str
-
-    for encoding_alias, encoding_iana in aliases.items():
-        if cp_name in [encoding_alias, encoding_iana]:
-            return encoding_iana
+    encoding_iana = _IANA_NAMES.get(cp_name)
+    if encoding_iana is not None:
+        return encoding_iana
 
     if strict:
         raise ValueError(f"Unable to retrieve IANA for '{cp_name}'")
@@ -395,7 +351,28 @@ def cut_sequence_chunks(
     decoded_payload: str | None = None,
     deferred_decoding: bool = False,
 ) -> Generator[str, None, None]:
-    if decoded_payload and not is_multi_byte_decoder:
+    # ISO-2022 needs decoder state, and custom codecs have no known boundaries.
+    # Sample their strictly decoded text at proportional character offsets.
+    if (
+        decoded_payload is not None
+        and is_multi_byte_decoder
+        and (
+            encoding_iana not in _KNOWN_MB_DECODERS
+            or encoding_iana.startswith("iso2022_")
+            or encoding_iana == "utf_7"
+        )
+    ):
+        decoded_length = len(decoded_payload)
+        sequence_length = len(sequences)
+        if not sequence_length:
+            return
+        for i in offsets:
+            decoded_offset = i * decoded_length // sequence_length
+            chunk = decoded_payload[decoded_offset : decoded_offset + chunk_size]
+            if not chunk:
+                break
+            yield chunk
+    elif decoded_payload and not is_multi_byte_decoder:
         for i in offsets:
             chunk = decoded_payload[i : i + chunk_size]
             if not chunk:
@@ -417,6 +394,12 @@ def cut_sequence_chunks(
                 break
             yield str(cut_sequence, encoding_iana)
     else:
+        # UTF-8 resynchronizes at the next complete character. Ignoring
+        # partial edge characters leaves a substring of the validated text.
+        check_alignment = is_multi_byte_decoder and (
+            encoding_iana not in {"utf_8", "utf_8_sig"}
+            or (bom_or_sig_available and not strip_sig_or_bom)
+        )
         for i in offsets:
             chunk_end = i + chunk_size
             if chunk_end > len(sequences) + 8:
@@ -434,14 +417,35 @@ def cut_sequence_chunks(
 
             # multi-byte bad cutting detector and adjustment
             # not the cleanest way to perform that fix but clever enough for now.
-            if is_multi_byte_decoder and i > 0:
+            if check_alignment and i > 0:
                 chunk_partial_size_chk: int = min(chunk_size, 16)
+                chunk_prefix = chunk[:chunk_partial_size_chk]
+                found_nearby = False
+
+                if decoded_payload is not None:
+                    decoded_length = len(decoded_payload)
+                    # For short text the window covers the whole payload;
+                    # use the global membership check once below.
+                    if decoded_length > _MULTIBYTE_SEARCH_RADIUS:
+                        expected_offset = i * decoded_length // len(sequences)
+                        search_start = max(
+                            0, expected_offset - _MULTIBYTE_SEARCH_RADIUS
+                        )
+                        search_end = min(
+                            decoded_length, expected_offset + _MULTIBYTE_SEARCH_RADIUS
+                        )
+                        found_nearby = (
+                            decoded_payload.find(chunk_prefix, search_start, search_end)
+                            >= 0
+                        )
 
                 if (
                     decoded_payload
-                    and chunk[:chunk_partial_size_chk] not in decoded_payload
+                    and not found_nearby
+                    and chunk_prefix not in decoded_payload
                 ):
-                    for j in range(i, i - 4, -1):
+                    # The original offset was already decoded and checked above.
+                    for j in range(i - 1, i - 4, -1):
                         cut_sequence = sequences[j:chunk_end]
 
                         if bom_or_sig_available and not strip_sig_or_bom:
