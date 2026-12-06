@@ -228,8 +228,9 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `send_attachment_to_chat` | Send an attachment to the user as a file in their chat. Casa posts it: PDFs, JPEG/PNG images, plain-text and zip files as they are, any other type inside a zip; at most 20 MB |
 | `save_attachment` | Permanently save a downloaded attachment under `saved/` |
 | `list_send_as` | List available SendAs aliases (includes verification status) |
-| `send_email` ⚠️ | Send new email (optional `cc` and `bcc`, comma-separated; optional `from_address` for SendAs alias; requires the user's approval) |
-| `reply_to_thread` ⚠️ | Reply to thread (optional `cc` and `bcc`, comma-separated; optional `from_address` for SendAs alias; requires the user's approval) |
+| `send_message` ⚠️ | Send a new email through Google's Gmail MCP server: `to`, `cc` and `bcc` as lists of addresses, plain `body` and/or `htmlBody`, optional threading, signature and attachments (`attachment_paths`); `request_id` stops a retry from sending twice; `from_address` sends from a SendAs alias by the Gmail API, plain body only (requires the user's approval) |
+| `reply` ⚠️ | Reply to one email (`messageId`) in its thread, to exactly the `to` and `cc` given: Google's default reply recipients are never used, so a reply to all lists everyone; `request_id` and `from_address` as for `send_message` (requires the user's approval) |
+| `forward` ⚠️ | Forward one email with its attachments to `to` (and `cc`, `bcc`), with optional comments in `forwardText` or `htmlBody` (requires the user's approval) |
 | `erase_gmail` ⚠️ | Casa's `casa.eraseTool`: revokes Gmail's access at Google, then deletes everything in the plugin's data directory. Run by casa at uninstall when you choose **Erase everything** |
 | `erase_gmail_data` ⚠️ | Casa's `casa.eraseDataOnlyTool`: deletes the sent log and saved attachments but keeps the sign-in. Run by casa at uninstall when you choose **Erase data, keep sign-ins** |
 
@@ -248,16 +249,16 @@ The manifest declares one access profile, `read`: `search_threads`, `search_emai
 `list_attachments`, `download_attachment`, `send_attachment_to_chat`, `list_send_as`,
 `list_labels`, `list_drafts` and `list_filters`.
 An agent assigned Gmail with that profile can search and read mail, list labels, drafts and filters,
-download attachments and send one to the chat, and Casa denies it the other twenty-eight tools: sending, replying,
+download attachments and send one to the chat, and Casa denies it the other twenty-nine tools: sending, replying, forwarding,
 archiving, trashing, marking or labelling mail (one at a time or in bulk), writing drafts, changing labels or
 filters, saving attachments, the erasers, and sign-in setup. An assignment without a
 profile gets every tool, as before. Casa sets a profile only on a new assignment, so
 narrowing an existing one means unassigning and assigning again with `profile="read"`.
-`casa.provides_tools` lists all forty-two tools by their full names. Casa requires the list
+`casa.provides_tools` lists all forty-three tools by their full names. Casa requires the list
 once a profile is declared and checks that it names every tool the profile lists, but it
 does not check that the list is complete. The completeness matters, though: the tools Casa
 hides from a read-profiled agent are the ones in this list and not in the profile, and the
-plugin's own tests pin all forty-two.
+plugin's own tests pin all forty-three.
 
 ⚠️ Protected tools — require tap-approval from the user before execution.
 

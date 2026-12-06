@@ -394,37 +394,41 @@ def test_send_email_rate_limit_raises():
         client.send_email("to@b.com", "Hello", "Body")
 
 
-# --- reply_to_thread ---
+# --- reply_to_message ---
+# The reply goes to exactly the recipients the user approved (`to`, `cc`,
+# `bcc`); the original message gives only its thread, subject and Message-ID.
 
-def _make_thread_response(subject="Original", from_addr="sender@example.com", msg_id="<orig@mail>"):
-    return {
-        "messages": [{
-            "id": "msg1", "threadId": "thr1",
-            "payload": {"headers": [
-                {"name": "Subject", "value": subject},
-                {"name": "From", "value": from_addr},
-                {"name": "Message-ID", "value": msg_id},
-            ]}
-        }]
-    }
+def _make_message_response(subject="Original", from_addr="sender@example.com",
+                           msg_id="<orig@mail>", refs=None, thread_id="thr1"):
+    headers = [
+        {"name": "Subject", "value": subject},
+        {"name": "From", "value": from_addr},
+        {"name": "Message-ID", "value": msg_id},
+    ]
+    if refs:
+        headers.append({"name": "References", "value": refs})
+    return {"id": "msg1", "threadId": thread_id, "payload": {"headers": headers}}
 
 
-def test_reply_to_thread_returns_message_id():
+def _reply_client(**original):
     client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response()
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "reply1"}
-    msg_id = client.reply_to_thread("thr1", "My reply")
+    messages = client._service.users.return_value.messages.return_value
+    messages.get.return_value.execute.return_value = _make_message_response(**original)
+    messages.send.return_value.execute.return_value = {"id": "reply1"}
+    return client
+
+
+def test_reply_to_message_returns_message_id():
+    client = _reply_client()
+    msg_id = client.reply_to_message("msg1", ["sender@example.com"], "My reply")
     assert msg_id == "reply1"
+    messages = client._service.users.return_value.messages.return_value
+    assert messages.get.call_args.kwargs["id"] == "msg1"
+    assert messages.send.call_args.kwargs["body"]["threadId"] == "thr1"
 
 def test_reply_prepends_re_to_subject():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(subject="Invoice")
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r1"}
-    client.reply_to_thread("thr1", "body")
+    client = _reply_client(subject="Invoice")
+    client.reply_to_message("msg1", ["sender@example.com"], "body")
     send_call = client._service.users.return_value.messages.return_value.send.call_args
     raw = send_call.kwargs["body"]["raw"]
     import base64
@@ -432,19 +436,33 @@ def test_reply_prepends_re_to_subject():
     decoded = base64.urlsafe_b64decode(raw + "=" * missing).decode("utf-8", errors="replace")
     assert "Re: Invoice" in decoded
 
-def test_reply_sets_to_header_from_sender():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="alice@example.com")
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r2"}
-    client.reply_to_thread("thr1", "body")
+def test_reply_sets_to_header_from_the_approved_recipients():
+    client = _reply_client(from_addr="alice@example.com")
+    client.reply_to_message("msg1", ["bob@example.com"], "body")
     send_call = client._service.users.return_value.messages.return_value.send.call_args
     raw = send_call.kwargs["body"]["raw"]
     import base64
     missing = (4 - len(raw) % 4) % 4
     decoded = base64.urlsafe_b64decode(raw + "=" * missing).decode("utf-8", errors="replace")
-    assert "To: alice@example.com" in decoded
+    assert "To: bob@example.com" in decoded
+    assert "alice@example.com" not in decoded
+
+def test_reply_keeps_the_references_chain():
+    from email import message_from_bytes
+    client = _reply_client(msg_id="<b@mail>", refs="<a@mail>")
+    client.reply_to_message("msg1", ["sender@example.com"], "body")
+    sent = message_from_bytes(_sent_raw(client))
+    assert sent["In-Reply-To"] == "<b@mail>"
+    assert sent["References"] == "<a@mail> <b@mail>"
+
+def test_reply_to_an_unknown_message_sends_nothing():
+    from googleapiclient.errors import HttpError
+    client = make_client()
+    messages = client._service.users.return_value.messages.return_value
+    messages.get.return_value.execute.side_effect = HttpError(MagicMock(status=404), b"not found")
+    with pytest.raises(ValueError, match="Message not found"):
+        client.reply_to_message("gone", ["a@example.com"], "body")
+    messages.send.assert_not_called()
 
 
 # --- list_send_as ---
@@ -523,15 +541,12 @@ def test_send_email_sets_from_header_with_attachments(tmp_path):
     assert base64.b64encode(b"content").decode() in decoded
 
 
-# --- reply_to_thread with from_address ---
+# --- reply_to_message with from_address ---
 
-def test_reply_to_thread_sets_from_header():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response()
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r3"}
-    client.reply_to_thread("thr1", "body", from_address="alias@workspace.example.com")
+def test_reply_to_message_sets_from_header():
+    client = _reply_client()
+    client.reply_to_message("msg1", ["sender@example.com"], "body",
+                            from_address="alias@workspace.example.com")
     send_call = client._service.users.return_value.messages.return_value.send.call_args
     raw = send_call.kwargs["body"]["raw"]
     import base64
@@ -1273,14 +1288,32 @@ def test_send_email_puts_cc_and_bcc_in_the_raw_message():
     assert sent["Bcc"] == "archive@b.com"
 
 
+@pytest.mark.parametrize("attachments", [None, [("file.txt", b"content")]])
+def test_send_email_takes_recipient_lists(attachments):
+    client = make_client()
+    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "s"}
+    client.send_email(["a@x.com", '"Doe, Jane" <d@x.com>'], "Hello", "Body",
+                      attachments=attachments, cc=["c@x.com"], bcc=[])
+    raw = _sent_raw(client)
+    assert _recipients(raw, "To") == [("", "a@x.com"), ("Doe, Jane", "d@x.com")]
+    assert _recipients(raw, "Cc") == [("", "c@x.com")]
+    assert b"\nBcc:" not in raw.split(b"\n\n", 1)[0]
+
+
+@pytest.mark.parametrize("field", ["to", "cc", "bcc"])
+def test_a_list_entry_that_does_not_parse_is_refused(field):
+    client = make_client()
+    args = {"to": ["to@b.com"], "cc": [], "bcc": []} | {field: ["ok@x.com", "a@x.com; b@x.com"]}
+    with pytest.raises(ValueError, match=f"^{field} "):
+        client.send_email(args["to"], "Hello", "Body", cc=args["cc"], bcc=args["bcc"])
+    client._service.users.return_value.messages.return_value.send.assert_not_called()
+
+
 def test_reply_sets_cc_header():
     from email import message_from_bytes
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="alice@example.com", msg_id="<orig@mail>")
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    client.reply_to_thread("thr1", "body", cc="acct@b.com", bcc="archive@b.com")
+    client = _reply_client(from_addr="alice@example.com", msg_id="<orig@mail>")
+    client.reply_to_message("msg1", ["alice@example.com"], "body", cc=["acct@b.com"],
+                            bcc=["archive@b.com"])
     sent = message_from_bytes(_sent_raw(client))
     assert sent["To"] == "alice@example.com"
     assert sent["Cc"] == "acct@b.com"
@@ -1302,13 +1335,14 @@ def test_send_email_refuses_a_line_break_in_an_address_field(field, value):
     client._service.users.return_value.messages.return_value.send.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["cc", "bcc"])
+@pytest.mark.parametrize("field", ["to", "cc", "bcc"])
 @pytest.mark.parametrize("value", _BREAKS)
-def test_reply_refuses_a_line_break_in_cc_or_bcc_before_reading_the_thread(field, value):
+def test_reply_refuses_a_line_break_in_an_address_field_before_reading_the_message(field, value):
     client = make_client()
+    args = {"to": ["to@b.com"], "cc": [], "bcc": []} | {field: [value]}
     with pytest.raises(ValueError, match=field):
-        client.reply_to_thread("thr1", "body", **{field: value})
-    client._service.users.return_value.threads.return_value.get.assert_not_called()
+        client.reply_to_message("msg1", args["to"], "body", cc=args["cc"], bcc=args["bcc"])
+    client._service.users.return_value.messages.return_value.get.assert_not_called()
     client._service.users.return_value.messages.return_value.send.assert_not_called()
 
 
@@ -1350,13 +1384,9 @@ def test_address_list_keeps_a_quoted_comma_in_a_display_name():
     assert getaddresses([sent["Cc"]]) == [("Doe, Jane", "d@x.com"), ("", "e@x.com")]
 
 
-def test_reply_encodes_only_the_display_name_of_the_original_sender():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="José Núñez <j@x.com>")
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    client.reply_to_thread("thr1", "body", cc="Zoë <z@x.com>")
+def test_reply_encodes_only_the_display_name_of_each_recipient():
+    client = _reply_client(from_addr="José Núñez <j@x.com>")
+    client.reply_to_message("msg1", ["José Núñez <j@x.com>"], "body", cc=["Zoë <z@x.com>"])
     raw = _sent_raw(client)
     assert b"<j@x.com>" in _header_lines(raw, "To")
     assert b"<z@x.com>" in _header_lines(raw, "Cc")
@@ -1385,12 +1415,10 @@ _ODD_FROMS = [
 
 @pytest.mark.parametrize("from_header,pair", _ODD_FROMS)
 def test_reply_to_an_unusual_display_name_keeps_name_and_address(from_header, pair):
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr=from_header)
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    assert client.reply_to_thread("thr1", "body") == "r"
+    # 0.17.0: the reply goes to the approved `to`, never to the From header;
+    # a name with specials is given quoted, as in any caller-written list.
+    client = _reply_client(from_addr=from_header)
+    assert client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body") == "reply1"
     assert _recipients(_sent_raw(client), "To") == [pair]
 
 
@@ -1411,15 +1439,21 @@ def test_a_user_supplied_cc_with_an_unusual_display_name(from_header, pair):
     assert _recipients(_sent_raw(client), "Cc") == [pair]
 
 
-def test_reply_to_an_unreadable_from_without_angle_brackets_is_still_refused():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="a@x.com; b@x.com")
-    )
-    with pytest.raises(ValueError, match="From header") as exc:
-        client.reply_to_thread("thr1", "body")
-    assert "a@x.com; b@x.com" in str(exc.value)
-    client._service.users.return_value.messages.return_value.send.assert_not_called()
+# 0.17.0: the original From header no longer decides who receives the
+# reply, so a From the parser cannot read (which used to refuse the reply)
+# changes nothing: the reply reaches exactly the approved recipients.
+_UNREADABLE_FROMS = ["a@x.com; b@x.com", "Foo Bar [Ext] <someone>",
+                     "=?utf-8?q?Bob=0D=0ABcc:_e@x.com?= <a@x.com>", "alice@example.org (Alice"]
+
+
+@pytest.mark.parametrize("from_header", _UNREADABLE_FROMS)
+def test_reply_to_an_unreadable_from_reaches_exactly_the_approved_recipients(from_header):
+    client = _reply_client(from_addr=from_header)
+    client.reply_to_message("msg1", ["approved@x.com"], "body", cc=["acct@b.com"])
+    raw = _sent_raw(client)
+    assert _recipients(raw, "To") == [("", "approved@x.com")]
+    assert _recipients(raw, "Cc") == [("", "acct@b.com")]
+    assert b"Bcc" not in raw.split(b"\n\n", 1)[0]
 
 
 @pytest.mark.parametrize("value", ["josé@x.com", "José <josé@x.com>"])
@@ -1466,13 +1500,15 @@ def test_valid_address_lists_are_unchanged(value):
     assert getaddresses([sent]) == getaddresses([value])
 
 
-def test_reply_fallback_to_an_incomplete_address_is_still_refused():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="Foo Bar [Ext] <someone>")
-    )
-    with pytest.raises(ValueError, match="From header"):
-        client.reply_to_thread("thr1", "body")
+@pytest.mark.parametrize("field", ["to", "cc", "bcc", "from_address"])
+@pytest.mark.parametrize("value", _NOT_ADDRESSES)
+def test_a_reply_recipient_that_is_not_a_complete_address_is_refused(field, value):
+    client = _reply_client()
+    args = {"to": ["to@b.com"], "cc": [], "bcc": []} | (
+        {} if field == "from_address" else {field: [value]})
+    with pytest.raises(ValueError, match=field):
+        client.reply_to_message("msg1", args["to"], "body", cc=args["cc"], bcc=args["bcc"],
+                                from_address=value if field == "from_address" else "")
     client._service.users.return_value.messages.return_value.send.assert_not_called()
 
 
@@ -1621,27 +1657,24 @@ def test_send_email_raw_mime_carries_exactly_the_requested_recipients(attachment
     ("plain@x.com", ("", "plain@x.com")),
 ])
 def test_reply_raw_mime_carries_exactly_the_requested_recipients(attachments, from_header, pair):
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr=from_header)
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    client.reply_to_thread("thr1", "body", attachments=attachments, cc=_E2E["cc"][0], bcc=_E2E["bcc"][0])
+    # The original sender (from_header) is a correspondent the user approved
+    # by name in `to`; the reply carries it and nothing the From header adds.
+    client = _reply_client(from_addr=from_header)
+    to = [f'"{pair[0]}" <{pair[1]}>' if pair[0] else pair[1], "plain@x.com"]
+    client.reply_to_message("msg1", to, "body", attachments=attachments,
+                            cc=[_E2E["cc"][0]], bcc=[_E2E["bcc"][0]])
     raw = _sent_raw(client)
     assert raw.split(b"\n\n", 1)[0].count(b"multipart/mixed") == (1 if attachments else 0)
-    assert _recipients(raw, "To") == [pair]
+    assert _recipients(raw, "To") == [pair, ("", "plain@x.com")]
     assert pair[1].encode() in _unfolded_header(raw, "To")
     assert _recipients(raw, "Cc") == _E2E["cc"][1]
     assert _recipients(raw, "Bcc") == _E2E["bcc"][1]
 
 
-def test_reply_to_a_from_with_an_encoded_line_break_is_refused():
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr="=?utf-8?q?Bob=0D=0ABcc:_e@x.com?= <a@x.com>")
-    )
-    with pytest.raises(ValueError, match="From header"):
-        client.reply_to_thread("thr1", "body")
+def test_reply_to_a_recipient_with_an_encoded_line_break_is_refused():
+    client = _reply_client()
+    with pytest.raises(ValueError, match="^to "):
+        client.reply_to_message("msg1", ["=?utf-8?q?Bob=0D=0ABcc:_e@x.com?= <a@x.com>"], "body")
     client._service.users.return_value.messages.return_value.send.assert_not_called()
 
 
@@ -1661,16 +1694,14 @@ def test_send_refuses_a_phrase_in_any_address_field(field, value):
     ("a@x.com via Docs <b@x.com>", ("a@x.com via Docs", "b@x.com")),
     ("Bob <a@x.com> <b@x.com>", ("Bob <a@x.com>", "b@x.com")),
 ])
-def test_reply_reads_the_last_angle_address_of_the_from_header_as_the_sender(from_header, pair):
-    # The From header's display text is only a name; a user-supplied list with
-    # the same shape is refused as a missing comma (see _REFUSALS).
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr=from_header)
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    client.reply_to_thread("thr1", "body")
+def test_reply_to_a_from_with_a_name_shaped_like_addresses_goes_to_the_approved_to(from_header, pair):
+    # 0.17.0: the From header is not read for recipients; the same shape in
+    # the caller's own `to` is refused as a missing comma (see _REFUSALS).
+    client = _reply_client(from_addr=from_header)
+    client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body")
     assert _recipients(_sent_raw(client), "To") == [pair]
+    with pytest.raises(ValueError, match="^to "):
+        client.reply_to_message("msg1", [from_header], "body")
 
 
 def test_parser_names_an_unclosed_quote():
@@ -1747,12 +1778,10 @@ def test_cc_with_the_comma_reaches_both_recipients(attachments):
     ("Alice <alice@example.com> (external sender)", ("Alice", "alice@example.com")),
 ])
 def test_reply_to_a_from_with_a_comment_reaches_exactly_the_sender(attachments, from_header, pair):
-    client = make_client()
-    client._service.users.return_value.threads.return_value.get.return_value.execute.return_value = (
-        _make_thread_response(from_addr=from_header)
-    )
-    client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "r"}
-    client.reply_to_thread("thr1", "body", attachments=attachments, cc="acct@b.com")
+    # The agent reads the sender (get_message) and names it in `to`.
+    client = _reply_client(from_addr=from_header)
+    to = f"{pair[0]} <{pair[1]}>" if pair[0] else pair[1]
+    client.reply_to_message("msg1", [to], "body", attachments=attachments, cc=["acct@b.com"])
     raw = _sent_raw(client)
     assert raw.split(b"\n\n", 1)[0].count(b"multipart/mixed") == (1 if attachments else 0)
     assert _recipients(raw, "To") == [pair]

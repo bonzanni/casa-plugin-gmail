@@ -303,6 +303,17 @@ def _parse_address_list(name: str, value: str, sender: bool = False) -> list[tup
     return pairs
 
 
+def _joined(value: list[str] | str | None) -> str:
+    """A recipient list (0.17.0's tools) or one comma-separated string, as the
+    one string the address parser reads. A blank entry stays, so the parser
+    refuses it as an empty entry rather than dropping it."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return ", ".join(value)
+
+
 def _address_list(name: str, value: str, sender: bool = False) -> str:
     """*value* as an address header that encodes only the display names.
 
@@ -814,14 +825,15 @@ class GmailClient:
 
     def send_email(
         self,
-        to: str,
+        to: list[str] | str,
         subject: str,
         body: str,
         attachments: list[tuple[str, bytes]] | None = None,
         from_address: str = "",
-        cc: str = "",
-        bcc: str = "",
+        cc: list[str] | str = "",
+        bcc: list[str] | str = "",
     ) -> str:
+        to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
         _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
         msg = self._build_message(
             to=to,
@@ -839,39 +851,41 @@ class GmailClient:
             raise _translate_error(exc)
         return resp["id"]
 
-    def reply_to_thread(
+    def reply_to_message(
         self,
-        thread_id: str,
+        message_id: str,
+        to: list[str] | str,
         body: str,
         attachments: list[tuple[str, bytes]] | None = None,
         from_address: str = "",
-        cc: str = "",
-        bcc: str = "",
+        cc: list[str] | str = "",
+        bcc: list[str] | str = "",
     ) -> str:
-        _refuse_header_breaks(cc=cc, bcc=bcc, from_address=from_address)
+        """Reply to `message_id`, in its thread, to exactly `to`, `cc` and
+        `bcc`: the recipients the user approved. The original message gives
+        only the thread, the subject and the Message-ID to answer."""
+        to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
+        _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
+        # Every recipient is read before Gmail is asked anything.
+        for name, value in (("to", to), ("cc", cc), ("bcc", bcc),
+                            ("from_address", from_address)):
+            if value:
+                _parse_address_list(name, value)
         try:
-            thread = self._service.users().threads().get(
-                userId="me", id=thread_id, format="metadata",
-                metadataHeaders=["Subject", "From", "To", "Message-ID", "References"]
+            original = self._service.users().messages().get(
+                userId="me", id=message_id, format="metadata",
+                metadataHeaders=["Subject", "Message-ID", "References"]
             ).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        msgs = thread.get("messages", [])
-        if not msgs:
-            raise ValueError(f"Thread {thread_id} not found or no longer accessible.")
-        last = msgs[-1]
-        h = last.get("payload", {}).get("headers", [])
+        h = original.get("payload", {}).get("headers", [])
         subject = _get_header(h, "Subject") or ""
         if not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
-        # Read leniently here; formataddr quotes any name holding "@" or "<",
-        # so _build_message's strict pass reads the result unchanged.
-        reply_to = _address_list("the original sender's From header",
-                                 _get_header(h, "From"), sender=True)
         msg_id_header = _get_header(h, "Message-ID")
         refs = _get_header(h, "References")
         msg = self._build_message(
-            to=reply_to,
+            to=to,
             subject=subject,
             body=body,
             attachments=attachments or [],
@@ -879,13 +893,15 @@ class GmailClient:
             cc=cc,
             bcc=bcc,
         )
-        msg["In-Reply-To"] = msg_id_header
-        msg["References"] = f"{refs} {msg_id_header}".strip() if refs else msg_id_header
+        if msg_id_header:
+            msg["In-Reply-To"] = msg_id_header
+            msg["References"] = f"{refs} {msg_id_header}".strip() if refs else msg_id_header
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        send_body = {"raw": raw}
+        if original.get("threadId"):
+            send_body["threadId"] = original["threadId"]
         try:
-            resp = self._service.users().messages().send(
-                userId="me", body={"raw": raw, "threadId": thread_id}
-            ).execute()
+            resp = self._service.users().messages().send(userId="me", body=send_body).execute()
         except HttpError as exc:
             raise _translate_error(exc)
         return resp["id"]

@@ -132,7 +132,7 @@ def test_server_answers_handshake_era_client(peer):
     for name in wire:
         qualified |= _qualified(name)
     assert qualified == set(_manifest()["casa"]["provides_tools"])
-    assert len(wire) == 42
+    assert len(wire) == 43
     # Results stay the text-only form Casa reads the JSON from: no tool
     # advertises structured output.
     assert not [t["name"] for t in listed["result"]["tools"] if "outputSchema" in t]

@@ -2,9 +2,13 @@
 Gmail MCP tools, and the shape of a draft attachment.
 
 Generated from Google's tools/list (captured 2026-12-06); whitespace
-normalised. Two edits: messageFormat states this plugin's default
-(FULL_CONTENT) instead of Google's (PLAIN_TEXT), and the deprecated `color`
-of create_label/update_label is left out.
+normalised. Edits: messageFormat states this plugin's default
+(FULL_CONTENT) instead of Google's (PLAIN_TEXT); the deprecated `color` of
+create_label/update_label is left out; the sending tools leave out what the
+plugin does not offer (`attachments`, which it builds from attachment_paths;
+send_message's `draftId`; reply's `replyAll`), mark `to` (and send_message's
+`subject`) Required as the plugin requires them, and reply's `to` and `cc`
+say the reply goes to exactly those recipients.
 """
 from typing import Annotated
 
@@ -405,5 +409,100 @@ ARGUMENTS: dict[str, dict[str, str]] = {
     'unmark_thread_spam': {
         'threadId':
             'Required. The ID of the thread to unmark as Spam.',
+    },
+    'send_message': {
+        'bcc':
+            ('Optional. The blind carbon copy recipients of the email. Each string MUST be a valid'
+             ' plain email address (e.g., "user@example.com").'),
+        'body':
+            ('Optional. The plain text body content of the email. Do NOT format this field with '
+             'Markdown (such as headers `#`, bold `**`, bullet points `*`, or tables `|`). If '
+             'formatted rich text is desired, use `htmlBody` instead. If `htmlBody` is also '
+             'provided, this field is treated as the plain-text alternative.'),
+        'cc':
+            ('Optional. The carbon copy recipients of the email. Each string MUST be a valid plain'
+             ' email address (e.g., "user@example.com").'),
+        'htmlBody':
+            ('Optional. The HTML content of the email. If provided, this will be used as the '
+             'rich-text version of the email. Use this field (with valid HTML tags such as `p`, '
+             '`b`, `ul`, `li`, `h1`) whenever rich text formatting is needed.'),
+        'includeSignature':
+            ("Optional. Whether to append the user's configured Gmail web signature to the email. "
+             'Defaults to false.'),
+        'replyThreadId':
+            ('Optional. The unique identifier of the thread to send this message in. If provided, '
+             'the sent message will be threaded under the specified thread. Compatible with all '
+             'scopes including send-only (gmail.send).'),
+        'replyToMessageId':
+            ('Optional. The unique identifier of the message to reply to. If provided, this '
+             'message will be threaded in reply to the specified message. Note: Resolving a '
+             "message by ID requires read permissions (e.g., 'gmail.modify' or 'gmail.compose'). "
+             "If the caller only has send-only permissions ('gmail.send'), use `replyThreadId` "
+             'instead.'),
+        'subject':
+            'Required. The subject line of the email.',
+        'to':
+            ('Required. The primary recipients of the email. Each string MUST be a valid plain '
+             'email address (e.g., "user@example.com").'),
+    },
+    'reply': {
+        'bcc':
+            ('Optional. The blind carbon copy recipients of the email reply. Each string MUST be a'
+             ' valid plain email address (e.g., "user@example.com").'),
+        'body':
+            ('Optional. The plain text body content of the reply. Do NOT format this field with '
+             'Markdown (such as headers `#`, bold `**`, bullet points `*`, or tables `|`). If '
+             'formatted rich text is desired, use `htmlBody` instead. If `htmlBody` is also '
+             'provided, this field is treated as the plain-text alternative. If `htmlBody` is not '
+             'provided, then `body` is required.'),
+        'cc':
+            ('Optional. The carbon copy recipients of the email reply; the reply is copied to '
+             'exactly these, and to no one when empty. Each string MUST be a valid plain email '
+             'address (e.g., "user@example.com").'),
+        'htmlBody':
+            ('Optional. The HTML content of the reply. If provided, this will be used as the '
+             'rich-text version of the email. Use this field (with valid HTML tags such as `p`, '
+             '`b`, `ul`, `li`, `h1`) whenever rich text formatting is needed. If `body` is not '
+             'provided, then `htmlBody` is required.'),
+        'includeSignature':
+            ("Optional. Whether to append the user's configured Gmail web signature to the reply. "
+             'Defaults to false.'),
+        'messageId':
+            ('Required. The unique identifier of the message to reply to. If you want to reply to '
+             'an existing thread, first retrieve the thread via `get_thread` to find the '
+             '`messageId` of the last message in the thread. Pass that `messageId` here to ensure '
+             'proper threading.'),
+        'to':
+            ("Required. The primary recipients of the email reply; Google's default reply "
+             'recipients are never used. Each string MUST be a valid plain email address (e.g., '
+             '"user@example.com").'),
+    },
+    'forward': {
+        'bcc':
+            ('Optional. The blind carbon copy recipients of the email. Each string MUST be a valid'
+             ' plain email address (e.g., "user@example.com").'),
+        'cc':
+            ('Optional. The carbon copy recipients of the email. Each string MUST be a valid plain'
+             ' email address (e.g., "user@example.com").'),
+        'forwardText':
+            ('Optional. Plain text comments to add before the forwarded message. Do NOT format '
+             'this field with Markdown (such as headers `#`, bold `**`, bullet points `*`, or '
+             'tables `|`). If formatted rich text is desired, use `htmlBody` instead. If '
+             '`htmlBody` is also provided, this field is treated as the plain-text alternative.'),
+        'htmlBody':
+            ('Optional. The HTML content of the comments to add before the forwarded message. If '
+             'provided, this will be used as the rich-text version of the forward comments. Use '
+             'this field (with valid HTML tags such as `p`, `b`, `ul`, `li`, `h1`) whenever rich '
+             'text formatting is needed.'),
+        'includeSignature':
+            ("Optional. Whether to append the user's configured Gmail web signature to the "
+             'forwarded message. Defaults to false.'),
+        'messageId':
+            ('Required. The unique identifier of the message to forward. A specific `messageId` is'
+             ' required to forward, which can be obtained by retrieving the thread via '
+             '`get_thread`.'),
+        'to':
+            ('Required. The primary recipients of the email. Each string MUST be a valid plain '
+             'email address (e.g., "user@example.com").'),
     },
 }

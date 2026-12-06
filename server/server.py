@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import functools
 import inspect
@@ -27,7 +28,7 @@ from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
 from casa_callback import CallbackUnavailable, CasaCallback
 from google_args import ARGUMENTS as GOOGLE_ARGUMENTS, Attachment
-from google_mcp import ConfirmationRequired, GoogleMcp
+from google_mcp import ConfirmationRequired, GoogleMcp, GoogleSentUnconfirmed
 import casa_broker
 import casa_handoff
 import erasure
@@ -1113,7 +1114,7 @@ def list_attachments(message_id: str) -> str:
 
 @_tool
 def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10485760) -> str:
-    """Download an email attachment into Casa's handoff folder and return its path, under the attachment's own filename. Other plugins can take the file from that path (e.g. to store an invoice), and send_email can attach it. To give the user the file in their chat, call send_attachment_to_chat instead. Kept 7 days. Files over 25 MB are refused whatever max_bytes says."""
+    """Download an email attachment into Casa's handoff folder and return its path, under the attachment's own filename. Other plugins can take the file from that path (e.g. to store an invoice), and send_message, reply and forward can attach it. To give the user the file in their chat, call send_attachment_to_chat instead. Kept 7 days. Files over 25 MB are refused whatever max_bytes says."""
     _require_auth()
     att_meta = _client.find_attachment(message_id, attachment_id)
     size = att_meta["size_bytes"]
@@ -1264,56 +1265,197 @@ def list_send_as() -> str:
     _require_auth()
     return _ok(_client.list_send_as())
 
-# ── Compose / Send (protected) ─────────────────────────────────────────────
+# ── Send, reply, forward (protected) ───────────────────────────────────────
+#
+# Casa shows the user a card for the call's exact arguments; after the tap,
+# the plugin's own Google call answers Google's confirmation with ALLOW_ONCE
+# (spec §6.3). With from_address the send goes by REST instead (Google has no
+# `from`), plain body only.
+#
+# request_id: one send per id. The check -> send -> record sequence awaits
+# Google in the middle, and other calls run on the loop meanwhile, so each
+# non-empty request_id has an asyncio.Lock held across the three steps: a
+# second call with the same id waits, then finds the first in the log. The
+# sent log's own lock (log_lock) guards its file only and is never held
+# across an await. Two plugin processes sending one id at the same moment
+# are not covered (accepted gap, as in 0.15.0).
+
+_send_locks: dict[str, list] = {}       # request_id -> [asyncio.Lock, users]
+
+
+@contextlib.asynccontextmanager
+async def _one_send_at_a_time(request_id: str):
+    if not request_id:
+        yield
+        return
+    entry = _send_locks.get(request_id)
+    if entry is None:
+        entry = _send_locks[request_id] = [asyncio.Lock(), 0]
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0:
+            del _send_locks[request_id]
+
+
+def _require_recipients(to: list[str]) -> None:
+    if not any(isinstance(a, str) and a.strip() for a in to or []):
+        raise ValueError("to needs at least one recipient address; nothing was sent.")
+
+
+def _refuse_with_from_address(from_address: str, **fields) -> None:
+    """A SendAs alias sends through the Gmail API, which this plugin gives a
+    plain body only."""
+    if not from_address:
+        return
+    for name, value in fields.items():
+        if value:
+            raise ValueError(
+                f"{name} cannot be used with from_address (a SendAs alias sends "
+                "plain body only); nothing was sent. Leave out from_address, or "
+                f"{name}.")
+
+
+def _google_attachments(files: list[tuple[str, bytes]]) -> list[dict]:
+    import base64
+    import mimetypes
+    return [{"filename": name, "content": base64.b64encode(data).decode(),
+             "mimeType": mimetypes.guess_type(name)[0] or "application/octet-stream"}
+            for name, data in files]
+
+
+def _google_arguments(**arguments) -> dict:
+    """Google's arguments: an unset one (empty, False, None) is left out."""
+    return {k: v for k, v in arguments.items() if v not in ("", None, False, [])}
+
+
+async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
+                     reply: bool = False) -> str:
+    """Check the sent log, run `send` (async, returns the message id), record.
+    `subject` is the log's key for the message (for a reply or forward, the
+    message it answers)."""
+    async with _one_send_at_a_time(request_id):
+        if request_id:
+            existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
+            if existing is not None:
+                return _ok({"message_id": existing, "already_sent": True})
+        try:
+            message_id = await send()
+        except GoogleSentUnconfirmed as exc:
+            # Google may have sent it; with no id there is nothing to record.
+            return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+        except ConfirmationRequired as exc:
+            raise ValueError(f"{exc} Nothing was sent.") from None
+        if request_id:
+            _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
+        return _ok({"message_id": message_id, "already_sent": False})
+
+
+async def _google_send(tool: str, arguments: dict) -> str:
+    result = await _google.call(tool, arguments, confirm="once")
+    # Google completed the send: even without an id it is recorded, so a
+    # retry with the same request_id is answered already_sent.
+    return result.get("id") or ""
+
 
 @_tool
-def send_email(
-    to: str,
+@_google_described
+async def send_message(
+    to: list[str],
     subject: str,
-    body: str,
-    request_id: str = "",
+    body: str = "",
+    htmlBody: str = "",
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    includeSignature: bool = False,
+    replyThreadId: str = "",
+    replyToMessageId: str = "",
     attachment_paths: list[str] | None = None,
+    request_id: str = "",
     from_address: str = "",
-    cc: str = "",
-    bcc: str = "",
 ) -> str:
-    """Send a plain-text email. from_address: optional SendAs alias (defaults to subject's primary address). cc, bcc: optional comma-separated addresses; bcc recipients are hidden from everyone else. Protected: requires the user's tap-approval."""
+    """Send a new email now from the user's Gmail: recipients in to (at least one), cc and bcc (bcc is hidden from everyone else); the message in body (plain text, no Markdown) and/or htmlBody (rich HTML). To thread it under a conversation, give replyThreadId or replyToMessageId. attachment_paths: absolute paths of files to attach (from download_attachment or another plugin's handoff). request_id: one per email you mean to send; calling again with the same request_id and recipients and subject does not send it twice (already_sent: true). from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody, includeSignature or threading). Drafts are sent by the user in Gmail, not here. Protected: requires the user's tap-approval."""
+    _require_recipients(to)
+    _refuse_with_from_address(from_address, htmlBody=htmlBody, includeSignature=includeSignature,
+                              replyThreadId=replyThreadId, replyToMessageId=replyToMessageId)
     _require_auth()
-    attachments = _read_attachments(attachment_paths or [])
-    if request_id:
-        existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc)
-        if existing:
-            return _ok({"message_id": existing, "already_sent": True})
-    msg_id = _client.send_email(to, subject, body, attachments, from_address=from_address,
-                                cc=cc, bcc=bcc)
-    if request_id:
-        _log.record(request_id, msg_id, to, subject, cc=cc, bcc=bcc)
-    return _ok({"message_id": msg_id, "already_sent": False})
+    files = _read_attachments(attachment_paths or [])
+    cc, bcc = cc or [], bcc or []
+    if from_address:
+        async def send():
+            return _client.send_email(to, subject, body, files, from_address=from_address,
+                                      cc=cc, bcc=bcc)
+    else:
+        async def send():
+            return await _google_send("send_message", _google_arguments(
+                to=to, subject=subject, body=body, htmlBody=htmlBody, cc=cc, bcc=bcc,
+                includeSignature=includeSignature, replyThreadId=replyThreadId,
+                replyToMessageId=replyToMessageId, attachments=_google_attachments(files)))
+    return await _send_once(request_id, to, subject, cc, bcc, send)
 
 
 @_tool
-def reply_to_thread(
-    thread_id: str,
-    display_subject: str,
-    body: str,
-    request_id: str = "",
+@_google_described
+async def reply(
+    messageId: str,
+    to: list[str],
+    body: str = "",
+    htmlBody: str = "",
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    includeSignature: bool = False,
     attachment_paths: list[str] | None = None,
+    request_id: str = "",
     from_address: str = "",
-    cc: str = "",
-    bcc: str = "",
 ) -> str:
-    """Reply to an email thread (to the last message's sender). display_subject is for the approval prompt only. from_address: optional SendAs alias. cc, bcc: optional comma-separated addresses; bcc recipients are hidden from everyone else. Protected: requires the user's tap-approval."""
+    """Reply to one email in its thread (messageId; to answer a conversation, the ID of its newest message from get_thread). The reply goes to exactly to (at least one) and cc, never to recipients Google would pick: to reply to all, read the message and list everyone it should reach in to and cc. body is plain text (no Markdown), htmlBody rich HTML; one of them is needed. attachment_paths and request_id as for send_message (one reply per request_id). from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody or includeSignature). Protected: requires the user's tap-approval."""
+    _require_recipients(to)
+    _refuse_with_from_address(from_address, htmlBody=htmlBody, includeSignature=includeSignature)
     _require_auth()
-    attachments = _read_attachments(attachment_paths or [])
-    if request_id:
-        existing = _log.check(request_id, thread_id, display_subject, cc=cc, bcc=bcc)
-        if existing:
-            return _ok({"message_id": existing, "already_sent": True})
-    msg_id = _client.reply_to_thread(thread_id, body, attachments, from_address=from_address,
-                                     cc=cc, bcc=bcc)
-    if request_id:
-        _log.record(request_id, msg_id, thread_id, display_subject, cc=cc, bcc=bcc)
-    return _ok({"message_id": msg_id, "already_sent": False})
+    files = _read_attachments(attachment_paths or [])
+    cc, bcc = cc or [], bcc or []
+    if from_address:
+        async def send():
+            return _client.reply_to_message(messageId, to, body, files,
+                                            from_address=from_address, cc=cc, bcc=bcc)
+    else:
+        async def send():
+            # Never replyAll; to always, cc only as given: Google's default
+            # reply recipients never apply.
+            return await _google_send("reply", _google_arguments(
+                messageId=messageId, to=to, body=body, htmlBody=htmlBody, cc=cc, bcc=bcc,
+                includeSignature=includeSignature, attachments=_google_attachments(files)))
+    return await _send_once(request_id, to, f"reply to {messageId}", cc, bcc, send, reply=True)
+
+
+@_tool
+@_google_described
+async def forward(
+    messageId: str,
+    to: list[str],
+    forwardText: str = "",
+    htmlBody: str = "",
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    includeSignature: bool = False,
+    attachment_paths: list[str] | None = None,
+    request_id: str = "",
+) -> str:
+    """Forward one email (messageId), with its attachments, to to (at least one) and optionally cc and bcc. Comments before the forwarded message go in forwardText (plain text, no Markdown) or htmlBody (rich HTML). attachment_paths adds files; request_id as for send_message (one forward per request_id). Protected: requires the user's tap-approval."""
+    _require_recipients(to)
+    _require_auth()
+    files = _read_attachments(attachment_paths or [])
+    cc, bcc = cc or [], bcc or []
+
+    async def send():
+        return await _google_send("forward", _google_arguments(
+            messageId=messageId, to=to, forwardText=forwardText, htmlBody=htmlBody,
+            cc=cc, bcc=bcc, includeSignature=includeSignature,
+            attachments=_google_attachments(files)))
+    return await _send_once(request_id, to, f"forward of {messageId}", cc, bcc, send)
 
 
 # ── Erasure at uninstall (Casa >= 0.331.0) ─────────────────────────────────

@@ -100,6 +100,59 @@ def test_a_legacy_entry_matches_only_empty_cc_and_bcc(tmp_path):
     assert log.check("r", "a@b.com", "S", bcc="c@x.com") is None
 
 
+# --- 0.17.0: recipient lists; records from 0.15.0/0.16.0 still count ---
+
+def test_lists_and_comma_strings_compare_as_address_sets(tmp_path):
+    log = make_log(tmp_path)
+    log.record("r", "m", ["Bob <b@x.com>", "a@B.com"], "S", cc=["c@x.com"], bcc=[])
+    assert log.check("r", "a@b.com, b@x.com", "S", cc="C <c@X.com>") == "m"
+    assert log.check("r", ["b@x.com", "a@b.com"], "S", cc=["c@x.com"], bcc=None) == "m"
+    assert log.check("r", ["a@b.com"], "S", cc=["c@x.com"]) is None
+    entry = json.loads((tmp_path / "sent_log.json").read_text())["r"]
+    assert entry["to"] == ["a@b.com", "b@x.com"] and entry["cc"] == ["c@x.com"]
+
+
+@pytest.mark.parametrize("stored", ["a@b.com", "Alice <a@b.com>", "a@B.COM"])
+def test_a_legacy_comma_string_matches_a_new_list(tmp_path, stored):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": {
+        "message_id": "m", "timestamp": "2026-11-15T10:00:00+00:00", "to": stored,
+        "subject": "S", "cc": [], "bcc": []}}))
+    log = make_log(tmp_path)
+    assert log.check("r", ["a@b.com"], "S", cc=[], bcc=[]) == "m"
+    assert log.check("r", ["other@b.com"], "S") is None
+
+
+_THREAD_RECORD = {"message_id": "old-reply", "timestamp": "2026-11-15T10:00:00+00:00",
+                  "to": "18c2f3a4b5c6d7e8", "subject": "Re: Hello"}
+
+
+def test_a_legacy_reply_record_never_raises_and_counts_only_for_reply(tmp_path):
+    (tmp_path / "sent_log.json").write_text(json.dumps({"r": _THREAD_RECORD}))
+    log = make_log(tmp_path)
+    assert log.check("r", ["a@b.com"], "Re: Hello") is None
+    assert log.check("r", ["a@b.com"], "reply to msg-1", cc=["c@x.com"], reply=True) == "old-reply"
+    assert log.check("other", ["a@b.com"], "reply to msg-1", reply=True) is None
+    # Recording over it (a send that reused the id) does not raise either.
+    log.record("r", "new", ["a@b.com"], "S")
+    assert log.check("r", ["a@b.com"], "S") == "new"
+
+
+def test_a_reply_check_compares_a_new_record_as_usual(tmp_path):
+    log = make_log(tmp_path)
+    log.record("r", "m", ["a@b.com"], "reply to msg-1")
+    assert log.check("r", ["a@b.com"], "reply to msg-1", reply=True) == "m"
+    assert log.check("r", ["a@b.com"], "reply to msg-2", reply=True) is None
+    assert log.check("r", ["x@b.com"], "reply to msg-1", reply=True) is None
+
+
+@pytest.mark.parametrize("value", [["not an address"], "a@x.com; b@x.com", [""], ["a@x.com,"]])
+def test_a_value_that_is_not_an_address_list_never_raises(tmp_path, value):
+    log = make_log(tmp_path)
+    assert log.check("r", value, "S", cc=value, bcc=value) is None
+    log.record("r", "m", value, "S", cc=value)
+    assert log.check("r", value, "S", cc=value) == "m"
+
+
 # --- several server processes share one log ---
 # Real child processes (started fresh, sharing nothing but the data folder):
 # a file lock is per open file, and the defects are between processes.

@@ -74,17 +74,43 @@ def log_lock(path: str):
                     os.close(fd)
 
 
-def _address_set(name: str, value: str) -> list[str]:
-    """The addresses of an address list as a sorted, de-duplicated key: display
-    names dropped, domains lower-cased (local parts can be case-sensitive)."""
-    if not value:
-        return []
+def _address_set(value) -> list[str]:
+    """An address list as a sorted, de-duplicated key: display names dropped,
+    domains lower-cased (local parts can be case-sensitive).
+
+    `value` is a list of entries (0.17.0) or one comma-separated string (the
+    records of 0.15.0/0.16.0), so both spellings of the same recipients give
+    the same key. Never raises: an entry that does not read as addresses (a
+    0.16.0 reply record keeps its thread ID in `to`) stands for itself."""
     from gmail_client import _parse_address_list
+    entries = [value] if isinstance(value, str) else list(value or [])
     out = set()
-    for _, addr in _parse_address_list(name, value):
-        local, _, domain = addr.rpartition("@")
-        out.add(f"{local}@{domain.lower()}")
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        try:
+            pairs = _parse_address_list("address", entry)
+        except ValueError:
+            out.add(entry.strip())
+            continue
+        for _, addr in pairs:
+            local, _, domain = addr.rpartition("@")
+            out.add(f"{local}@{domain.lower()}")
     return sorted(out)
+
+
+def _is_reply_record(entry: dict) -> bool:
+    """A reply_to_thread record (0.15.0/0.16.0): `to` holds the thread ID,
+    a string that is not an address list."""
+    from gmail_client import _parse_address_list
+    to = entry.get("to")
+    if not isinstance(to, str):
+        return False
+    try:
+        _parse_address_list("to", to)
+    except ValueError:
+        return True
+    return False
 
 
 class SentLog:
@@ -119,35 +145,46 @@ class SentLog:
         # Never a write in place: a reader, or a crash, would meet half a file.
         _durable_write(Path(self._path), self._data)
 
-    def check(self, request_id: str, to: str, subject: str, cc: str = "", bcc: str = "") -> str | None:
-        """Return message_id if this exact (request_id, to, subject, cc and bcc
-        address sets) was already sent, else None. A changed cc or bcc is a new
-        send; an entry from before cc/bcc were recorded matches only none."""
-        key = (_address_set("cc", cc), _address_set("bcc", bcc))
+    def check(self, request_id: str, to, subject: str, cc=None, bcc=None, *,
+              reply: bool = False) -> str | None:
+        """Return message_id if this exact (request_id, subject, and to, cc and
+        bcc address sets) was already sent, else None. A changed recipient is
+        a new send; an entry from before cc/bcc were recorded matches only
+        none. With `reply`, a reply_to_thread record (0.15.0/0.16.0, which kept
+        the thread ID in `to`) with this request_id counts as sent whatever it
+        says: it cannot be compared, and a new reply needs a new request_id."""
+        key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
             entry = self._data.get(request_id)
-            if (entry and entry.get("to") == to and entry.get("subject") == subject
-                    and (entry.get("cc", []), entry.get("bcc", [])) == key):
+            if not entry:
+                return None
+            if reply and _is_reply_record(entry):
+                return entry["message_id"]
+            stored = (_address_set(entry.get("to")), _address_set(entry.get("cc")),
+                      _address_set(entry.get("bcc")))
+            if entry.get("subject") == subject and stored == key:
                 return entry["message_id"]
             return None
 
-    def record(self, request_id: str, message_id: str, to: str, subject: str,
-               cc: str = "", bcc: str = ""):
-        cc_set, bcc_set = _address_set("cc", cc), _address_set("bcc", bcc)
+    def record(self, request_id: str, message_id: str, to, subject: str,
+               cc=None, bcc=None):
+        to_set, cc_set, bcc_set = _address_set(to), _address_set(cc), _address_set(bcc)
         with log_lock(self._path):
             # The file is the record, not this process's copy: another server
             # process, or an erase, may have changed it since this one read it,
             # and writing a stale copy back would restore what was erased.
             self._data = self._load()
             existing = self._data.get(request_id)
-            if existing and (existing.get("to") != to or existing.get("subject") != subject
-                             or existing.get("cc", []) != cc_set or existing.get("bcc", []) != bcc_set):
+            if existing and (_address_set(existing.get("to")) != to_set
+                             or existing.get("subject") != subject
+                             or _address_set(existing.get("cc")) != cc_set
+                             or _address_set(existing.get("bcc")) != bcc_set):
                 print(f"WARNING: request_id '{request_id}' collision — proceeding with new send.", flush=True)
             self._data[request_id] = {
                 "message_id": message_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "to": to,
+                "to": to_set,
                 "subject": subject,
                 "cc": cc_set,
                 "bcc": bcc_set,

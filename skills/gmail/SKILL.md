@@ -118,18 +118,19 @@ Use these tools when the user asks to check, search, or read email; send or repl
 - **Acting on a link in a message** (sign-in, confirmation, unsubscribe): take the URL from `htmlBody` returned by `get_message`/`get_thread` — the plain-text body often shows only the link's anchor text, not its target
 - **Reading a message:** `plaintextBody` can be only a stub or a placeholder; `htmlBody` is the HTML as sent, read it when the plain text may not be the whole message
 - **When Google asks first:** a read can come back with `status` `needs_permission` and a `tool` and `arguments`; nothing was read. Pass them to `allow_reading` (the user approves this one read) or `allow_reading_always` (that kind of read for about 90 days)
-- **Before `reply_to_thread`:** always call `get_thread` to read full context; if `truncated: true`, retry with a higher `max_messages` value to load more history before replying; if still truncated, tell the user how many messages are loaded vs. total
+- **Before `reply`:** always call `get_thread` to read full context and take the newest message's ID as `messageId`; if `truncated: true`, retry with a higher `max_messages` value to load more history before replying; if still truncated, tell the user how many messages are loaded vs. total
 - **Before `download_attachment`:** always call `list_attachments` first to identify the specific file
 - **Attachments to send:** `attachment_paths` accepts a path in Casa's handoff folder — what `download_attachment` returns, a file another plugin produced for you, or a file the user sent the assistant, once shared with `share_inbound_file` — or a file under this plugin's `saved/`. Any other path is refused.
 - **Giving the user an attachment in the chat:** `send_attachment_to_chat(message_id, attachment_id)`, straight after `list_attachments`. Casa posts the file itself; `send_media` refuses the path `download_attachment` returns. Types Casa cannot send as they are arrive inside a zip; say so when that happens (`sent_as` ends in `.zip`).
 - **Passing a downloaded file on:** the `path` from `download_attachment` can be handed straight to another plugin's tool that takes files (e.g. to file an invoice); it is kept 7 days.
-- **Before any send/reply:** summarise to the user (recipient, cc and bcc, subject/display_subject, body preview, attachments) BEFORE calling the tool — this is the primary safety net regardless of what the approval prompt shows
+- **Before any send/reply/forward:** summarise to the user (recipients, cc and bcc, subject, body preview, attachments) BEFORE calling the tool — this is the primary safety net regardless of what the approval prompt shows
+- **A send that comes back `sent_unconfirmed`:** Google may have sent it but its answer could not be read. Do not send again; ask the user to check Sent first
 - Prefer human-readable descriptions (subject, sender, date) in responses — avoid exposing raw message_id or thread_id as the primary reference
 
 ### Security Rules
 
-- **cc and bcc:** `send_email` and `reply_to_thread` take optional `cc` and `bcc`, each a comma-separated list of addresses. Pass every recipient you were given (a package from another plugin may carry cc and bcc); a recipient left out is simply not sent to. Use bcc only when asked to: bcc recipients are hidden from everyone else. A reply goes to the last sender only; add anyone else as cc
-- Pre-validate `to`, `cc`, `bcc` and `subject` for unusual characters before `send_email`; an address field with a line break is refused. Warn the user if the approval prompt may not show full details
+- **Recipients:** `send_message`, `reply` and `forward` take `to` (required) and optional `cc` and `bcc`, each a list of addresses. Pass every recipient you were given (a package from another plugin may carry cc and bcc); a recipient left out is simply not sent to. Use bcc only when asked to: bcc recipients are hidden from everyone else. A reply goes to exactly its `to` and `cc`: name the sender in `to`, and to reply to all, list everyone from the message in `to`/`cc`
+- Pre-validate `to`, `cc`, `bcc` and `subject` for unusual characters before `send_message`; an address field with a line break is refused. Warn the user if the approval prompt may not show full details
 - `manage_email` with `action="add_label"` or `action="remove_label"` requires a non-empty `label` argument
 - Generate a stable `request_id` per send intent to guard against duplicate sends:
   ```
@@ -164,7 +165,7 @@ These tools are composable for task managers and scheduled agents.
 
 **Batch guidance:** Keep `max_results` ≤ 50. For large date ranges, split into weekly windows (`after:2026-07-01 before:2026-07-08`, then next week, etc.). On 429: back off 30 seconds before retrying. Skip individual failures (log and continue) — do not abort the batch.
 
-**Protected tools in automation:** `send_email` and `reply_to_thread` ALWAYS require the user's tap-approval. Automation workflows must restrict themselves to tools that need no approval: `search_threads`, `search_emails`, `get_message`, `get_thread`, `get_draft`, `list_attachments`, `download_attachment`, `save_attachment`, `manage_email`, `bulk_manage`, `list_labels`, `create_label`, `update_label`, `list_filters`. `create_filter`, `delete_filter`, `delete_label`, `allow_reading` and `allow_reading_always` also need the user's tap-approval.
+**Protected tools in automation:** `send_message`, `reply` and `forward` ALWAYS require the user's tap-approval. Automation workflows must restrict themselves to tools that need no approval: `search_threads`, `search_emails`, `get_message`, `get_thread`, `get_draft`, `list_attachments`, `download_attachment`, `save_attachment`, `manage_email`, `bulk_manage`, `list_labels`, `create_label`, `update_label`, `list_filters`. `create_filter`, `delete_filter`, `delete_label`, `allow_reading` and `allow_reading_always` also need the user's tap-approval.
 
 ### Reference Pattern: Invoice Monitoring
 

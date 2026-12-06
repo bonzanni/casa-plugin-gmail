@@ -73,120 +73,104 @@ def _setup_authenticated(monkeypatch):
     monkeypatch.setattr(server, "_authenticated", True)
 
 
-def test_send_email_passes_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent1"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.send_email(to="to@b.com", subject="Hi", body="body", from_address="alias@workspace.example.com")
-    mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Hi", "body", [], from_address="alias@workspace.example.com", cc="", bcc=""
-    )
-
-
-def test_send_email_passes_empty_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent2"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.send_email(to="to@b.com", subject="Hi", body="body")
-    mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Hi", "body", [], from_address="", cc="", bcc=""
-    )
-
-
-def test_reply_to_thread_passes_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.reply_to_thread.return_value = "reply1"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.reply_to_thread(
-        thread_id="thr1",
-        display_subject="Re: Hello",
-        body="body",
-        from_address="alias@workspace.example.com",
-    )
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="alias@workspace.example.com", cc="", bcc=""
-    )
-
-
-def test_reply_to_thread_passes_empty_from_address_to_client(monkeypatch):
-    import server
-    mock_client = MagicMock()
-    mock_client.reply_to_thread.return_value = "reply2"
-    mock_log = MagicMock()
-    mock_log.check.return_value = None
-
-    monkeypatch.setattr(server, "_client", mock_client)
-    monkeypatch.setattr(server, "_log", mock_log)
-    _setup_authenticated(monkeypatch)
-
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="body")
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="", cc="", bcc=""
-    )
-
-
 def _send_mocks(monkeypatch):
+    """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
     mock_client.send_email.return_value = "sent-cc"
-    mock_client.reply_to_thread.return_value = "reply-cc"
+    mock_client.reply_to_message.return_value = "reply-cc"
     mock_log = MagicMock()
     mock_log.check.return_value = None
+    google = MagicMock()
+
+    async def google_call(tool, arguments, **kwargs):
+        google(tool, arguments, **kwargs)
+        return {"id": f"google-{tool}", "threadId": "thr-1"}
+
     monkeypatch.setattr(server, "_client", mock_client)
     monkeypatch.setattr(server, "_log", mock_log)
+    monkeypatch.setattr(server, "_google", MagicMock(call=google_call))
     _setup_authenticated(monkeypatch)
-    return mock_client, mock_log
+    return mock_client, mock_log, google
 
 
-def test_send_email_passes_cc_bcc_to_client(monkeypatch):
+def _run(coro):
+    import asyncio
+    return json.loads(asyncio.run(coro))
+
+
+def test_send_message_passes_from_address_to_client(monkeypatch):
     import server
-    mock_client, mock_log = _send_mocks(monkeypatch)
-    server.send_email(to="to@b.com", subject="Invoice 7", body="body", request_id="rid-1",
-                      cc="acct@b.com, boss@b.com", bcc="archive@b.com")
+    mock_client, _, google = _send_mocks(monkeypatch)
+    _run(server.send_message(to=["to@b.com"], subject="Hi", body="body",
+                             from_address="alias@workspace.example.com"))
     mock_client.send_email.assert_called_once_with(
-        "to@b.com", "Invoice 7", "body", [], from_address="",
-        cc="acct@b.com, boss@b.com", bcc="archive@b.com",
+        ["to@b.com"], "Hi", "body", [], from_address="alias@workspace.example.com", cc=[], bcc=[]
+    )
+    google.assert_not_called()
+
+
+def test_send_message_without_from_address_goes_to_google(monkeypatch):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch)
+    out = _run(server.send_message(to=["to@b.com"], subject="Hi", body="body"))
+    assert out == {"message_id": "google-send_message", "already_sent": False}
+    google.assert_called_once_with(
+        "send_message", {"to": ["to@b.com"], "subject": "Hi", "body": "body"}, confirm="once")
+    mock_client.send_email.assert_not_called()
+
+
+def test_reply_passes_from_address_to_client(monkeypatch):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body",
+                      from_address="alias@workspace.example.com"))
+    mock_client.reply_to_message.assert_called_once_with(
+        "msg1", ["a@b.com"], "body", [], from_address="alias@workspace.example.com", cc=[], bcc=[]
+    )
+    google.assert_not_called()
+
+
+def test_reply_without_from_address_goes_to_google(monkeypatch):
+    import server
+    mock_client, _, google = _send_mocks(monkeypatch)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body"))
+    google.assert_called_once_with(
+        "reply", {"messageId": "msg1", "to": ["a@b.com"], "body": "body"}, confirm="once")
+    mock_client.reply_to_message.assert_not_called()
+
+
+def test_send_message_passes_cc_bcc_to_client(monkeypatch):
+    import server
+    mock_client, mock_log, _ = _send_mocks(monkeypatch)
+    _run(server.send_message(to=["to@b.com"], subject="Invoice 7", body="body", request_id="rid-1",
+                             cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
+                             from_address="alias@b.com"))
+    mock_client.send_email.assert_called_once_with(
+        ["to@b.com"], "Invoice 7", "body", [], from_address="alias@b.com",
+        cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
     )
     # A changed cc or bcc is a new send, so both are part of the dedupe key.
-    mock_log.check.assert_called_once_with("rid-1", "to@b.com", "Invoice 7",
-                                           cc="acct@b.com, boss@b.com", bcc="archive@b.com")
-    mock_log.record.assert_called_once_with("rid-1", "sent-cc", "to@b.com", "Invoice 7",
-                                            cc="acct@b.com, boss@b.com", bcc="archive@b.com")
+    mock_log.check.assert_called_once_with("rid-1", ["to@b.com"], "Invoice 7",
+                                           cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"],
+                                           reply=False)
+    mock_log.record.assert_called_once_with("rid-1", "sent-cc", ["to@b.com"], "Invoice 7",
+                                            cc=["acct@b.com", "boss@b.com"], bcc=["archive@b.com"])
 
 
-def test_reply_to_thread_passes_cc_bcc_to_client(monkeypatch):
+def test_reply_passes_cc_bcc_to_client(monkeypatch):
     import server
-    mock_client, mock_log = _send_mocks(monkeypatch)
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="body", request_id="rid-2",
-                           cc="acct@b.com", bcc="archive@b.com")
-    mock_client.reply_to_thread.assert_called_once_with(
-        "thr1", "body", [], from_address="", cc="acct@b.com", bcc="archive@b.com",
+    mock_client, mock_log, _ = _send_mocks(monkeypatch)
+    _run(server.reply(messageId="msg1", to=["a@b.com"], body="body", request_id="rid-2",
+                      cc=["acct@b.com"], bcc=["archive@b.com"], from_address="alias@b.com"))
+    mock_client.reply_to_message.assert_called_once_with(
+        "msg1", ["a@b.com"], "body", [], from_address="alias@b.com", cc=["acct@b.com"],
+        bcc=["archive@b.com"],
     )
-    mock_log.check.assert_called_once_with("rid-2", "thr1", "Re: Hello",
-                                           cc="acct@b.com", bcc="archive@b.com")
-    mock_log.record.assert_called_once_with("rid-2", "reply-cc", "thr1", "Re: Hello",
-                                            cc="acct@b.com", bcc="archive@b.com")
+    mock_log.check.assert_called_once_with("rid-2", ["a@b.com"], "reply to msg1",
+                                           cc=["acct@b.com"], bcc=["archive@b.com"], reply=True)
+    mock_log.record.assert_called_once_with("rid-2", "reply-cc", ["a@b.com"], "reply to msg1",
+                                            cc=["acct@b.com"], bcc=["archive@b.com"])
 
 
 def test_unauthenticated_tools_raise(monkeypatch):
@@ -401,7 +385,7 @@ def test_manifest_provides_every_served_tool_fully_qualified():
     for tool in _registered_tool_names():
         expected |= _qualified(tool)
     assert set(declared) == expected
-    assert len(declared) == 42
+    assert len(declared) == 43
 
 
 def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
@@ -411,7 +395,7 @@ def test_manifest_read_profile_is_exactly_the_tools_that_only_read():
     assert set(_READ_TOOLS) <= served
     # Everything else sends, changes, saves or erases mail, or signs in.
     assert served - set(_READ_TOOLS) == {
-        "send_email", "reply_to_thread", "save_attachment",
+        "send_message", "reply", "forward", "save_attachment",
         "erase_gmail", "erase_gmail_data", "setup_gmail", "gmail_auth_collect",
         "create_label", "update_label", "delete_label", "bulk_manage", "create_filter",
         "delete_filter", "label_message", "unlabel_message", "update_message_labels",
@@ -590,7 +574,7 @@ def test_the_setup_tool_is_not_protected():
     operator's Erase tap at uninstall can run them (Casa >= 0.329.0)."""
     names = [t["name"] for t in _manifest()["casa"]["protectedTools"]]
     assert "setup_gmail" not in names
-    assert names == ["send_email", "reply_to_thread", "erase_gmail", "erase_gmail_data",
+    assert names == ["send_message", "reply", "forward", "erase_gmail", "erase_gmail_data",
                      "create_filter", "delete_filter", "delete_label", "allow_reading",
                      "allow_reading_always"]
 
@@ -1530,23 +1514,30 @@ def test_download_refuses_over_25_mb_even_with_the_limit_disabled(monkeypatch, t
     mc.get_attachment_data.assert_not_called()
 
 
-def test_send_email_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
+def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
+    import asyncio
     import casa_handoff
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
     mc.send_email.return_value = "sent"
     monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None)))
+    google = MagicMock()
+    monkeypatch.setattr(server, "_google", google)
     zip_path = casa_handoff.publish("accounting", "q3.zip", data=b"PK")["path"]
-    server.send_email(to="a@b.c", subject="s", body="b", attachment_paths=[zip_path])
+    asyncio.run(server.send_message(to=["a@b.cc"], subject="s", body="b",
+                                    attachment_paths=[zip_path], from_address="me@b.cc"))
     assert mc.send_email.call_args.args[3] == [("q3.zip", b"PK")]
 
     token = tmp_path / "data" / "gmail_token.json"
     token.write_bytes(b"secret")
     mc.send_email.reset_mock()
-    with pytest.raises(ValueError):
-        server.send_email(to="a@b.c", subject="s", body="b",
-                          attachment_paths=[zip_path, str(token)])
+    for from_address in ("me@b.cc", ""):       # neither backend sends
+        with pytest.raises(ValueError):
+            asyncio.run(server.send_message(to=["a@b.cc"], subject="s", body="b",
+                                            attachment_paths=[zip_path, str(token)],
+                                            from_address=from_address))
     mc.send_email.assert_not_called()
+    google.call.assert_not_called()
 
 
 # ── String arguments reach the tools verbatim through the SDK (#9) ─────────
@@ -1677,32 +1668,36 @@ def test_new_protected_summaries_are_the_designed_sentences():
     assert summaries["allow_reading_always"] == (
         "Let the assistant read mail from outside senders with {tool} for about 90 "
         "days (Google keeps this permission; it is not shown in Casa)")
+    assert summaries["send_message"] == "Send an email: {subject}"
+    assert summaries["reply"] == "Reply to an email"
+    assert summaries["forward"] == "Forward an email"
 
 
-# ── v0.14.0: cc and bcc on send_email and reply_to_thread ──────────────────
+# ── cc and bcc on send_message, reply and forward ─────────────────────────
 # cc and bcc are optional, so they cannot be summary placeholders (see above:
 # an absent one sends the operator the raw-arguments card for every plain
-# send). The sentence names them in words instead; Casa's approval card lists
-# every argument the call carries, a bcc included.
+# send), and since 0.17.0 the recipients are lists, which Casa does not
+# interpolate. The summaries name only scalars; Casa's approval card lists
+# every argument the call carries, every recipient and a bcc included.
 
-def test_protected_summary_mentions_cc_bcc():
-    summaries = {e["name"]: e.get("summary") for e in _manifest()["casa"]["protectedTools"]}
-    assert summaries["send_email"] == "Send email to {to} (and to any cc or bcc listed): {subject}"
-    assert summaries["reply_to_thread"] == "Reply to: {display_subject} (and to any cc or bcc listed)"
-
-
-def test_send_and_reply_take_optional_cc_and_bcc():
+def test_send_reply_and_forward_take_optional_cc_and_bcc():
     import server
-    for name in ("send_email", "reply_to_thread"):
+    for name in ("send_message", "reply", "forward"):
         params = inspect.signature(getattr(server, name)).parameters
         for field in ("cc", "bcc"):
-            assert params[field].default == "", (name, field)
+            assert params[field].default is None, (name, field)
+        assert params["to"].default is inspect.Parameter.empty, name
 
 
 
 # --- post-cap fix: a changed cc or bcc is a new send, not a duplicate ---
-# Real SentLog on disk, real GmailClient over a stub Gmail service: the
-# Gmail send call count and the captured MIME are the evidence.
+# Real SentLog on disk, real GmailClient over a stub Gmail service (the
+# from_address path, which sends by REST): the Gmail send call count and the
+# captured MIME are the evidence. The same rules over Google are in
+# test_server_google_send.py.
+
+ALIAS = "alias@b.com"
+
 
 def _real_send_stack(monkeypatch, tmp_path):
     import server
@@ -1714,15 +1709,29 @@ def _real_send_stack(monkeypatch, tmp_path):
     client._service = service
     send = service.users.return_value.messages.return_value.send
     send.return_value.execute.side_effect = lambda: {"id": f"m{send.call_count}"}
-    service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
-        "messages": [{"id": "x", "threadId": "thr1", "payload": {"headers": [
+    service.users.return_value.messages.return_value.get.return_value.execute.return_value = {
+        "id": "x", "threadId": "thr1", "payload": {"headers": [
             {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
-            {"name": "Message-ID", "value": "<orig@mail>"}]}}]}
+            {"name": "Message-ID", "value": "<orig@mail>"}]}}
     log_path = tmp_path / "sent_log.json"
     monkeypatch.setattr(server, "_client", client)
     monkeypatch.setattr(server, "_log", SentLog(str(log_path)))
+    monkeypatch.setattr(server, "_google", MagicMock())   # never reached by from_address
     _setup_authenticated(monkeypatch)
     return server, send, log_path
+
+
+def _send(server, **kwargs):
+    import asyncio
+    return json.loads(asyncio.run(server.send_message(
+        **{"to": ["to@b.com"], "subject": "S", "body": "b", "from_address": ALIAS} | kwargs)))
+
+
+def _reply(server, **kwargs):
+    import asyncio
+    return json.loads(asyncio.run(server.reply(
+        **{"messageId": "x", "to": ["alice@example.org"], "body": "b", "from_address": ALIAS}
+        | kwargs)))
 
 
 def _cc_of_last_send(send):
@@ -1735,40 +1744,36 @@ def _cc_of_last_send(send):
 
 def test_same_request_id_and_same_recipients_is_already_sent(monkeypatch, tmp_path):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    first = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                         cc="a@x.com, Bob <b@x.com>", bcc="h@x.com"))
+    first = _send(server, request_id="r1", cc=["a@x.com", "Bob <b@x.com>"], bcc=["h@x.com"])
     assert first["already_sent"] is False and send.call_count == 1
     # same address set: other order, other display name, domain case
-    again = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                         cc="b@X.COM, a@x.com", bcc="Hidden <h@x.com>"))
+    again = _send(server, request_id="r1", cc=["b@X.COM", "a@x.com"], bcc=["Hidden <h@x.com>"])
     assert again == {"message_id": first["message_id"], "already_sent": True}
     assert send.call_count == 1
 
 
-@pytest.mark.parametrize("field,value", [("cc", "a@x.com, new@x.com"), ("bcc", "new@x.com"),
-                                         ("cc", "A@x.com")])
+@pytest.mark.parametrize("field,value", [("cc", ["a@x.com", "new@x.com"]), ("bcc", ["new@x.com"]),
+                                         ("cc", ["A@x.com"])])
 def test_same_request_id_with_a_changed_cc_or_bcc_sends_and_records_it(monkeypatch, tmp_path, field, value):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", cc="a@x.com")
+    _send(server, request_id="r1", cc=["a@x.com"])
     assert send.call_count == 1
-    args = {"cc": "a@x.com", "bcc": ""} | {field: value}
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", **args))
+    args = {"cc": ["a@x.com"], "bcc": []} | {field: value}
+    out = _send(server, request_id="r1", **args)
     assert out["already_sent"] is False and send.call_count == 2
     if field == "cc":
-        assert _cc_of_last_send(send) == sorted(v.strip() for v in value.split(","))
+        assert _cc_of_last_send(send) == sorted(value)
     # the new set is now the recorded one
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1", **args))
+    out = _send(server, request_id="r1", **args)
     assert out["already_sent"] is True and send.call_count == 2
 
 
 def test_reply_with_the_same_request_id_and_an_added_cc_sends(monkeypatch, tmp_path):
     server, send, _ = _real_send_stack(monkeypatch, tmp_path)
-    server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b", request_id="r2")
-    out = json.loads(server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b",
-                                            request_id="r2"))
+    _reply(server, request_id="r2")
+    out = _reply(server, request_id="r2")
     assert out["already_sent"] is True and send.call_count == 1
-    out = json.loads(server.reply_to_thread(thread_id="thr1", display_subject="Re: Hello", body="b",
-                                            request_id="r2", cc="acct@b.com"))
+    out = _reply(server, request_id="r2", cc=["acct@b.com"])
     assert out["already_sent"] is False and send.call_count == 2
     assert _cc_of_last_send(send) == ["acct@b.com"]
 
@@ -1781,7 +1786,7 @@ def _legacy_entry(log_path, to="to@b.com", subject="S"):
 def test_a_legacy_entry_matches_a_call_with_no_cc_or_bcc(monkeypatch, tmp_path):
     server, send, log_path = _real_send_stack(monkeypatch, tmp_path)
     _legacy_entry(log_path)
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1"))
+    out = _send(server, request_id="r1")
     assert out == {"message_id": "old", "already_sent": True}
     assert send.call_count == 0
 
@@ -1790,8 +1795,7 @@ def test_a_legacy_entry_matches_a_call_with_no_cc_or_bcc(monkeypatch, tmp_path):
 def test_a_legacy_entry_does_not_match_a_call_with_cc_or_bcc(monkeypatch, tmp_path, field):
     server, send, log_path = _real_send_stack(monkeypatch, tmp_path)
     _legacy_entry(log_path)
-    out = json.loads(server.send_email(to="to@b.com", subject="S", body="b", request_id="r1",
-                                       **{field: "acct@b.com"}))
+    out = _send(server, request_id="r1", **{field: ["acct@b.com"]})
     assert out["already_sent"] is False and send.call_count == 1
     assert json.loads(log_path.read_text())["r1"][field] == ["acct@b.com"]
 
