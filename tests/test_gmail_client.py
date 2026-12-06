@@ -1141,6 +1141,17 @@ def test_criteria_to_query_refuses_a_double_quote(criteria):
         criteria_to_query(criteria)
 
 
+def test_criteria_to_query_keeps_a_zero_size_bound():
+    """Final review A4: size 0 is a bound, not an absent one."""
+    from gmail_client import criteria_to_query as q
+    assert q({"from": "a@example.org", "size": 0, "sizeComparison": "LARGER"}) == (
+        "from:(a@example.org) larger:0")
+    with pytest.raises(ValueError, match="smaller than 0"):
+        q({"from": "a@example.org", "size": 0, "sizeComparison": "SMALLER"})
+    with pytest.raises(ValueError, match="cannot be searched"):
+        q({"from": "a@example.org", "size": -1, "sizeComparison": "LARGER"})
+
+
 _STORED = {"id": "F5", "criteria": {"from": "news@x.com"},
            "action": {"addLabelIds": ["Label_1"], "removeLabelIds": ["INBOX"]}}
 

@@ -13,7 +13,7 @@ say the reply goes to exactly those recipients.
 """
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BeforeValidator, ConfigDict, Field, with_config
 from typing_extensions import Required, TypedDict
 
 
@@ -26,8 +26,9 @@ class Attachment(TypedDict, total=False):
 
 
 # create_filter's criteria and action, as Google defines them. FilterCriteria
-# is built with the functional form because `from` is a Python keyword.
-FilterCriteria = TypedDict("FilterCriteria", {
+# is built with the functional form because `from` is a Python keyword. A key
+# Google does not define is refused, never dropped (see CriteriaArgument).
+FilterCriteria = with_config(ConfigDict(extra="forbid"))(TypedDict("FilterCriteria", {
     'from': Annotated[str, Field(description='Optional. The sender\'s display name or email address. Combining a display name with a bracketed email address (the RFC 5322 "Name" plus angle-bracketed address format) is NOT supported by this tool.')],
     'to': Annotated[str, Field(description='Optional. The recipient\'s display name or email address. Combining a display name with a bracketed email address (the RFC 5322 "Name" plus angle-bracketed address format) is NOT supported by this tool.')],
     'subject': Annotated[str, Field(description="Optional. Case-insensitive phrase found in the message's subject.")],
@@ -37,15 +38,47 @@ FilterCriteria = TypedDict("FilterCriteria", {
     'hasAttachment': Annotated[bool, Field(description='Optional. Whether the message has any attachment.')],
     'size': Annotated[int, Field(description='Optional. The size of the entire RFC822 message in bytes. Must be specified together with `sizeComparison`.')],
     'sizeComparison': Annotated[Literal["SIZE_COMPARISON_UNSPECIFIED", "SMALLER", "LARGER"], Field(description='Optional. How the message size in bytes should be in relation to the `size` field. Must be specified together with `size`.')],
-}, total=False)
+}, total=False))
 FilterCriteria.__doc__ = 'Matching criteria for the filter.'
 
 
+@with_config(ConfigDict(extra="forbid"))
 class FilterAction(TypedDict, total=False):
     """A set of actions to perform on a message."""
     addLabelIds: Annotated[list[str], Field(description="List of label IDs to add to the message (e.g. user label IDs or system labels such as 'STARRED'). Use label IDs, not label names. A filter can add at most one user label and one CATEGORY_* label; use separate filters for more labels.")]
     removeLabelIds: Annotated[list[str], Field(description="List of labels to remove from the message (e.g. 'INBOX' to auto-archive / skip the inbox).")]
 
+
+# Keys of the Gmail API's filters (list_filters shows them) that Google's
+# create_filter does not take, and what to do instead.
+_GMAIL_API_KEYS = {
+    "negatedQuery": "put the words to leave out in doesNotContainWords, or as -word in query",
+    "excludeChats": "Google's filters have no such criterion; leave it out",
+    "forward": "a filter here cannot forward mail",
+}
+
+
+def _only_googles_keys(shape, argument: str):
+    """Refuse a key `shape` does not define, before anything reaches Google:
+    left out silently, a filter (and its backfill of mail already there)
+    would match more than was asked."""
+    known = shape.__required_keys__ | shape.__optional_keys__
+
+    def check(value):
+        if isinstance(value, dict):
+            for key in sorted(set(value) - known):
+                hint = _GMAIL_API_KEYS.get(key, "it is not one of Google's")
+                raise ValueError(
+                    f"{argument} cannot take {key!r}: {hint}. {argument} takes "
+                    f"{', '.join(sorted(known))}. Nothing was created.")
+        return value
+    return check
+
+
+CriteriaArgument = Annotated[FilterCriteria,
+                             BeforeValidator(_only_googles_keys(FilterCriteria, "criteria"))]
+ActionArgument = Annotated[FilterAction,
+                           BeforeValidator(_only_googles_keys(FilterAction, "action"))]
 
 # tool -> argument -> Google's description
 ARGUMENTS: dict[str, dict[str, str]] = {

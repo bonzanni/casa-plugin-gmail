@@ -369,8 +369,15 @@ def criteria_to_query(criteria: dict) -> str:
               for entry in criteria.get("doesNotContainWords") or [] for w in str(entry).split()]
     comparison = {"LARGER": "larger", "SMALLER": "smaller"}.get(
         str(criteria.get("sizeComparison") or "").upper())
-    if comparison and criteria.get("size"):
-        parts.append(f"{comparison}:{int(criteria['size'])}")
+    if comparison and criteria.get("size") is not None:
+        size = int(criteria["size"])
+        if size < 0:
+            raise ValueError(f"A size of {size} bytes cannot be searched for, so mail "
+                             "already there was left unchanged.")
+        if comparison == "smaller" and size == 0:
+            raise ValueError("No message is smaller than 0 bytes, so no mail already "
+                             "there matches the filter; none was changed.")
+        parts.append(f"{comparison}:{size}")
     return " ".join(parts)
 
 

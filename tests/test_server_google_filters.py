@@ -274,6 +274,42 @@ def test_double_quote_refuses_backfill_but_keeps_the_filter(served, google):
     served._client.apply_to_matching.assert_not_called()
 
 
+def test_smaller_than_zero_backfills_nothing(served, google):
+    """Final review A4: the filter gets all three criteria; the backfill does
+    not drop the size bound and archive the sender's whole inbox."""
+    criteria = {"from": "billing@example.org", "sizeComparison": "SMALLER", "size": 0}
+    out = call("create_filter", {"criteria": criteria,
+                                 "action": {"removeLabelIds": ["INBOX"]},
+                                 "apply_to_existing": True})
+    assert out["created"] is True
+    assert _rounds(google, "create_filter")[-1]["criteria"] == criteria
+    assert out["applied_to_existing"]["processed"] == 0
+    assert "smaller than 0" in out["applied_to_existing"]["error"]
+    served._client.apply_to_matching.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments, key, hint", [
+    ({"criteria": {"from": "billing@example.org", "negatedQuery": "payroll"},
+      "action": {"removeLabelIds": ["INBOX"]}}, "negatedQuery", "doesNotContainWords"),
+    ({"criteria": {"from": "billing@example.org", "excludeChats": True},
+      "action": {"removeLabelIds": ["INBOX"]}}, "excludeChats", "leave it out"),
+    ({"criteria": {"from": "billing@example.org"},
+      "action": {"removeLabelIds": ["INBOX"], "forward": "x@example.org"}}, "forward",
+     "cannot forward"),
+    ({"criteria": {"from": "billing@example.org", "From": "x@example.org"},
+      "action": {"removeLabelIds": ["INBOX"]}}, "From", "not one of Google's"),
+])
+def test_a_key_google_does_not_take_is_refused_before_google(served, google, arguments,
+                                                            key, hint):
+    """Final review A2: list_filters shows the Gmail API's keys; passed on,
+    Google's server dropped them and the filter (and its backfill) matched
+    more than was asked."""
+    text = call_error("create_filter", {**arguments, "apply_to_existing": True})
+    assert repr(key) in text and hint in text and "Nothing was created" in text
+    assert google.calls() == []
+    served._client.apply_to_matching.assert_not_called()
+
+
 @pytest.mark.parametrize("arguments", [
     # was: test_create_filter_refuses_trash_label / _refuses_label_resolving_to_trash
     {"criteria": {"from": "x@example.org"}, "action": {"addLabelIds": ["TRASH"]}},
@@ -307,6 +343,11 @@ def test_create_filter_arguments_carry_googles_shape():
         ref = prop.get("$ref") or next(a["$ref"] for a in prop.get("allOf", []))
         return schema["$defs"][ref.rsplit("/", 1)[1]]["properties"]
     criteria, action = shape(properties["criteria"]), shape(properties["action"])
+    # Final review A2: a key Google does not define is refused, and the
+    # served schema says so.
+    for prop in ("criteria", "action"):
+        ref = properties[prop].get("$ref") or next(a["$ref"] for a in properties[prop]["allOf"])
+        assert schema["$defs"][ref.rsplit("/", 1)[1]]["additionalProperties"] is False
     assert set(criteria) == {"from", "to", "subject", "query", "containWords",
                              "doesNotContainWords", "hasAttachment", "size",
                              "sizeComparison"}

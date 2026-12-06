@@ -28,7 +28,8 @@ from auth_flow import collect_pass as _flow_collect
 from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
 from casa_callback import CallbackUnavailable, CasaCallback
-from google_args import ARGUMENTS as GOOGLE_ARGUMENTS, Attachment, FilterAction, FilterCriteria
+from google_args import (ARGUMENTS as GOOGLE_ARGUMENTS, ActionArgument, Attachment,
+                         CriteriaArgument)
 from google_mcp import (ConfirmationRequired, GoogleMcp, GoogleSentUnconfirmed,
                         GoogleToolError)
 import casa_broker
@@ -1120,7 +1121,7 @@ def _backfill(criteria: dict, add_ids: list[str], remove_ids: list[str],
 
 @_tool
 @_google_described
-async def create_filter(criteria: FilterCriteria, action: FilterAction,
+async def create_filter(criteria: CriteriaArgument, action: ActionArgument,
                         apply_to_existing: bool = False, label_name: str = "") -> str:
     """Creates a new email filter in the user's Gmail account: an `action` for all future mail matching `criteria`. All criteria that are set are combined with AND. Prefer the dedicated criteria fields; use `containWords` for plain keywords that are OR-matched, and `query` (Gmail search box syntax) only for what the other fields cannot express, such as `from:(a@example.com OR b@example.com)`, `-from:`, `list:`, `category:` or exact phrases; `query` cannot be combined with `containWords` or `doesNotContainWords`. Actions: label or star with `action.addLabelIds` (label IDs from list_labels, not names; system labels such as STARRED; at most one user label and one CATEGORY_* label), skip the inbox with 'INBOX' in `action.removeLabelIds`, mark read with 'UNREAD' there. It cannot trash or mark as spam. label_name: a user label by name, created if missing, which the filter adds. Before calling, check list_filters, then run search_emails with the same conditions (count_only for the number) and tell the user how much it matches and from whom. apply_to_existing=true also applies the action to matching mail already there (up to 5000; more_remaining says if more is left; run bulk_manage to continue). An identical filter is not created twice: created=false, and list_filters gives its id. Protected: requires the user's tap-approval."""
     add_ids = list(action.get("addLabelIds") or [])
