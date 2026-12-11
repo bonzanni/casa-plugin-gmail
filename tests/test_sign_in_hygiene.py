@@ -698,3 +698,16 @@ def test_setup_claims_nothing_is_in_place_after_an_erase_during_a_failed_refresh
     assert server._cb.metas == {}, "minted a link"
     assert "in place" not in out["instructions"] and "nothing has changed" not in out["instructions"]
     assert out["status"] == "unavailable" and "changed while" in out["instructions"], out
+
+
+@pytest.mark.parametrize("error", [RefreshTerminal("invalid_grant: revoked"),
+                                   auth_mod.RefreshRetryable("connection reset")],
+                         ids=["revoked", "unreachable"])
+def test_setup_brings_nothing_into_service_when_its_check_fails(
+        tmp_path, monkeypatch, revokes, error):
+    def fails(g, d, cb):
+        raise error
+    server, a, d, activations = _setup_after_a_busy_start(monkeypatch, tmp_path, fails)
+    out = json.loads(server.setup_gmail())
+    assert out["status"] in ("reauthorization_needed", "link_not_handed_over", "retry_later"), out
+    assert activations == [] and server._authenticated is False
