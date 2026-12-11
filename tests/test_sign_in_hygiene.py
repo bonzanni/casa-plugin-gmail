@@ -715,16 +715,21 @@ def test_setup_brings_nothing_into_service_when_its_check_fails(
 
 # ── Round 5 ───────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("adopted_first", [True, False],
+                         ids=["adopted-before-setup", "adoption-skipped"])
 def test_setup_puts_the_stored_grant_into_service_when_another_shares_its_generation(
-        tmp_path, monkeypatch, revokes):
+        tmp_path, monkeypatch, revokes, adopted_first):
     """Two grants promoted with the same generation (links minted at the same
     instant); the one in service is rejected, the stored one is live. Setup
-    must bring the stored one into service, and the next call must use it."""
+    must bring the stored one into service, and the next call must use it,
+    also when the call's own adoption did not run (its lock was busy)."""
     g, d = _Google(), tmp_path / "data"
     _stored(d, g.issue("rt-op", OP), OP)
     a = _wire(monkeypatch, OP, g, d)
     server = _server_for(monkeypatch, a)
     assert a.load_active() is True and a.credentials.refresh_token == "rt-op"
+    if not adopted_first:
+        monkeypatch.setattr(server, "_replaced_elsewhere", lambda: False)
     _stored(d, g.issue("rt-twin", OP), OP)                # same generation, 1.0
     g.dead.add("rt-op")
     out = json.loads(server.setup_gmail())
