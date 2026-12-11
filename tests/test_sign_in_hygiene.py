@@ -403,3 +403,135 @@ def test_a_link_without_an_address_is_collected_by_any_process(tmp_path, monkeyp
     cb.redirect(h, "c1")
     g.codes["c1"] = ("rt-op", OP)
     assert auth_flow.collect_pass(a, cb)["promoted"] is True
+
+
+# ── Round 1: pins for the bindings above ──────────────────────────────────
+
+def test_a_stage_from_a_real_exchange_stays_with_the_address_it_was_made_for(
+        tmp_path, monkeypatch):
+    """Jo's process exchanges jo's link, but Google's profile lookup fails
+    once, so the stage waits. The operator's process must not look it up
+    (or settle it); jo's process then finishes its own sign-in."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a_op = _wire(monkeypatch, OP, g, d)
+    a_jo = _wire(monkeypatch, JO, g, d)
+    op_lookups, jo_fails = [], [True]
+    a_op.refresh_and_verify = lambda token: op_lookups.append(token) or g.verify(token)
+
+    def jo_verify(token):
+        if jo_fails and jo_fails.pop():
+            raise auth_mod.RefreshRetryable("503")
+        return g.verify(token)
+    a_jo.refresh_and_verify = jo_verify
+    cb = _Casa()
+    auth_flow.start(a_jo, cb)
+    cb.redirect(cb.last, "c1")
+    g.codes["c1"] = ("rt-jo", JO)
+    monkeypatch.setenv("GMAIL_USER_EMAIL", JO)
+    assert auth_flow.collect_pass(a_jo, cb)["status"] == "retry_later"
+    assert a_jo.store.load_staged().refresh_token == "rt-jo"
+    monkeypatch.setenv("GMAIL_USER_EMAIL", OP)
+    auth_flow.collect_pass(a_op, cb)
+    assert op_lookups == [] and a_op.store.load_staged().refresh_token == "rt-jo"
+    monkeypatch.setenv("GMAIL_USER_EMAIL", JO)
+    assert auth_flow.collect_pass(a_jo, cb)["promoted"] is True
+    assert a_jo.store.load_active().refresh_token == "rt-jo"
+    assert g.exchanges == 1
+
+
+def _setup_after_a_busy_start(monkeypatch, tmp_path, probe=None):
+    """A process whose recovery met a Google 503 (token kept), so setup_gmail
+    probes the stored sign-in and brings it into service itself. Returns the
+    server, the process's auth, its Casa and the activations it made."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a, cb = _wire(monkeypatch, OP, g, d), _Casa()
+    server = _server_for(monkeypatch, a, cb)
+    refresh, busy = a._refresh, [True]
+
+    def refresh_once_busy(token, scopes):
+        if busy and busy.pop():
+            raise auth_mod.RefreshRetryable("503")
+        return refresh(token, scopes)
+    a._refresh = refresh_once_busy
+    if probe is not None:
+        a.probe_refresh = lambda token, scopes=(): probe(g, d, cb)
+    activations, real_activate = [], a.activate
+
+    def activate(cred, *args, **kwargs):
+        activations.append(cred.refresh_token)
+        return real_activate(cred, *args, **kwargs)
+    a.activate = activate
+    return server, a, d, activations
+
+
+def test_setup_activates_nothing_when_the_sign_in_changes_while_it_probes(tmp_path, monkeypatch):
+    def erase_and_sign_in_elsewhere(g, d, cb):
+        erasure.erase(TokenStore(str(d)), keep_sign_in=False)
+        _sign_in_elsewhere(monkeypatch, g, d, cb, "rt-new")
+    server, a, d, activations = _setup_after_a_busy_start(
+        monkeypatch, tmp_path, erase_and_sign_in_elsewhere)
+    out = json.loads(server.setup_gmail())
+    assert out["status"] == "unavailable", out
+    assert activations == []
+
+
+def test_setup_activates_the_sign_in_under_the_collect_lock(tmp_path, monkeypatch):
+    server, a, d, activations = _setup_after_a_busy_start(monkeypatch, tmp_path)
+    real_activate, other_could_lock = a.activate, []
+
+    def activate(cred, *args, **kwargs):
+        with auth_flow.collect_lock(d) as held:      # another process trying now
+            other_could_lock.append(held)
+        return real_activate(cred, *args, **kwargs)
+    a.activate = activate
+    out = json.loads(server.setup_gmail())
+    assert out["status"] == "already_connected", out
+    assert activations == ["rt-op"] and other_could_lock == [False]
+
+
+def test_adopting_a_newer_grant_keeps_the_epoch_this_process_read_in(tmp_path, monkeypatch):
+    """Adoption reads the stored sign-in without the collect lock. With an
+    erase between that read and the activation, the adopted credential is
+    from before the erase and must not count as current."""
+    g, d = _Google(), tmp_path / "data"
+    d.mkdir()
+    (d / "oauth_token.json").write_text(json.dumps(
+        {"v": 3, "refresh_token": g.issue("rt-old-grant", OP), "flow": "A" * 64,
+         "generation": 1.0, "account": OP, "scopes": list(ALL[:-1])}))
+    a = _wire(monkeypatch, OP, g, d)
+    assert a.load_active() is True and a.active_scopes != ALL
+    _stored(d, g.issue("rt-full-grant", OP), OP)                    # another session's re-consent
+    (d / "oauth_token.json").write_text(json.dumps(
+        dict(json.loads((d / "oauth_token.json").read_text()), generation=2.0)))
+    real_load = a.store.load_active
+
+    def load_then_erase():
+        cred = real_load()
+        erasure.erase(TokenStore(str(d)), keep_sign_in=False)      # another session's erase
+        return cred
+    monkeypatch.setattr(a.store, "load_active", load_then_erase)
+    a._adopt_newer_grant()
+    assert a.active_generation == 2.0                                # adopted
+    assert a.in_current_epoch() is False
+
+
+def test_an_epoch_file_that_cannot_be_read_stops_the_call(tmp_path, monkeypatch):
+    """A process in service whose epoch file holds no integer makes no Gmail
+    request: it leaves service, and recovery cannot bind a credential."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    gmail_requests = []
+
+    class _Client:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: gmail_requests.append(name) or []
+    monkeypatch.setattr(server, "_client", _Client())
+    (d / "sign_in_epoch").write_text("{not json")
+    with pytest.raises(ValueError):
+        server.list_send_as()
+    assert gmail_requests == []
