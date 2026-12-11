@@ -645,7 +645,11 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path
                                                        monkeypatch, eraser):
     """Round 2, Terra S1: the erase used to complete under a held send and
     drop its receipt, so the retry delivered twice."""
-    monkeypatch.setattr("erasure.revoke_token", lambda token: ("revoked", ""))
+    import erasure
+    # erase() binds its revoke default at definition time: route through a stub.
+    real = erasure.erase
+    monkeypatch.setattr(erasure, "erase", lambda store, **kw: real(
+        store, revoke=lambda token: ("revoked", ""), **kw))
     log = tmp_path / "sent_log.json"
     arguments = SEND | {"request_id": "r-1"}
     google.hold = threading.Event()
