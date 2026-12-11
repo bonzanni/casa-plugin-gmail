@@ -327,6 +327,11 @@ def _stored_credential():
     return active
 
 
+# _bring_into_service's answer when the stored sign-in is no longer the one the
+# probe checked: erased or replaced in another session meanwhile.
+_SIGN_IN_CHANGED = "changed"
+
+
 def _bring_into_service(cred) -> str | None:
     """Make a proven-live credential usable by the Gmail tools. None on success,
     else the failure detail.
@@ -352,8 +357,10 @@ def _bring_into_service(cred) -> str | None:
     It does take the collect lock, briefly: the credential is read again and
     activated under it, so it is bound to the sign-in epoch it was read in
     (see GmailAuth.activate), as on every other activation path. If it is no
-    longer the one the probe checked (an erase and a new sign-in in another
-    session meanwhile), nothing is activated and the next call recovers.
+    longer the one the probe checked (erased, or replaced, in another session
+    meanwhile), nothing is activated and the answer is `_SIGN_IN_CHANGED`.
+    The shortcut for a process already in service on it comes after that
+    comparison, so an erase during the probe is never "connected".
 
     Activation is allowed to fail (the hook may raise), and then the answer is
     NOT "connected". It is not a Google problem either, so it is not
@@ -361,15 +368,15 @@ def _bring_into_service(cred) -> str | None:
     setup did not complete, nothing was authorized, and it is worth retrying
     once the local cause is fixed. That is `unavailable`.
     """
-    if _authenticated and _auth.active_generation == cred.generation:
-        return None
     try:
         with collect_lock(_auth.store.dir, RECOVERY_WAIT_S) as held:
             if not held:
                 return _BUSY_TEXT
             current = _auth.store.load_active()
             if current is None or current.refresh_token != cred.refresh_token:
-                return "the stored sign-in changed while it was being checked"
+                return _SIGN_IN_CHANGED
+            if _authenticated and _auth.active_generation == current.generation:
+                return None
             _auth.activate(current)
     except Exception as exc:
         return str(exc)
@@ -551,6 +558,18 @@ def setup_gmail() -> str:
             # into service before saying so — otherwise "already connected"
             # would be true of the store and false of every Gmail tool.
             blocked = _bring_into_service(stored)
+            if blocked == _SIGN_IN_CHANGED:
+                return _no_link(**{
+                    "status": "unavailable",
+                    "account": stored.account,
+                    "instructions": (
+                        f"Gmail's stored sign-in for {stored.account} changed while "
+                        "I was checking it (it was erased or replaced in another "
+                        "session), so nothing was brought into service and no "
+                        "authorization link has been created. Run setup_gmail "
+                        "again: it checks the sign-in that is there now."
+                    ),
+                })
             if blocked is not None:
                 return _no_link(**{
                     "status": "unavailable",
@@ -649,7 +668,10 @@ def setup_gmail() -> str:
                     "should use it. If they never received it or no longer "
                     "have it, run setup_gmail again once it expires (30 "
                     "minutes after it was created) and a fresh one will be "
-                    "made. If Google reports redirect_uri_mismatch, register "
+                    "made. A link created before Gmail was erased cannot connect "
+                    "any more: if Gmail was erased since, run setup_gmail again "
+                    "once that link has been collected or has expired. If Google "
+                    "reports redirect_uri_mismatch, register "
                     "the redirect_uri above with the OAuth client."
                 ),
             })

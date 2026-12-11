@@ -3,6 +3,7 @@ import os
 import json
 import re
 import time
+import tempfile
 import typing
 from pathlib import Path
 
@@ -818,6 +819,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -846,10 +848,17 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
 
 # ── Fix 3: "already connected" must mean the credential still works ────────
 
+# A real directory for the collect lock of a mocked GmailAuth's store; removed
+# when the test run ends.
+_MOCK_STORE_TMP = tempfile.TemporaryDirectory(prefix="gmail-mock-store-")
+_MOCK_STORE_DIR = Path(_MOCK_STORE_TMP.name)
+
+
 def _connected_auth(monkeypatch, probe_error=None):
     import server
     from token_store import Credential
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -900,6 +909,7 @@ def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
     legacy = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
                         account="user@example.com")
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = legacy
@@ -931,6 +941,7 @@ def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
 
     partial = tuple(s for s in FULL_GRANT if not s.endswith("gmail.compose"))
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -972,6 +983,7 @@ def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -1019,6 +1031,7 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -1219,6 +1232,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(
@@ -1264,6 +1278,7 @@ def _restart_auth(monkeypatch, tmp_path, probe_error=None, activate_error=None):
     cred = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
                       account="user@example.com", scopes=FULL_GRANT)
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = cred
@@ -1440,6 +1455,7 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = Credential(

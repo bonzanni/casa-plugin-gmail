@@ -535,3 +535,53 @@ def test_an_epoch_file_that_cannot_be_read_stops_the_call(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
         server.list_send_as()
     assert gmail_requests == []
+
+
+# ── Round 2: what setup_gmail says around an erase ─────────────────────────
+
+_CHANGED_WORDS = ("changed while", "Run setup_gmail again")
+
+
+def test_setup_in_service_does_not_report_connected_after_an_erase_during_its_probe(
+        tmp_path, monkeypatch):
+    """Gmail is in service; another session finishes erase_gmail while setup
+    probes the stored sign-in with Google."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    a.probe_refresh = lambda token, scopes=(): erasure.erase(TokenStore(str(d)), keep_sign_in=False)
+    out = json.loads(server.setup_gmail())
+    assert out["status"] != "already_connected", out
+    assert all(w in out["instructions"] for w in _CHANGED_WORDS), out["instructions"]
+    assert "Nothing needs re-authorizing" not in out["instructions"]
+
+
+def test_setup_says_the_sign_in_changed_during_its_check(tmp_path, monkeypatch):
+    def erase_during_the_probe(g, d, cb):
+        erasure.erase(TokenStore(str(d)), keep_sign_in=False)
+    server, a, d, activations = _setup_after_a_busy_start(
+        monkeypatch, tmp_path, erase_during_the_probe)
+    out = json.loads(server.setup_gmail())
+    assert out["status"] == "unavailable" and activations == []
+    assert all(w in out["instructions"] for w in _CHANGED_WORDS), out["instructions"]
+    assert "Nothing needs re-authorizing" not in out["instructions"]
+
+
+def test_a_pending_link_from_before_an_erase_is_named_as_unable_to_connect(
+        tmp_path, monkeypatch):
+    """setup_gmail still answers already_pending while a link is outstanding,
+    and says that one made before an erase cannot connect."""
+    import time
+    g, d = _Google(), tmp_path / "data"
+    a, cb = _wire(monkeypatch, OP, g, d), _Casa()
+    server = _server_for(monkeypatch, a, cb)
+    auth_flow.start(a, cb)
+    cb.recs[cb.last] = {"state_hash": cb.last, "status": "awaiting_redirect",
+                        "minted_ts": time.time(), "meta": cb.metas[cb.last]}
+    erasure.erase(a.store, keep_sign_in=False)
+    out = json.loads(server.setup_gmail())
+    assert out["status"] == "already_pending"
+    assert "before Gmail was erased" in out["instructions"]
+    assert "cannot connect" in out["instructions"]
