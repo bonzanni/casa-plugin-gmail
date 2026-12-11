@@ -26,7 +26,8 @@ ALL = tuple(auth_mod.SCOPES)
 @pytest.fixture
 def revokes(monkeypatch):
     """Every request to Google's revoke endpoint, answered 200 locally; any
-    other request fails the test."""
+    other request fails the test. The tests that erase use it, so on a version
+    that still revokes they fail at their own assertions."""
     seen = []
 
     class _Ok:
@@ -191,7 +192,7 @@ def test_the_full_erase_says_how_to_withdraw_the_access_at_google(tmp_path, revo
 # ── #23: a sign-in from before a full erase never connects after it ───────
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["ready", "in-the-journal"])
-def test_a_sign_in_from_before_a_full_erase_never_connects(tmp_path, monkeypatch, claimed):
+def test_a_sign_in_from_before_a_full_erase_never_connects(tmp_path, monkeypatch, revokes, claimed):
     g, d = _Google(), tmp_path / "data"
     _stored(d, g.issue("rt-old", OP), OP)
     a = _wire(monkeypatch, OP, g, d)
@@ -208,7 +209,7 @@ def test_a_sign_in_from_before_a_full_erase_never_connects(tmp_path, monkeypatch
     assert a.store.load_active() is None
 
 
-def test_a_link_made_after_the_erase_connects(tmp_path, monkeypatch):
+def test_a_link_made_after_the_erase_connects(tmp_path, monkeypatch, revokes):
     g, d = _Google(), tmp_path / "data"
     a = _wire(monkeypatch, OP, g, d)
     erasure.erase(a.store, keep_sign_in=False)
@@ -247,7 +248,7 @@ def _sign_in_elsewhere(monkeypatch, g, d, cb, token):
     assert auth_flow.collect_pass(other, cb)["promoted"] is True
 
 
-def test_another_server_process_leaves_service_after_the_erase(tmp_path, monkeypatch):
+def test_another_server_process_leaves_service_after_the_erase(tmp_path, monkeypatch, revokes):
     g, d = _Google(), tmp_path / "data"
     _stored(d, g.issue("rt-op", OP), OP)
     a = _wire(monkeypatch, OP, g, d)
@@ -260,7 +261,7 @@ def test_another_server_process_leaves_service_after_the_erase(tmp_path, monkeyp
         server._require_auth()
 
 
-def test_an_idle_process_takes_the_fresh_sign_in_after_an_erase(tmp_path, monkeypatch):
+def test_an_idle_process_takes_the_fresh_sign_in_after_an_erase(tmp_path, monkeypatch, revokes):
     """Idle across an erase AND a fresh sign-in in another session: the
     active file is there again, so only the epoch shows that the sign-in this
     process holds is the erased one."""
@@ -277,7 +278,7 @@ def test_an_idle_process_takes_the_fresh_sign_in_after_an_erase(tmp_path, monkey
     assert server._recover() is None           # bound to the new epoch: no recovery on the next call
 
 
-def test_setup_puts_into_service_only_the_sign_in_it_checked(tmp_path, monkeypatch):
+def test_setup_puts_into_service_only_the_sign_in_it_checked(tmp_path, monkeypatch, revokes):
     """setup_gmail probes the stored sign-in, then brings it into service. An
     erase and a fresh sign-in in another session while it probes must not
     leave this process on the erased one."""
