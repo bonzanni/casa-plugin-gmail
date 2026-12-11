@@ -1252,7 +1252,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
 # RETAIN the credential and return False (auth.py). The tests below are that
 # state — credential on disk, runtime inactive — one per probe verdict.
 
-def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
+def _restart_auth(monkeypatch, tmp_path, probe_error=None, activate_error=None):
     """A retained credential, an INACTIVE runtime.
 
     Nothing here is exotic — it is exactly what a restart leaves behind after
@@ -1267,6 +1267,7 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
     mock_auth.store.load_active.return_value = cred
+    mock_auth.store.dir = tmp_path          # setup activates under the collect lock there
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
     if activate_error is not None:
@@ -1276,7 +1277,7 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     return mock_auth, cred
 
 
-def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
+def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch, tmp_path):
     """THE reproduction. A rotated `GMAIL_CLIENT_SECRET` makes `load_active`
     raise RefreshConfigError, retain the token and return False — so on the next
     restart `_authenticated` is false. The classification was gated on it, so
@@ -1286,7 +1287,7 @@ def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
     from auth import RefreshConfigError
 
     mock_auth, _ = _restart_auth(
-        monkeypatch, probe_error=RefreshConfigError("invalid_client: Unauthorized"))
+        monkeypatch, tmp_path, probe_error=RefreshConfigError("invalid_client: Unauthorized"))
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1304,7 +1305,7 @@ def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
     mock_auth.store.remove_active.assert_not_called()
 
 
-def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypatch):
+def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypatch, tmp_path):
     """The same on-disk state with the opposite verdict: deciding from the store
     must still mint when the grant really is dead. `load_active` removes such a
     token, but not if the revocation happened after it ran."""
@@ -1312,7 +1313,7 @@ def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypa
     from auth import RefreshTerminal
 
     mock_auth, _ = _restart_auth(
-        monkeypatch,
+        monkeypatch, tmp_path,
         probe_error=RefreshTerminal("invalid_grant: Token has been expired or revoked."))
     _spool(monkeypatch)
     calls = []
@@ -1328,14 +1329,14 @@ def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypa
     mock_auth.store.remove_active.assert_not_called()
 
 
-def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkeypatch):
+def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkeypatch, tmp_path):
     """A Google 5xx during startup leaves exactly this state too. Ambiguity must
     not mint: the credential is presumed good and is untouched."""
     import server
     from auth import RefreshRetryable
 
     mock_auth, _ = _restart_auth(
-        monkeypatch, probe_error=RefreshRetryable("temporarily_unavailable"))
+        monkeypatch, tmp_path, probe_error=RefreshRetryable("temporarily_unavailable"))
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1351,7 +1352,7 @@ def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkey
 
 
 def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
-        monkeypatch):
+        monkeypatch, tmp_path):
     """The design question, answered: REPAIR, then report.
 
     The credential probes live and matches — the operator has fixed the
@@ -1362,7 +1363,7 @@ def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
     `on_activate` hook rebuilds the runtime; both are idempotent."""
     import server
 
-    mock_auth, cred = _restart_auth(monkeypatch)          # probe succeeds
+    mock_auth, cred = _restart_auth(monkeypatch, tmp_path)          # probe succeeds
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1378,7 +1379,7 @@ def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
     mock_auth.activate.assert_called_once_with(cred)
 
 
-def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch):
+def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch, tmp_path):
     """`activate()` runs the runtime rebuild and is allowed to raise. Then the
     honest answer is not "connected" — and not `retry_later` either, since
     nothing about Google is at fault. It is the same shape as a closed callback
@@ -1386,7 +1387,7 @@ def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch)
     the local cause is fixed."""
     import server
 
-    mock_auth, _ = _restart_auth(monkeypatch,
+    mock_auth, _ = _restart_auth(monkeypatch, tmp_path,
                                  activate_error=OSError("no space left on device"))
     _spool(monkeypatch)
     calls = []

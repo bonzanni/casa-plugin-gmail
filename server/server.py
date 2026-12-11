@@ -26,6 +26,7 @@ from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criter
 from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
+from auth_flow import collect_lock
 from auth_flow import collect_pass as _flow_collect
 from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
@@ -173,7 +174,14 @@ def _startup():
 def _recover() -> str | None:
     """Bring the stored credential into service if this process has not yet.
 
-    None when the process is already in service; otherwise the outcome of
+    A process in service first checks that its credential was read in the
+    current sign-in epoch. A full erase in any session raises the epoch, and
+    nothing at Google ends the erased sign-in, so this process then leaves
+    service and recovers like a fresh one: onto a sign-in made after the
+    erase, or none. A sign-in file that cannot be read just now changes
+    nothing here.
+
+    None when the process is in service; otherwise the outcome of
     auth_flow.recover, which holds collect.lock across active-token loading
     AND staged recovery — both can mutate the store, so they are one unit. Do
     NOT call _auth.validate_and_init() separately. The runtime rebuild needs
@@ -183,6 +191,11 @@ def _recover() -> str | None:
     a busy lock, a Google 5xx or a stage that could not be verified yet heals
     at a later call instead of lasting for the life of the process.
     """
+    global _client, _authenticated
+    if _authenticated and not _auth.in_current_epoch():
+        _auth.deactivate()
+        _client = None
+        _authenticated = False
     if _authenticated:
         return None
     try:
@@ -333,10 +346,13 @@ def _bring_into_service(cred) -> str | None:
     one. `activate()` exists for
     exactly this, its `on_activate` hook rebuilds the runtime, and both are
     idempotent (see `_rebuild_runtime`). It writes no credential and removes
-    none: activation is a runtime operation, and the store is untouched — which
-    is also why it needs no collect lock, since that lock exists to serialize
-    the single staged SLOT (auth_flow.collect_lock) and nothing here goes near
-    it.
+    none: activation is a runtime operation, and the store is untouched.
+
+    It does take the collect lock, briefly: the credential is read again and
+    activated under it, so it is bound to the sign-in epoch it was read in
+    (see GmailAuth.activate), as on every other activation path. If it is no
+    longer the one the probe checked (an erase and a new sign-in in another
+    session meanwhile), nothing is activated and the next call recovers.
 
     Activation is allowed to fail (the hook may raise), and then the answer is
     NOT "connected". It is not a Google problem either, so it is not
@@ -347,7 +363,13 @@ def _bring_into_service(cred) -> str | None:
     if _authenticated and _auth.active_generation == cred.generation:
         return None
     try:
-        _auth.activate(cred)
+        with collect_lock(_auth.store.dir, RECOVERY_WAIT_S) as held:
+            if not held:
+                return _BUSY_TEXT
+            current = _auth.store.load_active()
+            if current is None or current.refresh_token != cred.refresh_token:
+                return "the stored sign-in changed while it was being checked"
+            _auth.activate(current)
     except Exception as exc:
         return str(exc)
     return None
@@ -1596,7 +1618,7 @@ def _erase(keep_sign_in: bool) -> str:
     result = erasure.erase(_auth.store, keep_sign_in=keep_sign_in,
                            before_delete=_log.forget if _log is not None else None)
     if not keep_sign_in and _auth.store.load_active() is None:
-        _auth._credentials = None
+        _auth.deactivate()
         _client = None
         _authenticated = False
     return _ok(result)

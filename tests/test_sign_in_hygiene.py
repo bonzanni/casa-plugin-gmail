@@ -218,3 +218,97 @@ def test_a_link_made_after_the_erase_connects(tmp_path, monkeypatch):
     g.codes["c1"] = ("rt-new", OP)
     assert auth_flow.collect_pass(a, cb)["promoted"] is True
     assert a.store.load_active().refresh_token == "rt-new"
+
+
+# ── The other server processes: an erase in one session ends the others' ──
+# Each Casa session runs its own Gmail server. Nothing at Google ends an
+# erased sign-in now, so a process holding one in memory must let go of it at
+# its next call: the credential in service is bound to the sign-in epoch it
+# was read in, and a call that finds another epoch recovers afresh.
+
+def _server_for(monkeypatch, a, cb=None):
+    """The server module running on `a`; activation ends as _rebuild_runtime
+    does, with the process in service."""
+    import server
+    monkeypatch.setattr(server, "_auth", a)
+    monkeypatch.setattr(server, "_client", object())
+    monkeypatch.setattr(server, "_authenticated", False)
+    monkeypatch.setattr(server, "_cb", cb or _Casa())
+    a.on_activate = lambda: setattr(server, "_authenticated", True)
+    return server
+
+
+def _sign_in_elsewhere(monkeypatch, g, d, cb, token):
+    """Another session signs in afresh as the operator."""
+    other = _wire(monkeypatch, OP, g, d)
+    auth_flow.start(other, cb)
+    cb.redirect(cb.last, f"code-{token}")
+    g.codes[f"code-{token}"] = (token, OP)
+    assert auth_flow.collect_pass(other, cb)["promoted"] is True
+
+
+def test_another_server_process_leaves_service_after_the_erase(tmp_path, monkeypatch):
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True and server._authenticated is True
+    assert erasure.erase(TokenStore(str(d)), keep_sign_in=False)["erasure"] == "complete"
+    assert server._recover() == "none"
+    assert server._authenticated is False and a.credentials is None
+    with pytest.raises(ValueError, match="Gmail is not authenticated"):
+        server._require_auth()
+
+
+def test_an_idle_process_takes_the_fresh_sign_in_after_an_erase(tmp_path, monkeypatch):
+    """Idle across an erase AND a fresh sign-in in another session: the
+    active file is there again, so only the epoch shows that the sign-in this
+    process holds is the erased one."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-old", OP), OP)
+    a, cb = _wire(monkeypatch, OP, g, d), _Casa()
+    server = _server_for(monkeypatch, a, cb)
+    assert a.load_active() is True
+    assert erasure.erase(TokenStore(str(d)), keep_sign_in=False)["erasure"] == "complete"
+    _sign_in_elsewhere(monkeypatch, g, d, cb, "rt-new")
+    server._require_auth()
+    assert server._authenticated is True
+    assert a.credentials.refresh_token == "rt-new"
+    assert server._recover() is None           # bound to the new epoch: no recovery on the next call
+
+
+def test_setup_puts_into_service_only_the_sign_in_it_checked(tmp_path, monkeypatch):
+    """setup_gmail probes the stored sign-in, then brings it into service. An
+    erase and a fresh sign-in in another session while it probes must not
+    leave this process on the erased one."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-old", OP), OP)
+    a, cb = _wire(monkeypatch, OP, g, d), _Casa()
+    server = _server_for(monkeypatch, a, cb)
+    refresh, busy = a._refresh, [True]
+
+    def refresh_once_busy(token, scopes):
+        if busy.pop() if busy else False:      # recovery: Google answers 503, the token is kept
+            raise auth_mod.RefreshRetryable("503")
+        return refresh(token, scopes)
+
+    def probe(token, scopes=()):
+        erasure.erase(TokenStore(str(d)), keep_sign_in=False)
+        _sign_in_elsewhere(monkeypatch, g, d, cb, "rt-new")
+    a._refresh, a.probe_refresh = refresh_once_busy, probe
+    server.setup_gmail()
+    server._require_auth()                     # the next tool call
+    assert a.credentials.refresh_token == "rt-new"
+
+
+def test_a_sign_in_file_that_cannot_be_read_just_now_keeps_the_process_in_service(
+        tmp_path, monkeypatch):
+    """A guard: only a new epoch takes a process out of service."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    os.chmod(d / "oauth_token.json", 0)
+    assert server._recover() is None and server._authenticated is True
+    assert a.credentials.refresh_token == "rt-op"
