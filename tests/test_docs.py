@@ -884,3 +884,9 @@ def test_the_skill_request_id_is_made_once_per_email_and_kept_for_retries():
     assert "A different email gets a new ID" in text
     for recipe in ("hashlib", "body[:50]", "timestamp_minute"):
         assert recipe not in text
+
+
+def test_readme_says_a_refused_permission_is_not_a_working_connection():
+    text = " ".join(_read(README).split())
+    row = text.split("`permissions_update_needed` (")[1].split("), or `unavailable`")[0]
+    assert "refused" in row

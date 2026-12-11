@@ -75,7 +75,8 @@ received" wording above. Its other results have `auth_url` `null` and are not li
   authorization predates a permission the plugin now needs (named in
   `missing_permissions`). The link handed to casa adds it, once; treat it as a real link
   with the delivery wording above, and ask the user to leave every permission ticked. Do
-  not call the connection broken or revoked.
+  not call the connection broken or revoked. If the `instructions` say Google refused a
+  permission, Gmail cannot be used until the user grants it: say that instead.
 - `status` of `link_not_handed_over` → a link was made but casa did not accept it, so
   none reached the user. Relay the `instructions` — they name the code and say how long
   until `setup_gmail` can make a fresh one — and do not describe a link as sent.

@@ -542,6 +542,10 @@ def setup_gmail() -> str:
     # asks for (a grant from before gmail.compose was requested): the REST
     # tools keep working on it, and one re-consent link is issued below.
     missing_permissions = None
+    # Set when Google refused a permission the refresh asked for
+    # (invalid_scope): the same one re-consent link, but Gmail does not work
+    # on this grant meanwhile, so nothing may say it does.
+    refused_scope = None
     failure = None
     stored = _stored_credential()
     if stored is not None:
@@ -651,6 +655,7 @@ def setup_gmail() -> str:
             # of them if it records every one: Google did not say which).
             missing_permissions = _permission_names(
                 missing_scopes(stored.scopes) or SCOPES)
+            refused_scope = detail
         else:
             # Terminal (revoked / invalid_grant): the connection is genuinely
             # broken, so fall through and mint a recovery link. The credential
@@ -704,6 +709,11 @@ def setup_gmail() -> str:
                     f" The stored Gmail connection is no longer valid "
                     f"({dead_credential}), so it does need authorizing again."
                     if dead_credential is not None else "") + (
+                    f" Google refused a permission this plugin asks for "
+                    f"({refused_scope}), so Gmail cannot be used until the "
+                    "user grants it again; the new link asks for "
+                    f"{', '.join(missing_permissions)}."
+                    if refused_scope is not None else
                     " Gmail still works on the current authorization; the new "
                     "one adds permissions it lacks ("
                     f"{', '.join(missing_permissions)})."
@@ -714,11 +724,15 @@ def setup_gmail() -> str:
         result["status"] = "permissions_update_needed"
         result["missing_permissions"] = missing_permissions
         result["instructions"] = (
-            "Gmail is connected and keeps working, but it needs a permission "
-            f"this authorization does not include "
-            f"({', '.join(missing_permissions)}). The link handed to Casa asks "
-            "for it once; the user should open it and leave every permission "
-            f"ticked. {result['instructions']}"
+            (f"Google refused a permission this plugin asks for "
+             f"({refused_scope}), so Gmail cannot be used until the user "
+             "grants it again"
+             if refused_scope is not None else
+             "Gmail is connected and keeps working, but it needs a permission "
+             "this authorization does not include")
+            + f" ({', '.join(missing_permissions)}). The link handed to Casa "
+            "asks for it once; the user should open it and leave every "
+            f"permission ticked. {result['instructions']}"
         )
     if dead_credential is not None:
         result["status"] = "reauthorization_needed"

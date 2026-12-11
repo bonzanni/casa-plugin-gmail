@@ -1031,6 +1031,24 @@ def test_refresh_invalid_scope_issues_link(monkeypatch):
     assert result["missing_permissions"]
     assert "redirect_uri" in result
     mock_auth.store.remove_active.assert_not_called()
+    # The refresh failed: nothing says Gmail works, and the refusal is named.
+    assert "keeps working" not in result["instructions"]
+    assert "refused" in result["instructions"] and "invalid_scope" in result["instructions"]
+
+
+def test_refused_scope_link_not_handed_over_does_not_say_gmail_works(monkeypatch, broker):
+    import server
+    from auth import RefreshScopeError
+    _connected_auth(monkeypatch, RefreshScopeError("invalid_scope: Bad Request"))
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+    broker.refuse = "deposit_refused"
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "link_not_handed_over"
+    assert "still works" not in result["instructions"]
+    assert "refused" in result["instructions"] and "invalid_scope" in result["instructions"]
 
 
 def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
@@ -1056,6 +1074,7 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
     assert result["status"] == "link_not_handed_over"
     assert result["auth_url"] is None
     assert "gmail.compose" in result["instructions"]
+    assert "still works" in result["instructions"]      # the probe succeeded
 
 
 def test_rest_tools_work_on_old_grant(monkeypatch, tmp_path):
