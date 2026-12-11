@@ -144,9 +144,11 @@ When you uninstall the plugin, casa asks what to do with its data:
 
 - **Keep data** — the plugin is removed and its data directory stays, so a reinstall is still connected.
 - **Erase data, keep sign-ins** — `erase_gmail_data` deletes the sent log and saved attachments. The sign-in stays, so a reinstall is still connected.
-- **Erase everything** — `erase_gmail` asks Google to revoke the plugin's access, then deletes everything in the data directory. Reconnecting needs a new sign-in.
+- **Erase everything** — `erase_gmail` deletes everything in the data directory, the stored sign-in included. Reconnecting needs a new sign-in.
 
-Casa removes the plugin only when the eraser reports the erasure complete. If Google does not confirm the revocation (it cannot be reached, say), the eraser keeps the stored sign-in so a second run can still revoke it, reports the erasure incomplete, and the plugin stays installed. A stored sign-in the eraser cannot read whole (damaged by an interrupted write, say) is kept for the same reason. You can always remove the access yourself at [myaccount.google.com/permissions](https://myaccount.google.com/permissions), then uninstall choosing **Keep data**. An erase does not run while an email is being sent, in any casa session: it erases nothing, reports the erasure incomplete, and can be run again a moment later. An attachment save already running in another casa session can still write its file after an erase. Neither eraser touches your mail at Google, attachments already handed to casa's handoff folder (casa expires them within 7 days), or Home Assistant backups taken earlier.
+**The erase does not withdraw Gmail's access at Google.** Google's revocation works on the whole Google Cloud project, so in a project the Gmail, Calendar and Drive plugins share it would sign all of them out. Casa holds the only copy of the sign-in, and the erase deletes it. To withdraw the access at Google as well, either remove the app at [myaccount.google.com/permissions](https://myaccount.google.com/permissions), which signs out every Casa plugin that shares the project, or delete Gmail's OAuth client at [console.cloud.google.com/auth/clients](https://console.cloud.google.com/auth/clients), which ends Gmail's access only. Google can [restore a deleted client](https://support.google.com/cloud/answer/15549257) within 30 days.
+
+Casa removes the plugin only when the eraser reports the erasure complete. An erase does not run while an email is being sent, in any casa session: it erases nothing, reports the erasure incomplete, and can be run again a moment later. An attachment save already running in another casa session can still write its file after an erase. Neither eraser touches your mail at Google, attachments already handed to casa's handoff folder (casa expires them within 7 days), or Home Assistant backups taken earlier.
 
 ## Env vars
 
@@ -251,7 +253,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `send_message` ⚠️ | Send a new email through Google's Gmail MCP server: `to`, `cc` and `bcc` as lists of addresses, plain `body` and/or `htmlBody`, optional threading, signature and attachments (`attachment_paths`); `request_id` stops a retry from sending twice; `from_address` sends from a SendAs alias by the Gmail API, plain body only (requires the user's approval) |
 | `reply` ⚠️ | Reply to one email (`messageId`) in its thread, to exactly the `to` and `cc` given: Google's default reply recipients are never used, so a reply to all lists everyone; `request_id` and `from_address` as for `send_message` (requires the user's approval) |
 | `forward` ⚠️ | Forward one email with its attachments to `to` (and `cc`, `bcc`), with optional comments in `forwardText` or `htmlBody` (requires the user's approval) |
-| `erase_gmail` ⚠️ | Casa's `casa.eraseTool`: revokes Gmail's access at Google, then deletes everything in the plugin's data directory. Run by casa at uninstall when you choose **Erase everything** |
+| `erase_gmail` ⚠️ | Casa's `casa.eraseTool`: deletes everything in the plugin's data directory, the stored sign-in included; Gmail's access at Google is not withdrawn (see *Uninstalling*). Run by casa at uninstall when you choose **Erase everything** |
 | `erase_gmail_data` ⚠️ | Casa's `casa.eraseDataOnlyTool`: deletes the sent log and saved attachments but keeps the sign-in. Run by casa at uninstall when you choose **Erase data, keep sign-ins** |
 
 Every tool except `setup_gmail` and `send_attachment_to_chat` is declared `{"result": "safe"}` in `casa.resultContract`:
@@ -298,7 +300,7 @@ Everything else goes through Google's Gmail MCP server. These stay on the Gmail 
 | `delete_label` | No Google tool |
 | `search_emails` | Message-level search for exact counts and for Spam, which `search_threads` cannot return (it reaches Trash with `includeTrash`, never Spam or confidential mail). Use `search_threads` to find conversations and `search_emails` to count or to look in Spam |
 | `trash_message`, `trash_thread`, `mark_message_spam`, `mark_thread_spam`, `unmark_message_spam`, `unmark_thread_spam` | Google's own tool asks the user on every call; these are recoverable, so the plugin does them directly with no tap. The plugin never answers Google's prompt itself. Taking mail out of Trash (`untrash_message`, `untrash_thread`) does go through Google |
-| `erase_gmail`, `erase_gmail_data`, `setup_gmail`, `gmail_auth_collect` | Revocation, local files and OAuth |
+| `erase_gmail`, `erase_gmail_data`, `setup_gmail`, `gmail_auth_collect` | Local files and OAuth |
 
 Drafts are not protected: Google's draft tools run without a prompt, and a draft is never sent by the plugin on its own.
 

@@ -1604,7 +1604,7 @@ def _erase(keep_sign_in: bool) -> str:
 
 @_tool
 def erase_gmail() -> str:
-    """Erase everything this plugin holds: revokes Gmail's access at Google and deletes the stored sign-in, the sent log and saved attachments. Run by Casa at uninstall; takes no arguments."""
+    """Erase everything this plugin holds: deletes the stored sign-in, the sent log and saved attachments. It does not withdraw Gmail's access at Google. Run by Casa at uninstall; takes no arguments."""
     return _erase(keep_sign_in=False)
 
 
