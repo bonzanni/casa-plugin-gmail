@@ -211,7 +211,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. An er
 → The wrong Google account was used. The existing stored connection (if any) is left untouched. Run `setup_gmail` again and sign in as the correct account.
 
 **`A sign-in result that may date from before Gmail was erased was discarded.`** (from `gmail_auth_collect`)
-→ A sign-in link opened before **Erase everything** was finished after it, or Casa handed back a result without the note the link was made with. Nothing was connected. Ask the agent to connect Gmail; `setup_gmail` says whether a new link is needed.
+→ A sign-in link created before **Erase everything** was collected after it: the link was finished after the erase, or finished before it and its result collected only afterwards. Or Casa handed back a result without the note the link was made with. Nothing was connected. Ask the agent to connect Gmail; `setup_gmail` says whether a new link is needed.
 
 ## Tools
 

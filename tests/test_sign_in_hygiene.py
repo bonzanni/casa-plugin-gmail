@@ -587,6 +587,9 @@ def test_a_pending_link_from_before_an_erase_is_named_as_unable_to_connect(
     assert "cannot connect" in out["instructions"]
     assert "has not been erased since it was created" in out["instructions"]
     assert "two live authorizations" not in out["instructions"]
+    assert out["instructions"].startswith(
+        "An authorization link for Gmail was already created and is still outstanding.")
+    assert "handed to Casa" not in out["instructions"]           # it may never have been
 
 
 # ── Round 3: setup and the collect lock ────────────────────────────────────

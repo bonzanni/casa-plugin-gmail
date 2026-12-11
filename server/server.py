@@ -660,8 +660,8 @@ def setup_gmail() -> str:
                 "redirect_uri": _cb.resolve().redirect_uri,
                 "instructions": (
                     "An authorization link for Gmail was already created and "
-                    "handed to Casa, and it is still outstanding, so no new "
-                    "link has been created. If the user has that link and "
+                    "is still outstanding. No new link has been created. "
+                    "If the user has that link and "
                     "Gmail has not been erased since it was created, they "
                     "should use it: a link created before Gmail was erased "
                     "cannot connect. Otherwise run setup_gmail again once that "

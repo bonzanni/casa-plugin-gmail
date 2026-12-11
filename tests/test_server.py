@@ -526,7 +526,9 @@ def test_the_link_text_never_claims_the_link_arrived(monkeypatch, scenario):
             "redirect_uri": "https://casa.example.com/callback/plg-gmail--oauth",
             "instructions": _REAL_START_INSTRUCTIONS()})
     text = json.loads(server.setup_gmail())["instructions"].lower()
-    assert "handed to casa" in text
+    # A pending link may never have reached Casa (the hand-off can fail after
+    # minting), so only a link handed over in this call says so.
+    assert ("handed to casa" in text) == (scenario != "already_pending"), scenario
     for claim in ("was sent", "been sent", "sent to", "was delivered",
                   "been delivered", "in your chat", "posted", "below",
                   "earlier message", "here is"):
@@ -754,7 +756,7 @@ def test_setup_gmail_reports_an_outstanding_attempt_instead_of_minting(monkeypat
 
     assert result["status"] == "already_pending"
     assert result["auth_url"] is None
-    assert "handed to Casa" in result["instructions"]
+    assert "still outstanding" in result["instructions"]
     assert "sent" not in result["instructions"]
 
 
