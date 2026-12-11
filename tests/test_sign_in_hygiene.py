@@ -658,3 +658,40 @@ def test_setup_rereads_the_sign_in_after_waiting_for_the_lock(tmp_path, monkeypa
     assert go.is_set() and not collector.is_alive()
     assert a.store.load_active().refresh_token == "rt-new"
     assert out["status"] == "unavailable" and "changed while" in out["instructions"], out
+
+
+# ── Round 4: every probe outcome passes the same locked check ──────────────
+
+@pytest.mark.parametrize("in_service", [True, False], ids=["in-service", "after-a-busy-start"])
+def test_setup_mints_nothing_when_a_replacement_lands_while_the_old_sign_in_fails(
+        tmp_path, monkeypatch, revokes, in_service):
+    """Another session connects a new sign-in while setup's refresh of the old
+    one answers invalid_grant: the old one's verdict no longer applies."""
+    def sign_in_elsewhere_then_dead(g, d, cb):
+        _sign_in_elsewhere(monkeypatch, g, d, _Casa(), "rt-new")
+        raise RefreshTerminal("invalid_grant: Token has been expired or revoked.")
+    server, a, d, activations = _setup_after_a_busy_start(
+        monkeypatch, tmp_path, sign_in_elsewhere_then_dead)
+    if in_service:
+        assert a.load_active() is False and a.load_active() is True   # past the one 503
+        activations.clear()
+    out = json.loads(server.setup_gmail())
+    assert server._cb.metas == {}, "minted a link"
+    assert out["status"] == "unavailable" and "changed while" in out["instructions"], out
+    assert activations == []
+
+
+@pytest.mark.parametrize("in_service", [True, False], ids=["in-service", "after-a-busy-start"])
+def test_setup_claims_nothing_is_in_place_after_an_erase_during_a_failed_refresh(
+        tmp_path, monkeypatch, revokes, in_service):
+    def erase_then_unreachable(g, d, cb):
+        erasure.erase(TokenStore(str(d)), keep_sign_in=False)
+        raise auth_mod.RefreshRetryable("connection reset")
+    server, a, d, activations = _setup_after_a_busy_start(
+        monkeypatch, tmp_path, erase_then_unreachable)
+    if in_service:
+        assert a.load_active() is False and a.load_active() is True   # past the one 503
+    out = json.loads(server.setup_gmail())
+    assert server._cb.metas == {}, "minted a link"
+    assert "in place" not in out["instructions"] and "nothing has changed" not in out["instructions"]
+    assert out["status"] == "unavailable" and "changed while" in out["instructions"], out

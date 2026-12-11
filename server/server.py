@@ -327,48 +327,35 @@ def _stored_credential():
     return active
 
 
-# _bring_into_service's answer when the stored sign-in is no longer the one the
-# probe checked: erased or replaced in another session meanwhile.
+# _settle's answer when the stored sign-in is no longer the one the probe
+# checked: erased or replaced in another session meanwhile.
 _SIGN_IN_CHANGED = "changed"
 
 
-def _bring_into_service(cred) -> str | None:
-    """Make a proven-live credential usable by the Gmail tools. None on success,
-    else the failure detail.
+def _settle(cred, live: bool) -> str | None:
+    """setup_gmail's one decision point, reached after the probe of `cred`
+    whatever it answered. None means: `cred` is still the stored sign-in, so
+    the probe's verdict stands and setup acts on it. Otherwise the answer is
+    `_BUSY_TEXT` (another session held the collect lock for RECOVERY_WAIT_S:
+    contention, answered with retry_later), `_SIGN_IN_CHANGED` (erased or
+    replaced in another session during the probe: the verdict is about a
+    sign-in that is gone, so no link, no "in place", no "connected"), or the
+    detail of an error.
 
-    Reached only when the probe has just shown that `cred` refreshes and
-    authorizes the configured account. If the runtime is already up on this
-    same credential there is nothing to do — re-activating would swap the live
-    GmailClient for one whose access token has to be fetched again, for no
-    gain. If it is up on another (an older generation, which another process
-    has since replaced), `cred` is the one the probe just verified, so it goes
-    into service: "connected" must be true of the credential the tools use.
+    The probe itself runs without the lock (it is a network call); the
+    comparison runs under it, so it sees every erase and promotion that
+    finished before it. A race after the lock is released costs at most a
+    stale message or one superfluous link, and a rerun of setup corrects it.
 
-    Why repair rather than merely report: on the restart path the credential is
-    good and `_authenticated` is false, so "already connected" would be true of
-    the store and false of the tools — every Gmail call still raises "Gmail is
-    not authenticated" until the process is restarted. Reporting a connection
-    the operator cannot use is the same class of lie as vouching for a revoked
-    one. `activate()` exists for
-    exactly this, its `on_activate` hook rebuilds the runtime, and both are
-    idempotent (see `_rebuild_runtime`). It writes no credential and removes
-    none: activation is a runtime operation, and the store is untouched.
-
-    It does take the collect lock, briefly: the credential is read again and
-    activated under it, so it is bound to the sign-in epoch it was read in
-    (see GmailAuth.activate), as on every other activation path. If it is no
-    longer the one the probe checked (erased, or replaced, in another session
-    meanwhile), nothing is activated and the answer is `_SIGN_IN_CHANGED`.
-    The shortcut for a process already in service on it comes after that
-    comparison, so an erase during the probe is never "connected". A lock
-    still held by another session after RECOVERY_WAIT_S is `_BUSY_TEXT`, which
-    setup answers with retry_later: contention, not a failure.
-
-    Activation is allowed to fail (the hook may raise), and then the answer is
-    NOT "connected". It is not a Google problem either, so it is not
-    `retry_later`: it is the same shape as a closed callback route — automatic
-    setup did not complete, nothing was authorized, and it is worth retrying
-    once the local cause is fixed. That is `unavailable`.
+    When the probe showed `cred` live (`live`), it is also brought into
+    service here, under the same lock, so it is bound to the sign-in epoch it
+    was read in (see GmailAuth.activate) — otherwise "already connected" would
+    be true of the store and false of every Gmail tool on the restart path. A
+    process already in service on this generation is left alone: re-activating
+    would only swap the live GmailClient for one that has to fetch its access
+    token again. `activate()` writes and removes nothing in the store, and may
+    fail (its hook may raise): then the detail is returned, and setup says the
+    tools may still fail rather than "connected".
     """
     try:
         with collect_lock(_auth.store.dir, RECOVERY_WAIT_S) as held:
@@ -377,9 +364,8 @@ def _bring_into_service(cred) -> str | None:
             current = _auth.store.load_active()
             if current is None or current.refresh_token != cred.refresh_token:
                 return _SIGN_IN_CHANGED
-            if _authenticated and _auth.active_generation == current.generation:
-                return None
-            _auth.activate(current)
+            if live and not (_authenticated and _auth.active_generation == current.generation):
+                _auth.activate(current)
     except Exception as exc:
         return str(exc)
     return None
@@ -555,66 +541,65 @@ def setup_gmail() -> str:
     stored = _stored_credential()
     if stored is not None:
         failure = _stored_credential_failure(stored)
-        if failure is None:
-            # Live and for the right inbox. If startup left it inactive, put it
-            # into service before saying so — otherwise "already connected"
-            # would be true of the store and false of every Gmail tool.
-            blocked = _bring_into_service(stored)
-            if blocked == _BUSY_TEXT:
-                # Contention, not a failure: whatever is in service stays so.
-                return _no_link(**{
-                    "status": "retry_later",
-                    "account": stored.account,
-                    "instructions": (
-                        "No authorization link was created: sign-in work is in "
-                        "progress in another Gmail session right now. Nothing new "
-                        "is needed. Run setup_gmail again shortly."
-                    ),
-                })
-            if blocked == _SIGN_IN_CHANGED:
-                return _no_link(**{
-                    "status": "unavailable",
-                    "account": stored.account,
-                    "instructions": (
-                        f"Gmail's stored sign-in for {stored.account} changed while "
-                        "I was checking it (it was erased or replaced in another "
-                        "session), so nothing was brought into service and no "
-                        "authorization link has been created. Run setup_gmail "
-                        "again: it checks the sign-in that is there now."
-                    ),
-                })
-            if blocked is not None:
-                return _no_link(**{
-                    "status": "unavailable",
-                    "account": stored.account,
-                    "instructions": (
-                        f"Gmail's stored authorization for {stored.account} is "
-                        f"valid, but I could not bring it into service "
-                        f"({blocked}), so the Gmail tools will still fail. "
-                        "Nothing needs re-authorizing and no authorization "
-                        "link has been created. Run setup_gmail again, or "
-                        "restart the plugin, once that is resolved."
-                    ),
-                })
-            missing = missing_scopes(stored.scopes)
-            if not missing:
-                return _no_link(**{
-                    "status": "already_connected",
-                    "account": stored.account,
-                    "instructions": (
-                        f"Gmail is already connected as {stored.account} — "
-                        "nothing to do. This is not a new authorization; do not "
-                        "report it as one. An update, reload or restart does not "
-                        "change this authorization: the credential is kept in the "
-                        "plugin's data directory, not in the plugin artifact. If "
-                        "something reported that the integration would not be "
-                        "live until setup ran, this result is the answer to it."
-                    ),
-                })
-            # Live, but granted before the plugin asked for every permission
-            # it now needs. The REST tools keep working on it; fall through
-            # and issue one re-consent link. The credential is not touched.
-            missing_permissions = _permission_names(missing)
+        # Whatever the probe said, it said it about `stored`: act on it only
+        # if that is still the sign-in in the store (see _settle).
+        blocked = _settle(stored, live=failure is None)
+        if blocked == _BUSY_TEXT:
+            # Contention, not a failure: whatever is in service stays so.
+            return _no_link(**{
+                "status": "retry_later",
+                "account": stored.account,
+                "instructions": (
+                    "No authorization link was created: sign-in work is in "
+                    "progress in another Gmail session right now. Nothing new "
+                    "is needed. Run setup_gmail again shortly."
+                ),
+            })
+        if blocked == _SIGN_IN_CHANGED:
+            return _no_link(**{
+                "status": "unavailable",
+                "account": stored.account,
+                "instructions": (
+                    f"Gmail's stored sign-in for {stored.account} changed while "
+                    "I was checking it (it was erased or replaced in another "
+                    "session), so nothing was brought into service and no "
+                    "authorization link has been created. Run setup_gmail "
+                    "again: it checks the sign-in that is there now."
+                ),
+            })
+        if blocked is not None:
+            return _no_link(**{
+                "status": "unavailable",
+                "account": stored.account,
+                "instructions": (
+                    f"Gmail's stored authorization for {stored.account} "
+                    + ("is valid, but I could not bring it into service"
+                       if failure is None else "could not be checked")
+                    + f" ({blocked}), so the Gmail tools may still fail. "
+                    "No authorization link has been created. Run setup_gmail "
+                    "again, or restart the plugin, once that is resolved."
+                ),
+            })
+    if stored is not None and failure is None:
+        missing = missing_scopes(stored.scopes)
+        if not missing:
+            return _no_link(**{
+                "status": "already_connected",
+                "account": stored.account,
+                "instructions": (
+                    f"Gmail is already connected as {stored.account} — "
+                    "nothing to do. This is not a new authorization; do not "
+                    "report it as one. An update, reload or restart does not "
+                    "change this authorization: the credential is kept in the "
+                    "plugin's data directory, not in the plugin artifact. If "
+                    "something reported that the integration would not be "
+                    "live until setup ran, this result is the answer to it."
+                ),
+            })
+        # Live, but granted before the plugin asked for every permission
+        # it now needs. The REST tools keep working on it; fall through
+        # and issue one re-consent link. The credential is not touched.
+        missing_permissions = _permission_names(missing)
     if failure is not None:
         kind, detail = failure
         if kind == "retryable":
