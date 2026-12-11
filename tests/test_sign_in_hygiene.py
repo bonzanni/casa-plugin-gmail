@@ -585,3 +585,76 @@ def test_a_pending_link_from_before_an_erase_is_named_as_unable_to_connect(
     assert out["status"] == "already_pending"
     assert "before Gmail was erased" in out["instructions"]
     assert "cannot connect" in out["instructions"]
+    assert "has not been erased since it was created" in out["instructions"]
+    assert "two live authorizations" not in out["instructions"]
+
+
+# ── Round 3: setup and the collect lock ────────────────────────────────────
+
+def _list_send_as_requests(monkeypatch, server):
+    """A recording Gmail client in place of the real one; returns its log."""
+    requests = []
+
+    class _Client:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: requests.append(name) or []
+    monkeypatch.setattr(server, "_client", _Client())
+    return requests
+
+
+def test_setup_waiting_out_another_sessions_sign_in_work_says_retry_later(tmp_path, monkeypatch):
+    """Gmail is in service; another session holds the collect lock past
+    setup's wait. Setup answers retry_later and does not say the tools fail,
+    and the session goes on serving calls."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    requests = _list_send_as_requests(monkeypatch, server)
+    monkeypatch.setattr(server, "RECOVERY_WAIT_S", 0.1)
+    with auth_flow.collect_lock(d) as held:                 # the other session
+        assert held
+        out = json.loads(server.setup_gmail())
+        assert out["status"] == "retry_later", out
+        assert "sign-in work" in out["instructions"]
+        assert "will still fail" not in out["instructions"]
+        server.list_send_as()
+    assert requests == ["list_send_as"]
+
+
+def test_setup_rereads_the_sign_in_after_waiting_for_the_lock(tmp_path, monkeypatch):
+    """A collect pass in another session holds the lock and promotes a new
+    sign-in while setup waits for it: setup must see the new one."""
+    import threading
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a, cb = _wire(monkeypatch, OP, g, d), _Casa()
+    server = _server_for(monkeypatch, a, cb)
+    assert a.load_active() is True
+    other = _wire(monkeypatch, OP, g, d)
+    auth_flow.start(other, cb)
+    cb.redirect(cb.last, "c1")
+    g.codes["c1"] = ("rt-new", OP)
+    exchanging, go = threading.Event(), threading.Event()
+
+    def slow_exchange(code, redirect_uri):
+        exchanging.set()
+        assert go.wait(5)
+        return g.exchange(code, redirect_uri)
+    other.exchange_code = slow_exchange
+    collector = threading.Thread(target=auth_flow.collect_pass, args=(other, cb), daemon=True)
+    collector.start()
+    assert exchanging.wait(5)                                # it holds the lock now
+    real_sleep, main = auth_flow.time.sleep, threading.current_thread()
+
+    def sleep(seconds):
+        if threading.current_thread() is main and not go.is_set():
+            go.set()                                         # setup is waiting: let it finish
+            collector.join(5)
+        real_sleep(seconds)
+    monkeypatch.setattr(auth_flow.time, "sleep", sleep)
+    out = json.loads(server.setup_gmail())
+    assert go.is_set() and not collector.is_alive()
+    assert a.store.load_active().refresh_token == "rt-new"
+    assert out["status"] == "unavailable" and "changed while" in out["instructions"], out

@@ -360,7 +360,9 @@ def _bring_into_service(cred) -> str | None:
     longer the one the probe checked (erased, or replaced, in another session
     meanwhile), nothing is activated and the answer is `_SIGN_IN_CHANGED`.
     The shortcut for a process already in service on it comes after that
-    comparison, so an erase during the probe is never "connected".
+    comparison, so an erase during the probe is never "connected". A lock
+    still held by another session after RECOVERY_WAIT_S is `_BUSY_TEXT`, which
+    setup answers with retry_later: contention, not a failure.
 
     Activation is allowed to fail (the hook may raise), and then the answer is
     NOT "connected". It is not a Google problem either, so it is not
@@ -558,6 +560,17 @@ def setup_gmail() -> str:
             # into service before saying so — otherwise "already connected"
             # would be true of the store and false of every Gmail tool.
             blocked = _bring_into_service(stored)
+            if blocked == _BUSY_TEXT:
+                # Contention, not a failure: whatever is in service stays so.
+                return _no_link(**{
+                    "status": "retry_later",
+                    "account": stored.account,
+                    "instructions": (
+                        "No authorization link was created: sign-in work is in "
+                        "progress in another Gmail session right now. Nothing new "
+                        "is needed. Run setup_gmail again shortly."
+                    ),
+                })
             if blocked == _SIGN_IN_CHANGED:
                 return _no_link(**{
                     "status": "unavailable",
@@ -662,15 +675,13 @@ def setup_gmail() -> str:
                 "redirect_uri": _cb.resolve().redirect_uri,
                 "instructions": (
                     "An authorization link for Gmail was already created and "
-                    "handed to Casa, and it is still outstanding — no new link "
-                    "has been created, because a second one would leave two "
-                    "live authorizations. If the user has that link, they "
-                    "should use it. If they never received it or no longer "
-                    "have it, run setup_gmail again once it expires (30 "
-                    "minutes after it was created) and a fresh one will be "
-                    "made. A link created before Gmail was erased cannot connect "
-                    "any more: if Gmail was erased since, run setup_gmail again "
-                    "once that link has been collected or has expired. If Google "
+                    "handed to Casa, and it is still outstanding, so no new "
+                    "link has been created. If the user has that link and "
+                    "Gmail has not been erased since it was created, they "
+                    "should use it: a link created before Gmail was erased "
+                    "cannot connect. Otherwise run setup_gmail again once that "
+                    "link has been collected or has expired (30 minutes after "
+                    "it was created), and a fresh one will be made. If Google "
                     "reports redirect_uri_mismatch, register "
                     "the redirect_uri above with the OAuth client."
                 ),
