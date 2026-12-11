@@ -21,7 +21,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from auth import (GmailAuth, RefreshConfigError, RefreshRetryable,
-                  RefreshScopeError, RefreshTerminal, SCOPES, missing_scopes)
+                  RefreshScopeError, RefreshTerminal, missing_scopes)
 from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
 from attachments import AttachmentManager
 import sent_log
@@ -675,11 +675,10 @@ def setup_gmail() -> str:
                 ),
             })
         if kind == "scope":
-            # Google refused a scope this grant does not carry: a re-consent
-            # fixes that. What it lacks is read from the recorded grant (all
-            # of them if it records every one: Google did not say which).
-            missing_permissions = _permission_names(
-                missing_scopes(stored.scopes) or SCOPES)
+            # Google refused a scope the refresh asked for: a re-consent
+            # fixes that. Only scopes the recorded grant lacks are named as
+            # missing; Google does not say which one it refused.
+            missing_permissions = _permission_names(missing_scopes(stored.scopes))
             refused_scope = detail
         else:
             # Terminal (revoked / invalid_grant): the connection is genuinely
@@ -735,8 +734,9 @@ def setup_gmail() -> str:
                     f"({dead_credential}), so it does need authorizing again."
                     if dead_credential is not None else "") + (
                     f" Google refused the refresh ({refused_scope}); "
-                    "re-consent is needed to renew access, and the new link "
-                    f"asks for {', '.join(missing_permissions)}."
+                    "re-consent is needed to renew access"
+                    + (f", and the new link asks for {', '.join(missing_permissions)}."
+                       if missing_permissions else ".")
                     if refused_scope is not None else
                     " Gmail still works on the current authorization; the new "
                     "one adds permissions it lacks ("
@@ -747,15 +747,17 @@ def setup_gmail() -> str:
     if missing_permissions is not None:
         result["status"] = "permissions_update_needed"
         result["missing_permissions"] = missing_permissions
+        named = f" ({', '.join(missing_permissions)})" if missing_permissions else ""
         result["instructions"] = (
             (f"Google refused the refresh ({refused_scope}); re-consent is "
-             "needed to renew access"
+             f"needed to renew access{named}. The link handed to Casa asks "
+             "for it once"
              if refused_scope is not None else
              "Gmail is connected and keeps working, but it needs a permission "
-             "this authorization does not include")
-            + f" ({', '.join(missing_permissions)}). The link handed to Casa "
-            "asks for it once; the user should open it and leave every "
-            f"permission ticked. {result['instructions']}"
+             f"this authorization does not include{named}. The link handed to "
+             "Casa asks for it once")
+            + "; the user should open it and leave every permission ticked. "
+            f"{result['instructions']}"
         )
     if dead_credential is not None:
         result["status"] = "reauthorization_needed"

@@ -1028,7 +1028,6 @@ def test_refresh_invalid_scope_issues_link(monkeypatch):
     assert result["status"] == "permissions_update_needed"
     assert len(calls) == 1
     _assert_handed_over(result)
-    assert result["missing_permissions"]
     assert "redirect_uri" in result
     mock_auth.store.remove_active.assert_not_called()
     # The refresh failed: nothing says Gmail works, and the refusal is named.
@@ -1036,6 +1035,10 @@ def test_refresh_invalid_scope_issues_link(monkeypatch):
     assert "Google refused the refresh" in result["instructions"]
     assert "re-consent is needed to renew access" in result["instructions"]
     assert "cannot be used" not in result["instructions"]   # a warm session still reads
+    # The grant records every scope, and Google did not say which it
+    # refused: nothing is named as missing.
+    assert result["missing_permissions"] == []
+    assert "()" not in result["instructions"]
 
 
 def test_refused_scope_link_not_handed_over_does_not_say_gmail_works(monkeypatch, broker):
@@ -1053,6 +1056,7 @@ def test_refused_scope_link_not_handed_over_does_not_say_gmail_works(monkeypatch
     assert "Google refused the refresh" in result["instructions"]
     assert "re-consent is needed to renew access" in result["instructions"]
     assert "cannot be used" not in result["instructions"]
+    assert "gmail.compose" not in result["instructions"]       # not known to be missing
 
 
 def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
