@@ -328,7 +328,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.17.1"
+    assert manifest["version"] == "0.18.0"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -1893,7 +1893,7 @@ def test_kinds_casa_sends_as_they_are(monkeypatch, tmp_path, outbox, file_broker
 
 
 @pytest.mark.parametrize("name, data", [
-    ("offerte.docx", b"PK\x03\x04" + b"word" * 10),      # a type Casa has no kind for
+    ("offerte.docx", b"PK\x03\x04" + b"word" * 10),      # zip bytes, no Office package
     ("broken.pdf", b"<html>not a pdf</html>"),            # the name lies about the bytes
     ("latin1.txt", b"caf\xe9"),                           # not UTF-8
     ("no extension", b"data"),
@@ -1913,6 +1913,181 @@ def test_anything_else_arrives_zipped_under_its_own_name(
         assert z.namelist() == [name]
         assert z.read(name) == data
     assert out["sent_as"] == name + ".zip"
+
+
+def _office_file(name, extra=b"", size=None):
+    """A minimal Office Open XML package: a zip whose items include
+    [Content_Types].xml, as Word, Excel and PowerPoint write it. With `size`,
+    a stored padding item makes the package exactly that many bytes."""
+    import io
+    import zipfile
+
+    def build(pad):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types/>')
+            z.writestr("word/document.xml" if name.endswith(".docx") else "doc.xml",
+                       "<doc/>")
+            if pad:
+                z.writestr("media/blob.bin", pad, compress_type=zipfile.ZIP_STORED)
+        return buf.getvalue()
+
+    if size is None:
+        return build(extra)
+    overhead = len(build(b"\0")) - 1
+    data = build(b"\0" * (size - overhead))
+    assert len(data) == size
+    return data
+
+
+def _plain_zip():
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("notes.txt", "hello")
+    return buf.getvalue()
+
+
+_MP3_ID3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\0" * 16
+_MP3_FRAME = b"\xff\xfb\x90\x64" + b"\0" * 16
+_OGG_OPUS = b"OggS" + b"\0" * 24 + b"OpusHead" + b"\0" * 16
+
+
+def _goes_as_is(name, data, kind):
+    import server
+    assert server._chat_form(name, data) == (kind, name, data)
+
+
+def _goes_zipped(name, data):
+    import io
+    import zipfile
+    import server
+    kind, sent_as, payload = server._chat_form(name, data)
+    assert (kind, sent_as) == ("zip", name + ".zip")
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        assert z.namelist() == [name] and z.read(name) == data
+
+
+@pytest.mark.parametrize("name", ["offerte.docx", "Budget 2026.XLSX", "slides.pptx"])
+def test_word_excel_and_powerpoint_files_arrive_as_they_are(
+        monkeypatch, tmp_path, outbox, file_broker, name):
+    import server
+    data = _office_file(name)
+    _chat_att(monkeypatch, tmp_path, name, data)
+    out = json.loads(server.send_attachment_to_chat("m1", "a1"))
+    [d] = file_broker.deposits
+    assert (d["kind"], d["filename"], d["bytes"]) == ("office", name, data)
+    assert d["path"].endswith(os.path.splitext(name)[1].lower())
+    assert (out["kind"], out["sent_as"]) == ("office", name)
+
+
+def test_an_office_package_is_office_as_docx_and_zip_as_zip():
+    data = _office_file("x.docx")
+    _goes_as_is("x.docx", data, "office")
+    _goes_as_is("x.zip", data, "zip")
+
+
+# Each case: the control goes as `office`; the same bytes under the other
+# suffix, or other bytes under the same suffix, go zipped.
+@pytest.mark.parametrize("control, fallback", [
+    (("a.docx", _office_file("a.docx")), ("a.docx", _plain_zip())),
+    (("a.docx", _office_file("a.docx")),
+     ("a.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 64)),   # password: not a zip
+    (("a.xlsx", _office_file("a.xlsx")), ("a.xlsx", b"PK\x03\x04[Content_Types].xml")),
+    (("a.pptx", _office_file("a.pptx")),
+     ("a.pptx", b"MZ" + b"\0" * 40 + b"[Content_Types].xml")),          # the name, not a zip
+    (("a.docx", _office_file("a.docx")), ("a.doc", _office_file("a.docx"))),
+    (("a.docx", _office_file("a.docx")), ("a.docm", _office_file("a.docx"))),
+], ids=["plain-zip", "password-protected", "under-30-bytes", "not-a-zip", "doc", "docm"])
+def test_only_office_packages_with_office_suffixes_go_as_office(control, fallback):
+    _goes_as_is(*control, "office")
+    _goes_zipped(*fallback)
+
+
+def test_an_office_file_at_the_20_mb_limit_is_sent_and_one_byte_over_is_refused(
+        monkeypatch, tmp_path, outbox, file_broker):
+    """Gmail's reported size decides first: one byte over 20 MB is refused
+    before the download; exactly 20 MB is sent as it is."""
+    import server
+    limit = 20 * 1024 * 1024
+    data = _office_file("big.docx", size=limit)
+    _chat_att(monkeypatch, tmp_path, "big.docx", data)
+    out = json.loads(server.send_attachment_to_chat("m1", "a1"))
+    [d] = file_broker.deposits
+    assert (out["kind"], d["filename"], d["bytes"]) == ("office", "big.docx", data)
+    file_broker.deposits.clear()
+    for f in os.listdir(outbox):
+        os.unlink(outbox / f)
+    mc = _chat_att(monkeypatch, tmp_path, "big.docx", data, size=limit + 1)
+    with pytest.raises(ValueError, match="20 MB"):
+        server.send_attachment_to_chat("m1", "a1")
+    mc.get_attachment_data.assert_not_called()
+    assert file_broker.deposits == [] and os.listdir(outbox) == []
+
+
+def test_office_bytes_at_the_cap_go_as_office_and_one_byte_over_go_zipped():
+    """When Gmail's size says 20 MB or less but the bytes are more, the file
+    fits no kind and is wrapped, as an over-cap photo is."""
+    limit = 20 * 1024 * 1024
+    _goes_as_is("big.docx", _office_file("big.docx", size=limit), "office")
+    _goes_zipped("big.docx", _office_file("big.docx", size=limit + 1))
+
+
+def test_mt940_text_at_the_5_mb_cap_goes_as_text_and_one_byte_over_goes_zipped():
+    limit = 5 * 1024 * 1024
+    line = b":61:2612111211D12,00NTRF\r\n"
+    body = (line * (limit // len(line) + 1))[:limit]
+    _goes_as_is("statement.sta", body, "text")
+    _goes_zipped("statement.sta", body + b"x")
+
+
+@pytest.mark.parametrize("control, fallback", [
+    (("statement.sta", b":20:STARTUMSE\r\n:25:12345678/0001\r\n"),
+     ("statement.sta", b"\x00\x01binary")),
+    (("statement.940", b":20:940S\n:61:2612111211D12,00NTRF\n"),
+     ("statement.940", b"\x00\x01binary")),
+], ids=["sta", "940"])
+def test_mt940_statements_go_as_text_unless_the_bytes_are_not_text(control, fallback):
+    _goes_as_is(*control, "text")
+    _goes_zipped(*fallback)
+
+
+# Each case: a valid MP3 goes as `audio`; the same name with bytes that fail
+# Casa's check, or the same valid bytes under an Ogg suffix, go zipped.
+@pytest.mark.parametrize("control, fallback", [
+    (("song.mp3", _MP3_ID3), ("song.mp3", b"ID" + b"\0" * 16)),
+    (("raw.MP3", _MP3_FRAME), ("raw.MP3", b"\xff\xf1\x50\x80" + b"\0" * 16)),   # ADTS AAC
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xff\xfb\x90")),                    # too short
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xff\xfb\x00\x64" + b"\0" * 16)),   # free bitrate
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xff\xfb\x9c\x64" + b"\0" * 16)),   # reserved rate
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xff\xeb\x90\x64" + b"\0" * 16)),   # reserved version
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xff\x1b\x90\x64" + b"\0" * 16)),   # no frame sync
+    (("raw.mp3", _MP3_FRAME), ("raw.mp3", b"\xfe\xfb\x90\x64" + b"\0" * 16)),   # no 0xFF
+    (("song.mp3", _MP3_ID3), ("song.ogg", _MP3_ID3)),
+    (("song.mp3", _MP3_ID3), ("song.oga", _MP3_ID3)),
+    (("song.mp3", _MP3_ID3), ("memo.ogg", _OGG_OPUS)),     # Casa's voice kind: stays a file
+], ids=["id3", "aac-as-mp3", "short-mp3", "free-bitrate", "reserved-sample-rate",
+        "reserved-version", "no-sync", "no-ff", "ogg-suffix", "oga-suffix", "ogg-opus"])
+def test_only_valid_mp3s_go_as_audio(control, fallback):
+    _goes_as_is(*control, "audio")
+    _goes_zipped(*fallback)
+
+
+def test_chat_kinds_match_casas_table():
+    """Extensions and caps as Casa's media_policies.py has them (Casa 0.395.0);
+    a change on either side shows up here. `voice` is left out on purpose."""
+    import server
+    mb = 1024 * 1024
+    assert {k: (set(e), c) for k, (e, c) in server.CHAT_KINDS.items()} == {
+        "document": ({".pdf"}, 20 * mb),
+        "photo": ({".jpg", ".jpeg", ".png"}, 10 * mb),
+        "audio": ({".mp3"}, 20 * mb),
+        "zip": ({".zip"}, 20 * mb),
+        "text": ({".txt", ".md", ".csv", ".log", ".json", ".yaml", ".yml",
+                  ".sta", ".940"}, 5 * mb),
+        "office": ({".docx", ".xlsx", ".pptx"}, 20 * mb),
+    }
 
 
 def test_over_20_mb_is_refused_before_it_is_downloaded(
@@ -1961,7 +2136,10 @@ def test_the_kind_rules_are_casas(monkeypatch):
         assert set(exts) <= policy.extensions and cap == policy.size_cap
     samples = [b"", b"%PDF-1", b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"PK\x03\x04",
                b"PK\x03\x04" + b"\0" * 26, b"PK\x05\x06" + b"\0" * 18, b"plain\n",
-               b"caf\xe9", b"esc\x1b[0m", b"\xef\xbb\xbfbom"]
+               b"caf\xe9", b"esc\x1b[0m", b"\xef\xbb\xbfbom",
+               b"PK\x03\x04" + b"\0" * 26 + b"[Content_Types].xml",
+               b"PK\x03\x04[Content_Types].xml", b"ID3\x04", b"\xff\xfb\x90\x64",
+               b"\xff\xf1\x50\x80", b"\xff\xfb", b"\xff\xfb\x00\x64"]
     for kind in server.CHAT_KINDS:
         for s in samples:
             assert server._fits_kind(kind, s) == casa.MEDIA_POLICIES[kind].accepts(s), (kind, s)
