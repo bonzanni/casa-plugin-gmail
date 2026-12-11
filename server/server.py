@@ -175,7 +175,9 @@ def _recover() -> str | None:
     """Bring the stored credential into service if this process has not yet.
 
     A process in service first checks that its credential was read in the
-    current sign-in epoch. A full erase in any session raises the epoch, and
+    current sign-in epoch, and that it is still the stored one: a re-consent
+    collected in another session is adopted here, before the call sends the
+    grant it replaced. A full erase in any session raises the epoch, and
     nothing at Google ends the erased sign-in, so this process then leaves
     service and recovers like a fresh one: onto a sign-in made after the
     erase, or none. A sign-in file that cannot be read just now changes
@@ -196,6 +198,19 @@ def _recover() -> str | None:
         _auth.deactivate()
         _client = None
         _authenticated = False
+    if _authenticated and _replaced_elsewhere():
+        # Another session stored a new grant (a re-consent), so the one in
+        # service is likely rejected by now. Adopt the stored one through the
+        # usual load (account check, refresh, epoch read under the lock); if
+        # it cannot be brought into service now, the one in service stays and
+        # a later call tries again.
+        try:
+            with collect_lock(_auth.store.dir) as held:
+                if held:
+                    _auth.load_active()
+        except Exception as exc:
+            print(f"Gmail plugin: could not adopt the stored sign-in ({exc}).",
+                  file=sys.stderr)
     if _authenticated:
         return None
     try:
@@ -210,6 +225,16 @@ def _recover() -> str | None:
     # is the operator's copy.
     print(f"Gmail plugin: credential recovery — {outcome}.", file=sys.stderr)
     return outcome
+
+
+def _replaced_elsewhere() -> bool:
+    """True when the stored sign-in is another grant than the one in service."""
+    try:
+        stored = _auth.store.load_active()
+    except Exception:
+        return False
+    return (stored is not None
+            and stored.refresh_token != _auth.active_refresh_token)
 
 
 _BUSY_TEXT = ("another Gmail process is finishing its sign-in work right now")
@@ -367,8 +392,7 @@ def _settle(cred, live: bool) -> str | None:
                 return _SIGN_IN_CHANGED
             in_service = (_authenticated
                           and _auth.active_generation == current.generation
-                          and getattr(_auth.credentials, "refresh_token", None)
-                          == current.refresh_token)
+                          and _auth.active_refresh_token == current.refresh_token)
             if live and not in_service:
                 _auth.activate(current)
     except Exception as exc:

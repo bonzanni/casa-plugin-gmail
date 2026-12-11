@@ -824,7 +824,7 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -864,7 +864,7 @@ def _connected_auth(monkeypatch, probe_error=None):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -916,7 +916,7 @@ def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = legacy
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
@@ -949,7 +949,7 @@ def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=partial)
@@ -992,7 +992,7 @@ def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1059,7 +1059,7 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1262,7 +1262,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="someone.else@example.com")
@@ -1309,7 +1309,7 @@ def _restart_auth(monkeypatch, tmp_path, probe_error=None, activate_error=None):
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = cred
     mock_auth.store.dir = tmp_path          # setup activates under the collect lock there
     if probe_error is not None:
@@ -1487,7 +1487,7 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
     mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
-    mock_auth.credentials.refresh_token = "rt"
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)

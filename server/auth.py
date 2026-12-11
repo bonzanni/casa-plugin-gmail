@@ -154,6 +154,7 @@ class GmailAuth:
         self._credentials = None
         self._active_scopes: tuple[str, ...] = ()
         self._active_generation: float | None = None
+        self._active_refresh_token: str | None = None
         # The sign-in epoch the credential in service was read in (see
         # activate). 0 before any activation: the epoch of a store no erase
         # has touched.
@@ -374,6 +375,7 @@ class GmailAuth:
             cred.refresh_token, cred.scopes)
         self._active_scopes = cred.scopes
         self._active_generation = cred.generation
+        self._active_refresh_token = cred.refresh_token
         if self.on_activate is not None:
             self.on_activate()
 
@@ -529,6 +531,11 @@ class GmailAuth:
         return self._active_generation
 
     @property
+    def active_refresh_token(self) -> str | None:
+        """The refresh token of the credential in service; None before activation."""
+        return self._active_refresh_token
+
+    @property
     def active_scopes(self) -> tuple[str, ...]:
         """The scopes recorded on the active credential; () before activation
         and for a legacy record."""
@@ -556,3 +563,4 @@ class GmailAuth:
         self._credentials = None
         self._active_scopes = ()
         self._active_generation = None
+        self._active_refresh_token = None

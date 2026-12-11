@@ -730,3 +730,44 @@ def test_setup_puts_the_stored_grant_into_service_when_another_shares_its_genera
     out = json.loads(server.setup_gmail())
     assert out["status"] == "already_connected", out
     assert a.credentials.refresh_token == "rt-twin"
+
+
+# ── Round 6 ───────────────────────────────────────────────────────────────
+
+def test_a_running_session_switches_to_a_re_consent_collected_in_another(
+        tmp_path, monkeypatch, revokes):
+    """Process A is in service; process B collects a re-consent for the same
+    account and the old grant is rejected. A's next ordinary Gmail calls, with
+    no setup_gmail in between, use the replacement."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    used = []
+
+    class _Client:
+        def list_send_as(self):
+            used.append(server._auth.credentials.refresh_token)
+            return []
+    monkeypatch.setattr(server, "_client", _Client())
+    server.list_send_as()
+    _sign_in_elsewhere(monkeypatch, g, d, _Casa(), "rt-new")          # process B
+    g.dead.add("rt-op")
+    monkeypatch.setenv("GMAIL_USER_EMAIL", OP)                         # back in A
+    server.list_send_as()
+    server.list_send_as()
+    assert used == ["rt-op", "rt-new", "rt-new"]
+
+
+def test_a_running_session_keeps_its_grant_when_the_stored_one_is_for_another_account(
+        tmp_path, monkeypatch, revokes):
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True
+    _stored(d, g.issue("rt-jo", JO), JO)
+    requests = _list_send_as_requests(monkeypatch, server)
+    server.list_send_as()
+    assert requests == ["list_send_as"] and a.credentials.refresh_token == "rt-op"
