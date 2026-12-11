@@ -97,6 +97,8 @@ def test_every_quoted_diagnostic_matches_its_source():
          "Authorization was not granted ({error}). Nothing has changed."),
         ("server/auth_flow.py", "That authorization was granted by "),
         ("server/auth_flow.py", "No authorization result was waiting"),
+        ("server/auth_flow.py",
+         "A sign-in result that may date from before Gmail was erased was "),
     ]
     readme = _read(README)
     for source, fragment in pairs:

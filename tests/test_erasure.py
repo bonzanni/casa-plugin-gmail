@@ -15,7 +15,7 @@ import erasure
 import sent_log
 from auth_flow import LOCK_NAME, collect_lock
 from test_sent_log import _SPAWN, _WAIT, _end, _record_until_stopped, _wait_for
-from token_store import Credential, TokenStore
+from token_store import EPOCH_NAME, Credential, TokenStore
 
 
 def _populated(tmp_path, *, staged=False):
@@ -296,6 +296,36 @@ def test_the_cleanup_timer_waits_for_an_erase_in_its_own_process(tmp_path, monke
                     "erase walked during the cleanup": False}
     assert not timer.is_alive() and walking.is_set()
     assert result["erasure"] == "complete"
+
+
+def test_the_full_erase_leaves_only_the_locks_and_the_epoch(tmp_path):
+    store = _populated(tmp_path, staged=True)
+    result = erasure.erase(store, keep_sign_in=False)
+    assert result["erasure"] == "complete", result["report"]
+    assert _names(tmp_path) == sorted(_LOCKS + [EPOCH_NAME])
+    assert store.epoch() == 1
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_no_erase_deletes_the_epoch(tmp_path, keep_sign_in):
+    """Back at 0 it would let every link from before an earlier erase connect."""
+    store = _populated(tmp_path)
+    store.bump_epoch()
+    assert erasure.erase(store, keep_sign_in=keep_sign_in)["erasure"] == "complete"
+    assert store.epoch() == (1 if keep_sign_in else 2)
+
+
+def test_an_erase_that_cannot_raise_the_epoch_deletes_nothing(tmp_path, monkeypatch):
+    store = _populated(tmp_path)
+    before = _names(tmp_path)
+
+    def broken():
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(store, "bump_epoch", broken)
+    result = erasure.erase(store, keep_sign_in=False)
+    assert result["erasure"] == "incomplete"
+    assert "Nothing was deleted" in result["report"]
+    assert _names(tmp_path) == sorted(set(before) | {LOCK_NAME, sent_log.SENDS_LOCK_NAME})
 
 
 def test_a_missing_data_directory_is_nothing_to_erase(tmp_path):

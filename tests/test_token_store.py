@@ -334,3 +334,18 @@ def test_malformed_scopes_load_as_empty(tmp_path):
     (Path(tmp_path) / "oauth_token.json").write_text(json.dumps({
         "v": 3, "refresh_token": "rt", "scopes": "gmail.modify"}))
     assert store(tmp_path).load_active().scopes == ()
+
+
+def test_epoch_starts_at_zero_and_bumps_durably(tmp_path):
+    s = store(tmp_path)
+    assert s.epoch() == 0
+    assert s.bump_epoch() == 1 and s.bump_epoch() == 2
+    assert store(tmp_path).epoch() == 2
+
+
+@pytest.mark.parametrize("content", ["", "not json", "1.5", '"3"', "true", "null", "[1]"])
+def test_an_epoch_file_without_an_integer_raises(tmp_path, content):
+    """Guessing 0 would bring links from before an erase back into use."""
+    (tmp_path / "sign_in_epoch").write_text(content)
+    with pytest.raises(ValueError):
+        store(tmp_path).epoch()

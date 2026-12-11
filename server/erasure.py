@@ -15,16 +15,18 @@ report says how to withdraw the access at Google by hand.
 
 Two kinds, one walk over the data directory:
 
-* ``erase_everything`` (``casa.eraseTool``) deletes everything in
-  ``CLAUDE_PLUGIN_DATA``, the stored sign-in included, whether or not it can
-  be read.
+* ``erase_everything`` (``casa.eraseTool``) first raises the sign-in epoch, so
+  no sign-in link minted before it connects afterwards, then deletes
+  everything in ``CLAUDE_PLUGIN_DATA``, the stored sign-in included, whether
+  or not it can be read.
 * ``erase_data`` (``casa.eraseDataOnlyTool``) deletes everything EXCEPT the
   sign-in files (the token store), so a reinstall carries on without
   authorizing again.
 
 Both kinds leave the three lock files (the collect lock, the sent log's and
 the sends lock): they are empty, and other server processes may be holding
-or waiting on them.
+or waiting on them. Both leave the epoch: back at 0 it would let every link
+from before an erase connect again.
 
 Neither runs while an email is being sent, in any server process: every
 send holds the sends lock (shared) from before its duplicate check, its
@@ -44,7 +46,7 @@ from pathlib import Path
 
 import sent_log
 from auth_flow import LOCK_NAME, collect_lock
-from token_store import ACTIVE_NAME, NOTICE_NAME, STAGED_NAME
+from token_store import ACTIVE_NAME, EPOCH_NAME, NOTICE_NAME, STAGED_NAME
 
 PERMISSIONS_PAGE = "https://myaccount.google.com/permissions"
 
@@ -52,8 +54,9 @@ PERMISSIONS_PAGE = "https://myaccount.google.com/permissions"
 # signed in, plus the notices that report a sign-in's outcome.
 SIGN_IN_FILES = frozenset({ACTIVE_NAME, STAGED_NAME, NOTICE_NAME})
 
-# What no erase deletes: the collect lock, the sent log's lock and the sends lock.
-LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME})
+# What no erase deletes: the collect lock, the sent log's lock, the sends lock
+# and the sign-in epoch.
+LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME, EPOCH_NAME})
 
 # The sent log, as the server names it. Its lock is found from its place in
 # the data directory, so the erase needs the path and no log object.
@@ -119,6 +122,13 @@ def _erase(store, data_dir: Path, keep_sign_in: bool, before_delete) -> dict:
                 "now. Run the erase again in a moment."))
         keep = set(SIGN_IN_FILES) if keep_sign_in else set()
         lines = []
+        if not keep_sign_in:
+            try:
+                store.bump_epoch()          # first: from here no older link connects
+            except (OSError, ValueError) as exc:
+                return _result(False, (
+                    f"Nothing was deleted: the erase could not record itself ({exc}). "
+                    "Run the erase again."))
         with sent_log.log_lock(str(data_dir / _SENT_LOG_NAME)):
             if before_delete is not None:
                 before_delete()

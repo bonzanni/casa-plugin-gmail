@@ -21,6 +21,7 @@ from pathlib import Path
 ACTIVE_NAME = "oauth_token.json"
 STAGED_NAME = "oauth_token.staged.json"
 NOTICE_NAME = "pending_notices.json"
+EPOCH_NAME = "sign_in_epoch"          # an integer; 0 when absent; no erase deletes it
 SCHEMA_VERSION = 3
 
 # How many times a pending notice may be offered before it is retired for good
@@ -102,10 +103,37 @@ class TokenStore:
         self._active = self._dir / ACTIVE_NAME
         self._staged = self._dir / STAGED_NAME
         self._notices = self._dir / NOTICE_NAME
+        self._epoch = self._dir / EPOCH_NAME
 
     @property
     def dir(self) -> Path:
         return self._dir
+
+    # A full erase raises the sign-in epoch first. A sign-in link carries the
+    # epoch it was minted in, and the collect pass exchanges only a link of the
+    # current one, so nothing from before an erase connects after it.
+
+    def epoch(self) -> int:
+        """The current sign-in epoch; 0 when the file is absent.
+
+        Raises ValueError (or OSError) when the file is there and holds no
+        integer: guessing 0 would bring links from before an erase back into
+        use. Unlike the sign-in files, this one is never read leniently.
+        """
+        try:
+            value = json.loads(self._epoch.read_text())
+        except FileNotFoundError:
+            return 0
+        if type(value) is not int:
+            raise ValueError(f"{EPOCH_NAME} holds no integer")
+        return value
+
+    def bump_epoch(self) -> int:
+        """Raise the epoch, durably. Returns the new one."""
+        n = self.epoch() + 1
+        self._dir.mkdir(parents=True, exist_ok=True)
+        _durable_write(self._epoch, n)
+        return n
 
     def load_active(self) -> Credential | None:
         return _read(self._active)

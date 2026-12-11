@@ -104,7 +104,20 @@ def parse_callback_query(pairs) -> tuple[str | None, str | None]:
     return None, errors[0]
 
 
-MINT_META = {"kind": "gmail-oauth", "v": 1}
+MINT_META = {"kind": "gmail-oauth", "v": 1}      # start() adds "epoch"
+
+OLD_SIGN_IN_TEXT = ("A sign-in result that may date from before Gmail was erased was "
+                    "discarded. Run setup_gmail to see whether anything is needed.")
+
+
+def attempt_epoch(rec: dict) -> int:
+    """The sign-in epoch a link was minted in: `rec["meta"]["epoch"]` when it
+    is an int, else 0 (a link from 0.18.0 or earlier says nothing, and counts
+    as minted before the first erase)."""
+    meta = rec.get("meta")
+    if isinstance(meta, dict) and type(meta.get("epoch")) is int:
+        return meta["epoch"]
+    return 0
 
 
 def start(auth, cb) -> dict:
@@ -112,10 +125,14 @@ def start(auth, cb) -> dict:
 
     No local flow store: only a state we minted can produce a result, and the
     result's filename IS that state's hash, so CSRF protection is structural.
+    The link carries the sign-in epoch it was minted in (Casa copies the meta
+    into the attempt record); the collect pass exchanges only a link of the
+    current epoch. Takes no lock: an erase that raises the epoch after this
+    read leaves the link a pre-erase one, and it is refused.
     """
     route = cb.resolve()
     state = secrets.token_urlsafe(32)
-    cb.mint(state, dict(MINT_META))
+    cb.mint(state, {**MINT_META, "epoch": auth.store.epoch()})
     return {
         "auth_url": auth.build_auth_url(route.redirect_uri, state),
         "redirect_uri": route.redirect_uri,
@@ -413,6 +430,7 @@ def _locked_pass(auth, cb) -> dict:
         out["promoted"] = True
 
     committed = _committed_generation(auth.store.load_active())
+    epoch = auth.store.epoch()            # no erase can raise it during the pass: it holds the lock
 
     for rec in cb.attempts():
         h = rec["state_hash"]
@@ -428,6 +446,12 @@ def _locked_pass(auth, cb) -> dict:
             reason = _DONE_TEXT.get(rec.get("outcome"), "that authorization ended")
             out["messages"].append(f"Nothing to collect — {reason}.")
             cb.ack(h)
+            continue
+        if attempt_epoch(rec) != epoch:
+            # Minted before a full erase: never exchanged, also when its code
+            # already sits in Casa's journal.
+            cb.ack(h)
+            out["messages"].append(OLD_SIGN_IN_TEXT)
             continue
 
         active = auth.store.load_active()

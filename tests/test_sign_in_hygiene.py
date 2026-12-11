@@ -186,3 +186,35 @@ def test_the_full_erase_says_how_to_withdraw_the_access_at_google(tmp_path, revo
     assert "https://myaccount.google.com/permissions" in report
     assert "every Casa plugin that shares" in report
     assert "OAuth client" in report and "within 30 days" in report
+
+
+# ── #23: a sign-in from before a full erase never connects after it ───────
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["ready", "in-the-journal"])
+def test_a_sign_in_from_before_a_full_erase_never_connects(tmp_path, monkeypatch, claimed):
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-old", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    cb = _Casa()
+    auth_flow.start(a, cb)
+    h = cb.last
+    cb.redirect(h, "c1", claimed=claimed)
+    g.codes["c1"] = ("rt-new", OP)
+    assert erasure.erase(a.store, keep_sign_in=False)["erasure"] == "complete"
+    out = auth_flow.collect_pass(a, cb)
+    assert g.exchanges == 0 and out["promoted"] is False
+    assert cb.acks == [h]
+    assert any("from before Gmail was erased" in m for m in out["messages"])
+    assert a.store.load_active() is None
+
+
+def test_a_link_made_after_the_erase_connects(tmp_path, monkeypatch):
+    g, d = _Google(), tmp_path / "data"
+    a = _wire(monkeypatch, OP, g, d)
+    erasure.erase(a.store, keep_sign_in=False)
+    cb = _Casa()
+    auth_flow.start(a, cb)
+    cb.redirect(cb.last, "c1")
+    g.codes["c1"] = ("rt-new", OP)
+    assert auth_flow.collect_pass(a, cb)["promoted"] is True
+    assert a.store.load_active().refresh_token == "rt-new"
