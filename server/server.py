@@ -572,10 +572,9 @@ def setup_gmail() -> str:
                 "status": "unavailable",
                 "account": stored.account,
                 "instructions": (
-                    f"Gmail's stored authorization for {stored.account} "
-                    + ("is valid, but I could not bring it into service"
-                       if failure is None else "could not be checked")
-                    + f" ({blocked}), so the Gmail tools may still fail. "
+                    f"I could not finish checking Gmail's stored authorization "
+                    f"for {stored.account} or bring it into service ({blocked}), "
+                    "so the Gmail tools may still fail. "
                     "No authorization link has been created. Run setup_gmail "
                     "again, or restart the plugin, once that is resolved."
                 ),
