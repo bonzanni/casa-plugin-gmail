@@ -895,4 +895,14 @@ def test_readme_binds_a_link_to_its_address_only_with_both_ends_on_0_18_1():
 def test_readme_says_a_refused_permission_is_not_a_working_connection():
     text = " ".join(_read(README).split())
     row = text.split("`permissions_update_needed` (")[1].split("), or `unavailable`")[0]
-    assert "refused" in row
+    assert "Google refused the refresh" in row and "re-consent is needed to renew access" in row
+    assert "cannot be used" not in row
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "Google refused the refresh" in skill and "cannot be used" not in skill
+
+
+def test_skill_says_a_pending_link_may_not_have_reached_the_user():
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    item = skill.split("`status` of `already_pending`")[1].split("`status` of")[0]
+    assert "handed to casa" not in item
+    assert "outstanding" in item and "erased" in item

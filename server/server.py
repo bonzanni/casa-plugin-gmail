@@ -566,9 +566,10 @@ def setup_gmail() -> str:
     # asks for (a grant from before gmail.compose was requested): the REST
     # tools keep working on it, and one re-consent link is issued below.
     missing_permissions = None
-    # Set when Google refused a permission the refresh asked for
-    # (invalid_scope): the same one re-consent link, but Gmail does not work
-    # on this grant meanwhile, so nothing may say it does.
+    # Set when Google refused the refresh (invalid_scope): the same one
+    # re-consent link, but nothing may say the grant keeps working. A warm
+    # session can still read until its access token expires, so nothing may
+    # say Gmail cannot be used either.
     refused_scope = None
     failure = None
     stored = _stored_credential()
@@ -733,10 +734,9 @@ def setup_gmail() -> str:
                     f" The stored Gmail connection is no longer valid "
                     f"({dead_credential}), so it does need authorizing again."
                     if dead_credential is not None else "") + (
-                    f" Google refused a permission this plugin asks for "
-                    f"({refused_scope}), so Gmail cannot be used until the "
-                    "user grants it again; the new link asks for "
-                    f"{', '.join(missing_permissions)}."
+                    f" Google refused the refresh ({refused_scope}); "
+                    "re-consent is needed to renew access, and the new link "
+                    f"asks for {', '.join(missing_permissions)}."
                     if refused_scope is not None else
                     " Gmail still works on the current authorization; the new "
                     "one adds permissions it lacks ("
@@ -748,9 +748,8 @@ def setup_gmail() -> str:
         result["status"] = "permissions_update_needed"
         result["missing_permissions"] = missing_permissions
         result["instructions"] = (
-            (f"Google refused a permission this plugin asks for "
-             f"({refused_scope}), so Gmail cannot be used until the user "
-             "grants it again"
+            (f"Google refused the refresh ({refused_scope}); re-consent is "
+             "needed to renew access"
              if refused_scope is not None else
              "Gmail is connected and keeps working, but it needs a permission "
              "this authorization does not include")
