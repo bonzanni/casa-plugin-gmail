@@ -118,6 +118,8 @@ If `setup_gmail` returns a `redirect_uri` that doesn't match what's registered o
 
 ### Updating an already-connected install
 
+0.18.1 stops **Erase everything** from asking Google to revoke Gmail's access: a revocation ends the sign-ins of every plugin in the same Google Cloud project. The erase deletes the stored sign-in, every casa session stops using it from its next Gmail call, and a sign-in link from before the erase no longer connects afterwards. A link is now collected only by a Gmail process configured for the address it was made for, and a stored sign-in for another account is never put into service. No new sign-in is needed.
+
 0.18.0 makes `send_attachment_to_chat` post `.docx`, `.xlsx`, `.pptx`, `.mp3` and MT940 (`.sta`, `.940`) attachments as they are when they pass Casa's content and size checks, where it used to zip them. It needs Casa 0.395.0, which added the chat kind for `.docx`, `.xlsx` and `.pptx` files; with an older Casa such a file is refused rather than sent zipped, so update Casa first. No new sign-in is needed.
 
 **0.17.0 moves most tools onto Google's Gmail MCP server and renames some (see *Renamed tools*).** It needs three things on the Google side before it can read, plus one new sign-in:
