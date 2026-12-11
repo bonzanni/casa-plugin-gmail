@@ -776,3 +776,48 @@ def test_a_running_session_keeps_its_grant_when_the_stored_one_is_for_another_ac
     requests = _list_send_as_requests(monkeypatch, server)
     server.list_send_as()
     assert requests == ["list_send_as"] and a.credentials.refresh_token == "rt-op"
+
+
+# ── Round 7 ───────────────────────────────────────────────────────────────
+
+def test_a_session_on_a_rotated_client_never_deletes_the_new_clients_sign_in(
+        tmp_path, monkeypatch, revokes):
+    """The OAuth client was rotated. A session still on the old client is in
+    service; the new client signs in through a real collect. The old session's
+    next call tries to adopt the stored grant, and Google refuses it to the old
+    client (invalid_grant). That says nothing about the grant for the client
+    that obtained it: it stays on disk, the old session keeps its own grant,
+    and a fresh process on the new client still works."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    old = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, old)
+    assert old.load_active() is True
+    refresh = old._refresh
+
+    def old_client_refresh(token, scopes):
+        if token == "rt-new":
+            raise RefreshTerminal("invalid_grant: Bad Request")   # not this client's grant
+        return refresh(token, scopes)
+    old._refresh = old_client_refresh
+    _sign_in_elsewhere(monkeypatch, g, d, _Casa(), "rt-new")          # the new client
+    monkeypatch.setenv("GMAIL_USER_EMAIL", OP)
+    requests = _list_send_as_requests(monkeypatch, server)
+    server.list_send_as()                                               # old session
+    assert requests == ["list_send_as"] and old.credentials.refresh_token == "rt-op"
+    assert TokenStore(str(d)).load_active().refresh_token == "rt-new", "deleted the sign-in"
+
+    fresh = _wire(monkeypatch, OP, g, d)                                # new client
+    fresh_server = _server_for(monkeypatch, fresh)
+    fresh_requests = _list_send_as_requests(monkeypatch, fresh_server)
+    fresh_server.list_send_as()
+    assert fresh_requests == ["list_send_as"] and fresh.credentials.refresh_token == "rt-new"
+
+
+def test_recovery_outside_adoption_still_removes_a_dead_stored_grant(tmp_path, monkeypatch):
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    g.dead.add("rt-op")
+    a = _wire(monkeypatch, OP, g, d)
+    assert a.load_active() is False
+    assert TokenStore(str(d)).load_active() is None

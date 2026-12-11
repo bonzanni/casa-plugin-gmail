@@ -210,7 +210,14 @@ class GmailAuth:
             file=sys.stderr,
         )
 
-    def load_active(self) -> bool:
+    def load_active(self, reap: bool = True) -> bool:
+        """Bring the stored credential into service; True when it is.
+
+        `reap=False` never removes it, also when its refresh is refused: the
+        server's per-call adoption runs in sessions that may hold another
+        OAuth client (a rotated one), and a refusal to that client says
+        nothing about the grant for the client that obtained it.
+        """
         cred = self.store.load_active()
         if cred is None:
             return False
@@ -240,6 +247,10 @@ class GmailAuth:
             else:
                 refreshed = self._refresh(cred.refresh_token, cred.scopes)
         except RefreshTerminal as exc:
+            if not reap:
+                print(f"Gmail plugin: the stored sign-in was refused to this "
+                      f"session ({exc}); it is kept.", file=sys.stderr)
+                return False
             print(f"Gmail plugin: stored token is dead — re-auth needed ({exc}).",
                   file=sys.stderr)
             self.store.remove_active()

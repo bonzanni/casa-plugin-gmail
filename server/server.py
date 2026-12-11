@@ -207,7 +207,7 @@ def _recover() -> str | None:
         try:
             with collect_lock(_auth.store.dir) as held:
                 if held:
-                    _auth.load_active()
+                    _auth.load_active(reap=False)    # never deletes: see load_active
         except Exception as exc:
             print(f"Gmail plugin: could not adopt the stored sign-in ({exc}).",
                   file=sys.stderr)
