@@ -312,3 +312,93 @@ def test_a_sign_in_file_that_cannot_be_read_just_now_keeps_the_process_in_servic
     os.chmod(d / "oauth_token.json", 0)
     assert server._recover() is None and server._authenticated is True
     assert a.credentials.refresh_token == "rt-op"
+
+
+# ── #25: another account's sign-in is never put into service ─────────────
+
+def test_a_stored_sign_in_for_another_account_is_not_put_into_service(tmp_path, monkeypatch):
+    """A claimed link whose flow the stored sign-in already committed reads
+    as "already connected"; the stored sign-in must still be for this
+    process's address."""
+    g, d = _Google(), tmp_path / "data"
+    a = _wire(monkeypatch, OP, g, d)
+    cb, h = _Casa(), "C" * 64
+    cb.metas[h] = dict(auth_flow.MINT_META)
+    cb.redirect(h, "c1", claimed=True)
+    cb.payload.pop(h)                                    # the code is spent
+    _stored(d, g.issue("rt-jo", JO), JO, flow=h)        # the flow committed, for jo
+    activated = []
+    monkeypatch.setattr(a, "activate", lambda c, *x, **k: activated.append(c.account))
+    out = auth_flow.collect_pass(a, cb)
+    assert activated == [] and out["promoted"] is False
+    assert any(JO in m and OP in m for m in out["messages"]), out["messages"]
+    assert cb.acks == [h]
+    assert (d / "oauth_token.json").exists()
+
+
+def test_a_link_is_collected_only_by_the_process_configured_for_its_address(tmp_path, monkeypatch):
+    """Two Gmail processes with different addresses share the data directory
+    while an old session outlives a change of GMAIL_USER_EMAIL."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op1", OP), OP)
+    a_op = _wire(monkeypatch, OP, g, d)
+    a_jo = _wire(monkeypatch, JO, g, d)
+    cb = _Casa()
+    auth_flow.start(a_jo, cb)
+    h = cb.last
+    cb.redirect(h, "c1")
+    g.codes["c1"] = ("rt-jo", JO)
+    monkeypatch.setenv("GMAIL_USER_EMAIL", OP)
+    out = auth_flow.collect_pass(a_op, cb)
+    assert g.exchanges == 0 and h in cb.recs                   # left for jo's process
+    assert any(JO in m and "left for" in m for m in out["messages"]), out["messages"]
+    monkeypatch.setenv("GMAIL_USER_EMAIL", JO)
+    assert auth_flow.collect_pass(a_jo, cb)["promoted"] is True
+    assert a_jo.store.load_active().refresh_token == "rt-jo"
+
+
+def _stage_for(d, token, address, flow="J" * 64):
+    """A stage another address's process exchanged and could not verify yet."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "oauth_token.staged.json").write_text(json.dumps(
+        {"v": 3, "refresh_token": token, "flow": flow, "account": None, "generation": 5.0,
+         "scopes": list(ALL), "staged_ts": 1.0, "bound": address}))
+
+
+def test_a_stage_bound_to_another_address_is_left_alone_and_does_not_wedge_the_pass(
+        tmp_path, monkeypatch):
+    g, d = _Google(), tmp_path / "data"
+    _stage_for(d, g.issue("rt-jo", JO), JO)
+    a = _wire(monkeypatch, OP, g, d)
+    verified = []
+    real_verify = a.refresh_and_verify
+    a.refresh_and_verify = lambda token: verified.append(token) or real_verify(token)
+    cb = _Casa()
+    auth_flow.start(a, cb)
+    cb.redirect(cb.last, "c1")
+    g.codes["c1"] = ("rt-op", OP)
+    out = auth_flow.collect_pass(a, cb)
+    assert "rt-jo" not in verified and "J" * 64 not in cb.acks    # jo's stage: not this process's
+    assert out["promoted"] is True                                # and the operator still signs in
+    assert a.store.load_active().refresh_token == "rt-op"
+
+
+def test_setup_mints_while_only_another_addresses_stage_waits(tmp_path, monkeypatch):
+    import server
+    g, d = _Google(), tmp_path / "data"
+    _stage_for(d, g.issue("rt-jo", JO), JO)
+    _server_for(monkeypatch, _wire(monkeypatch, OP, g, d))
+    assert server._sign_in_waiting() is False
+    _stage_for(d, g.issue("rt-op", OP), OP)
+    assert server._sign_in_waiting() is True
+
+
+def test_a_link_without_an_address_is_collected_by_any_process(tmp_path, monkeypatch):
+    """Links from 0.18.0 and earlier carry no address."""
+    g, d = _Google(), tmp_path / "data"
+    a = _wire(monkeypatch, OP, g, d)
+    cb, h = _Casa(), "D" * 64
+    cb.metas[h] = dict(auth_flow.MINT_META)
+    cb.redirect(h, "c1")
+    g.codes["c1"] = ("rt-op", OP)
+    assert auth_flow.collect_pass(a, cb)["promoted"] is True

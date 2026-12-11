@@ -27,7 +27,7 @@ from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
 from auth_flow import collect_lock
-from auth_flow import collect_pass as _flow_collect
+from auth_flow import collect_pass as _flow_collect, for_another_address
 from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
 from casa_callback import CallbackUnavailable, CasaCallback
@@ -226,10 +226,11 @@ def _sign_in_waiting() -> bool:
     is settled (recovery, or gmail_auth_collect, verifies it and promotes or
     discards it) nothing shows that another sign-in is needed, so nothing may
     mint one or ask for one. Post-promote residue (the stage is the active
-    flow) is already settled and does not count.
+    flow) is already settled and does not count, and so does a stage made for
+    another address: the process configured for that address settles it.
     """
     staged = _auth.store.load_staged()
-    if staged is None or not staged.flow:
+    if staged is None or not staged.flow or for_another_address(_auth, staged.bound):
         return False
     active = _auth.store.load_active()
     return active is None or active.flow != staged.flow

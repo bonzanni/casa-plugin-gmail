@@ -91,9 +91,11 @@ def test_start_mints_non_bearer_meta():
     cb.resolve.return_value = fake_route()
     auth.build_auth_url.return_value = "https://accounts.google.com/o"
     auth.store.epoch.return_value = 3
+    auth.subject_email = "Operator@Example.com"
 
     start(auth, cb)
-    assert cb.mint.call_args[0][1] == {"kind": "gmail-oauth", "v": 1, "epoch": 3}
+    assert cb.mint.call_args[0][1] == {"kind": "gmail-oauth", "v": 1, "epoch": 3,
+                                       "address": "operator@example.com"}
 
 
 def test_start_uses_the_redirect_uri_from_casa_verbatim():

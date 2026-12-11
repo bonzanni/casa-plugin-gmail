@@ -104,7 +104,7 @@ def parse_callback_query(pairs) -> tuple[str | None, str | None]:
     return None, errors[0]
 
 
-MINT_META = {"kind": "gmail-oauth", "v": 1}      # start() adds "epoch"
+MINT_META = {"kind": "gmail-oauth", "v": 1}      # start() adds "epoch" and "address"
 
 OLD_SIGN_IN_TEXT = ("A sign-in result that may date from before Gmail was erased was "
                     "discarded. Run setup_gmail to see whether anything is needed.")
@@ -120,19 +120,37 @@ def attempt_epoch(rec: dict) -> int:
     return 0
 
 
+def attempt_address(rec: dict) -> str | None:
+    """The address a link was made for: `rec["meta"]["address"]`, or None
+    (a link from 0.18.0 or earlier, which any process collects)."""
+    meta = rec.get("meta")
+    address = meta.get("address") if isinstance(meta, dict) else None
+    return address if isinstance(address, str) else None
+
+
+def for_another_address(auth, address: str | None) -> bool:
+    """A link or stage made for an address other than this process's. Two
+    Gmail processes with different addresses share the data directory while
+    an old session outlives a change of GMAIL_USER_EMAIL; each leaves the
+    other's sign-in alone."""
+    return address is not None and address != auth.subject_email.lower()
+
+
 def start(auth, cb) -> dict:
     """Mint a state into the spool and build the Google authorization URL.
 
     No local flow store: only a state we minted can produce a result, and the
     result's filename IS that state's hash, so CSRF protection is structural.
-    The link carries the sign-in epoch it was minted in (Casa copies the meta
-    into the attempt record); the collect pass exchanges only a link of the
-    current epoch. Takes no lock: an erase that raises the epoch after this
+    The link carries the sign-in epoch it was minted in and the address it is
+    for (Casa copies the meta into the attempt record); the collect pass
+    exchanges only a link of the current epoch, in a process configured for
+    that address. Takes no lock: an erase that raises the epoch after this
     read leaves the link a pre-erase one, and it is refused.
     """
     route = cb.resolve()
     state = secrets.token_urlsafe(32)
-    cb.mint(state, {**MINT_META, "epoch": auth.store.epoch()})
+    cb.mint(state, {**MINT_META, "epoch": auth.store.epoch(),
+                    "address": auth.subject_email.lower()})
     return {
         "auth_url": auth.build_auth_url(route.redirect_uri, state),
         "redirect_uri": route.redirect_uri,
@@ -187,6 +205,13 @@ def reconcile_stage(auth, cb, notify: bool = False) -> tuple[str, str]:
     staged = auth.store.load_staged()
     if staged is None or not staged.flow:
         return "none", ""
+    if for_another_address(auth, staged.bound):
+        # Not "retain": that would stop every pass here. This process's next
+        # exchange replaces the stage, which costs that address one sign-in.
+        return "none", (
+            f"A Gmail sign-in for {staged.bound} is waiting for the Gmail process "
+            f"configured for that address; this one is configured for "
+            f"{auth.subject_email} and left it alone.")
 
     active = auth.store.load_active()
     if active is not None and active.flow == staged.flow:
@@ -434,6 +459,17 @@ def _locked_pass(auth, cb) -> dict:
 
     for rec in cb.attempts():
         h = rec["state_hash"]
+        address = attempt_address(rec)
+        if for_another_address(auth, address):
+            # Not collected, not exchanged, not acked: the process configured
+            # for that address collects it, or Casa expires it.
+            if rec.get("status") == "result_ready":
+                out["messages"].append(
+                    f"A Gmail sign-in started for {address} was left for the Gmail "
+                    f"process configured for that address; this one is configured "
+                    f"for {auth.subject_email}. Start a new session so the changed "
+                    "GMAIL_USER_EMAIL is read.")
+            continue
         if committed is not None and attempt_order(rec) < committed:
             cb.ack(h)
             out["messages"].append("Discarded a superseded authorization link.")
@@ -460,6 +496,15 @@ def _locked_pass(auth, cb) -> dict:
             out["status"] = "retry_later"
             continue
         if kind == "committed":
+            if (active.account or "").lower() != auth.subject_email.lower():
+                # The flow committed, but for another account: never put it
+                # into service. The file stays (load_active refuses it too).
+                cb.ack(h)
+                out["messages"].append(
+                    f"Gmail's stored sign-in is for {active.account}, but this plugin is "
+                    f"configured for {auth.subject_email}, so it was not connected. Run "
+                    f"setup_gmail and sign in as {auth.subject_email}.")
+                continue
             try:
                 auth.activate(active)
             except Exception as exc:
@@ -534,7 +579,7 @@ def _locked_pass(auth, cb) -> dict:
                                           # overwrite the staged slot
 
         auth.store.stage(token["refresh_token"], h, rec.get("minted_ts"),
-                         tuple(str(token.get("scope") or "").split()))
+                         tuple(str(token.get("scope") or "").split()), address)
         stage_outcome, stage_message = reconcile_stage(auth, cb)
         if stage_message:
             out["messages"].append(stage_message)
