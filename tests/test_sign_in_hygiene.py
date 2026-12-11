@@ -711,3 +711,22 @@ def test_setup_brings_nothing_into_service_when_its_check_fails(
     out = json.loads(server.setup_gmail())
     assert out["status"] in ("reauthorization_needed", "link_not_handed_over", "retry_later"), out
     assert activations == [] and server._authenticated is False
+
+
+# ── Round 5 ───────────────────────────────────────────────────────────────
+
+def test_setup_puts_the_stored_grant_into_service_when_another_shares_its_generation(
+        tmp_path, monkeypatch, revokes):
+    """Two grants promoted with the same generation (links minted at the same
+    instant); the one in service is rejected, the stored one is live. Setup
+    must bring the stored one into service, and the next call must use it."""
+    g, d = _Google(), tmp_path / "data"
+    _stored(d, g.issue("rt-op", OP), OP)
+    a = _wire(monkeypatch, OP, g, d)
+    server = _server_for(monkeypatch, a)
+    assert a.load_active() is True and a.credentials.refresh_token == "rt-op"
+    _stored(d, g.issue("rt-twin", OP), OP)                # same generation, 1.0
+    g.dead.add("rt-op")
+    out = json.loads(server.setup_gmail())
+    assert out["status"] == "already_connected", out
+    assert a.credentials.refresh_token == "rt-twin"

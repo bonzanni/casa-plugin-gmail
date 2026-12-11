@@ -353,7 +353,8 @@ def _settle(cred, live: bool) -> str | None:
     be true of the store and false of every Gmail tool on the restart path. A
     process already in service on this generation is left alone: re-activating
     would only swap the live GmailClient for one that has to fetch its access
-    token again. `activate()` writes and removes nothing in the store, and may
+    token again. "This generation" means the same refresh token too: a
+    generation is a mint time, and two grants can share one. `activate()` writes and removes nothing in the store, and may
     fail (its hook may raise): then the detail is returned, and setup says the
     tools may still fail rather than "connected".
     """
@@ -364,7 +365,11 @@ def _settle(cred, live: bool) -> str | None:
             current = _auth.store.load_active()
             if current is None or current.refresh_token != cred.refresh_token:
                 return _SIGN_IN_CHANGED
-            if live and not (_authenticated and _auth.active_generation == current.generation):
+            in_service = (_authenticated
+                          and _auth.active_generation == current.generation
+                          and getattr(_auth.credentials, "refresh_token", None)
+                          == current.refresh_token)
+            if live and not in_service:
                 _auth.activate(current)
     except Exception as exc:
         return str(exc)
