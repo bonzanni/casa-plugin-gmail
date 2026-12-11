@@ -7,7 +7,7 @@ Gives the agent (casa's resident assistant) full Gmail access on the user's beha
 - Google Cloud project with the **Gmail API** and the **Gmail MCP API** enabled
 - An OAuth 2.0 client of type **Web application** — not Desktop app (see below). The consent screen's **user type** depends on your account, and only one of the two is ever selectable: see Step 2.
 - A casa deployment with `public_url` set to a public `https://` origin, and the plugin assigned to an agent that can reach it (Step 3)
-- **Casa 0.344.0 or later.** An older Casa either refuses this plugin's manifest or lacks the sign-in link delivery, the two-choice erase at uninstall, the `read` profile described below or the delivery of an attachment into the chat.
+- **Casa 0.395.0 or later.** An older Casa either refuses this plugin's manifest or lacks the sign-in link delivery, the two-choice erase at uninstall, the `read` profile described below, the delivery of an attachment into the chat or the chat kind for Word, Excel and PowerPoint files.
 - **An `amd64` Home Assistant host.** `server/vendor/` holds compiled modules for CPython 3.11 on linux x86_64 only, so on `aarch64` the plugin's server cannot start (see License).
 
 ### Why the OAuth client must be a Web application client
@@ -117,6 +117,8 @@ If `setup_gmail` returns a `redirect_uri` that doesn't match what's registered o
 - **Rotating the OAuth client** (new Client ID/Secret) requires exactly one re-authorization — update `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET` in casa's plugin env, start a **new session** so the plugin's server is spawned with the corrected values (it reads them once at startup; a full plugin restart also works), then run `setup_gmail` again. Rotating only the **secret** of the same client does not: a refresh token is tied to the client ID, so once the new secret is in place the existing connection resumes untouched. Between the rotation and the update the plugin reports a configuration problem rather than a revoked connection, and keeps the credential — see Troubleshooting.
 
 ### Updating an already-connected install
+
+0.18.0 makes `send_attachment_to_chat` post `.docx`, `.xlsx`, `.pptx`, `.mp3` and MT940 (`.sta`, `.940`) attachments as they are when they pass Casa's content and size checks, where it used to zip them. It needs Casa 0.395.0, which added the chat kind for `.docx`, `.xlsx` and `.pptx` files; with an older Casa such a file is refused rather than sent zipped, so update Casa first. No new sign-in is needed.
 
 **0.17.0 moves most tools onto Google's Gmail MCP server and renames some (see *Renamed tools*).** It needs three things on the Google side before it can read, plus one new sign-in:
 
@@ -243,7 +245,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. If Go
 | `delete_filter` ⚠️ | Delete a filter; the description from `list_filters` must match it, or nothing is deleted (requires the user's approval) |
 | `list_attachments` | List attachments on an email |
 | `download_attachment` | Download an attachment into Casa's handoff folder (kept 7 days), where other plugins can take it |
-| `send_attachment_to_chat` | Send an attachment to the user as a file in their chat. Casa posts it: PDFs, JPEG/PNG images, plain-text and zip files as they are, any other type inside a zip; at most 20 MB |
+| `send_attachment_to_chat` | Send an attachment to the user as a file in their chat. Casa posts it: PDF, JPEG/PNG, MP3, plain-text, zip, `.docx`, `.xlsx` and `.pptx` files as they are when they pass Casa's content and size checks, anything else inside a zip; at most 20 MB |
 | `save_attachment` | Permanently save a downloaded attachment under `saved/` |
 | `list_send_as` | List available SendAs aliases (includes verification status) |
 | `send_message` ⚠️ | Send a new email through Google's Gmail MCP server: `to`, `cc` and `bcc` as lists of addresses, plain `body` and/or `htmlBody`, optional threading, signature and attachments (`attachment_paths`); `request_id` stops a retry from sending twice; `from_address` sends from a SendAs alias by the Gmail API, plain body only (requires the user's approval) |

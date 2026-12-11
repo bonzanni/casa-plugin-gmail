@@ -1231,10 +1231,11 @@ def save_attachment(cached_path: str, destination: str, overwrite: bool = False)
 # Casa's `send_media` sends only files in its plugin outbox, never a handoff
 # path, so the path `download_attachment` returns cannot reach the chat.
 # `send_attachment_to_chat` stages the bytes in the outbox and deposits the
-# path as an `operator_file` (Casa >= 0.344.0); Casa claims the file, checks
-# it against the media kind and posts it. The tables below copy Casa's
-# `media_policies.py`: a file passes only if its extension, size and content
-# all fit a kind, and anything that fits none is sent zipped.
+# path as an `operator_file` (Casa >= 0.344.0; the `office` kind needs
+# >= 0.395.0); Casa claims the file, checks it against the media kind and
+# posts it. The tables below copy Casa's `media_policies.py`: a file passes
+# only if its extension, size and content all fit a kind, and anything that
+# fits none is sent zipped.
 
 FILE_SLOT = "file"
 OUTBOX_ENV = "CASA_PLUGIN_OUTBOX_DIR"
@@ -1244,11 +1245,31 @@ CHAT_MAX_BYTES = 20 * _MB
 CHAT_KINDS = {                      # kind: (extensions, size cap)
     "document": ((".pdf",), 20 * _MB),
     "photo": ((".jpg", ".jpeg", ".png"), 10 * _MB),
-    "text": ((".txt", ".md", ".csv", ".log", ".json", ".yaml", ".yml"), 5 * _MB),
+    "audio": ((".mp3",), 20 * _MB),
     "zip": ((".zip",), 20 * _MB),
+    "text": ((".txt", ".md", ".csv", ".log", ".json", ".yaml", ".yml",
+              ".sta", ".940"), 5 * _MB),
+    "office": ((".docx", ".xlsx", ".pptx"), 20 * _MB),   # Casa >= 0.395.0
 }
+# Casa's `voice` kind (.ogg/.oga) is left out on purpose: Casa posts it as a
+# voice message, and an emailed Ogg file stays a file, so it goes zipped.
 _TEXT_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _deposit_file = casa_broker.deposit_file     # test seam
+
+
+def _is_mp3(data: bytes) -> bool:
+    """An ID3 tag, or an MPEG Layer III frame header with a valid version,
+    bitrate and sample rate (Casa's check)."""
+    if data[:3] == b"ID3":
+        return True
+    if len(data) < 4 or data[0] != 0xFF:
+        return False
+    b1, b2 = data[1], data[2]
+    return ((b1 & 0xE0) == 0xE0             # frame sync
+            and (b1 & 0x18) != 0x08         # version not reserved
+            and (b1 & 0x06) == 0x02         # Layer III
+            and (b2 & 0xF0) not in (0x00, 0xF0)   # bitrate not free/bad
+            and (b2 & 0x0C) != 0x0C)        # sample rate not reserved
 
 
 def _fits_kind(kind: str, data: bytes) -> bool:
@@ -1257,9 +1278,16 @@ def _fits_kind(kind: str, data: bytes) -> bool:
         return data.startswith(b"%PDF-")
     if kind == "photo":
         return data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+    if kind == "audio":
+        return _is_mp3(data)
     if kind == "zip":
         return (data.startswith(b"PK\x03\x04") and len(data) >= 30) or (
             data.startswith(b"PK\x05\x06") and len(data) >= 22)
+    if kind == "office":
+        # Every Word, Excel and PowerPoint package holds an item of this name,
+        # and a zip stores names uncompressed, so the bytes show it.
+        return (data.startswith(b"PK\x03\x04") and len(data) >= 30
+                and b"[Content_Types].xml" in data)
     try:
         return bool(data) and _TEXT_FORBIDDEN.search(data.decode("utf-8")) is None
     except UnicodeDecodeError:
@@ -1308,7 +1336,7 @@ def _stage_in_outbox(data: bytes, ext: str) -> str:
 
 @_tool
 def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = "") -> str:
-    """Send an email attachment to the user as a file in their chat; Casa posts it. This is the way to hand the user an attachment: Casa's send_media does not take the path download_attachment returns. attachment_id comes from list_attachments. PDFs, JPEG and PNG images, plain-text and zip files arrive as they are; any other type arrives inside a zip. At most 20 MB. caption: an optional single short line."""
+    """Send an email attachment to the user as a file in their chat; Casa posts it. This is the way to hand the user an attachment: Casa's send_media does not take the path download_attachment returns. attachment_id comes from list_attachments. PDF, JPEG, PNG, MP3, plain-text, zip, .docx, .xlsx and .pptx files arrive as they are when they pass Casa's content and size checks; anything else arrives inside a zip. At most 20 MB. caption: an optional single short line."""
     _require_auth()
     att_meta = _client.find_attachment(message_id, attachment_id)
     too_large = ("Attachment is larger than 20 MB, the most Casa can send to the chat; "
