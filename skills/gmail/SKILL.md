@@ -78,6 +78,8 @@ received" wording above. Its other results have `auth_url` `null` and are not li
   with the delivery wording above, and ask the user to leave every permission ticked. Do
   not call the connection broken or revoked. If the `instructions` say Google refused the
   refresh, do not say it keeps working: say re-consent is needed to renew access.
+  If `missing_permissions` is empty, Google did not say which permission it refused:
+  name none, and follow the `instructions` (re-consent renews access).
 - `status` of `link_not_handed_over` → a link was made but casa did not accept it, so
   none reached the user. Relay the `instructions` — they name the code and say how long
   until `setup_gmail` can make a fresh one — and do not describe a link as sent.

@@ -907,3 +907,9 @@ def test_skill_says_a_pending_link_may_not_have_reached_the_user():
     item = skill.split("`status` of `already_pending`")[1].split("`status` of")[0]
     assert "handed to casa" not in item
     assert "outstanding" in item and "erased" in item
+
+
+def test_skill_covers_an_empty_missing_permissions_list():
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    item = skill.split("`status` of `permissions_update_needed`")[1].split("`status` of")[0]
+    assert "If `missing_permissions` is empty, Google did not say which permission it refused" in item
