@@ -1549,37 +1549,45 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
     lock for the request_id, then the request_id's lock file, which makes it
     one send per request_id across every server process on the data folder."""
     with anyio.CancelScope(shield=True):
-        async with (sent_log.sending(_log.path), _one_send_at_a_time(request_id),
-                    sent_log.request_lock(_log.path, request_id)):
-            if request_id:
+        try:
+            async with (sent_log.sending(_log.path), _one_send_at_a_time(request_id),
+                        sent_log.request_lock(_log.path, request_id)):
+                if request_id:
+                    try:
+                        existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc,
+                                              reply=reply)
+                    except OSError as exc:
+                        # Not knowing whether it was sent is no ground for sending.
+                        raise ValueError(
+                            f"The sent log could not be read ({exc}), so I cannot tell "
+                            "whether this request_id was already sent. Nothing was sent. "
+                            "Try again in a moment.") from None
+                    if existing is not None:
+                        return _ok({"message_id": existing, "already_sent": True})
                 try:
-                    existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc,
-                                          reply=reply)
-                except OSError as exc:
-                    # Not knowing whether it was sent is no ground for sending.
-                    raise ValueError(
-                        f"The sent log could not be read ({exc}), so I cannot tell "
-                        "whether this request_id was already sent. Nothing was sent. "
-                        "Try again in a moment.") from None
-                if existing is not None:
-                    return _ok({"message_id": existing, "already_sent": True})
-            try:
-                message_id = await send()
-            except GoogleSentUnconfirmed as exc:
-                # Google may have sent it; with no id there is nothing to record.
-                return _ok({"status": "sent_unconfirmed", "message": str(exc)})
-            except ConfirmationRequired as exc:
-                raise ValueError(f"{exc} Nothing was sent.") from None
-            result = {"message_id": message_id, "already_sent": False}
-            if request_id:
-                try:
-                    _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
-                except OSError as exc:
-                    # Sent all the same: say so, and that a retry would send again.
-                    result["note"] = (
-                        f"Sent, but the sent log could not be written ({exc}), so a "
-                        "retry with this request_id would send it again.")
-            return _ok(result)
+                    message_id = await send()
+                except GoogleSentUnconfirmed as exc:
+                    # Google may have sent it; with no id there is nothing to record.
+                    return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+                except ConfirmationRequired as exc:
+                    raise ValueError(f"{exc} Nothing was sent.") from None
+                result = {"message_id": message_id, "already_sent": False}
+                if request_id:
+                    try:
+                        _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
+                    except OSError as exc:
+                        # Sent all the same: say so, and that a retry would send again.
+                        result["note"] = (
+                            f"Sent, but the sent log could not be written ({exc}), so a "
+                            "retry with this request_id would send it again.")
+                return _ok(result)
+        except sent_log.RequestLockUnavailable as exc:
+            # Raised before the lock is held, so before the check and the send;
+            # the sends lock and this process's lock are released on the way out.
+            raise ValueError(
+                f"The lock for this request_id could not be taken ({exc}), so I "
+                "cannot tell whether another session is sending it right now. "
+                "Nothing was sent. Try again in a moment.") from None
 
 
 async def _google_send(tool: str, arguments: dict) -> str:

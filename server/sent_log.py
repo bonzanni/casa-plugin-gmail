@@ -128,6 +128,11 @@ def _send_ids_dir(path: str) -> str:
     return os.path.join(os.path.dirname(_lock_path(path)), SEND_IDS_DIR)
 
 
+class RequestLockUnavailable(Exception):
+    """A request_id's lock file could not be made, opened or locked. Raised
+    by `request_lock` before it is held, never from under it."""
+
+
 @asynccontextmanager
 async def request_lock(path: str, request_id: str):
     """Held by a send with `request_id` over the log at `path`, from before
@@ -141,14 +146,21 @@ async def request_lock(path: str, request_id: str):
     retries waiting behind it would otherwise use up the thread pool.
     Different request_ids never share a file, so a slow send delays only
     retries of its own. A process that dies while holding the lock frees it.
+
+    Raises `RequestLockUnavailable` when the file cannot be made, opened or
+    locked: the caller then cannot tell whether another process is sending
+    this request_id, and must not send.
     """
     if not request_id:
         yield
         return
     directory = _send_ids_dir(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
     name = hashlib.sha256(request_id.encode("utf-8", "surrogatepass")).hexdigest()
-    fd = os.open(os.path.join(directory, name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(directory, name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise RequestLockUnavailable(str(exc)) from exc
     try:
         while True:
             try:
@@ -156,6 +168,8 @@ async def request_lock(path: str, request_id: str):
                 break
             except BlockingIOError:
                 await anyio.sleep(REQUEST_LOCK_RETRY_SECONDS)
+            except OSError as exc:
+                raise RequestLockUnavailable(str(exc)) from exc
         yield
     finally:
         os.close(fd)        # closing the descriptor releases the lock

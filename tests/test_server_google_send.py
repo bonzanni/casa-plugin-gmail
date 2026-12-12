@@ -795,6 +795,72 @@ def test_a_request_lock_is_only_taken_under_the_sends_lock(served, google, monke
     assert seen == [False]
 
 
+def _request_lock_fails(patched, step, tmp_path):
+    """The request_id's lock file cannot be made, opened or locked."""
+    import fcntl
+    import os
+    import sent_log
+    folder = str(tmp_path / sent_log.SEND_IDS_DIR)
+    if step == "makedirs":
+        real_makedirs = os.makedirs
+
+        def makedirs(name, *args, **kwargs):
+            if str(name) == folder:
+                raise OSError(28, "No space left on device")
+            return real_makedirs(name, *args, **kwargs)
+        patched.setattr(os, "makedirs", makedirs)
+    elif step == "open":
+        real_open = os.open
+
+        def os_open(path, *args, **kwargs):
+            if str(path).startswith(folder + os.sep):
+                raise OSError(24, "Too many open files")
+            return real_open(path, *args, **kwargs)
+        patched.setattr(os, "open", os_open)
+    else:
+        class Fcntl:
+            def __getattr__(self, attribute):
+                return getattr(fcntl, attribute)
+
+            def flock(self, fd, operation):
+                if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                    raise OSError(37, "No locks available")
+                return fcntl.flock(fd, operation)
+        patched.setattr(sent_log, "fcntl", Fcntl())
+
+
+@pytest.mark.parametrize("from_address", ["", "alias@example.com"])
+@pytest.mark.parametrize("step,reason", [("makedirs", "No space left on device"),
+                                         ("open", "Too many open files"),
+                                         ("flock", "No locks available")])
+def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monkeypatch,
+                                                            tmp_path, step, reason,
+                                                            from_address):
+    """Without the lock, another session may be sending this request_id
+    right now. The call fails before anything is sent and says why, and it
+    lets go of the sends lock and of this process's lock for the request_id:
+    an erase can run, and the same request_id is sent by the next call."""
+    import sent_log
+    arguments = SEND | {"request_id": "r-1"} | (
+        {"from_address": from_address} if from_address else {})
+    served._client.send_email.return_value = "rest-1"
+    with monkeypatch.context() as patched:
+        _request_lock_fails(patched, step, tmp_path)
+        text = call_error("send_message", arguments)
+    assert "lock for this request_id could not be taken" in text
+    assert reason in text and "Nothing was sent" in text
+    assert google.calls() == [] and served._client.send_email.call_count == 0
+    assert not (tmp_path / "sent_log.json").exists()
+    assert served._send_locks == {}
+    with sent_log.no_send_running(served._log.path) as free:
+        assert free
+    first = call("send_message", arguments)
+    assert first["already_sent"] is False
+    assert call("send_message", arguments) == {"message_id": first["message_id"],
+                                               "already_sent": True}
+    assert len(google.sent) + served._client.send_email.call_count == 1
+
+
 def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeypatch):
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
