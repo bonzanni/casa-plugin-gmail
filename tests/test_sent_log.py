@@ -513,13 +513,22 @@ def test_a_send_without_a_request_id_takes_no_request_lock(tmp_path):
     assert anyio.run(take) == []
 
 
-def test_a_request_lock_is_waited_for_on_the_event_loop(tmp_path):
+def test_a_request_lock_is_waited_for_on_the_event_loop(tmp_path, monkeypatch):
     """The second taker of one request_id waits for the first; meanwhile the
-    loop runs on, and another request_id is locked at once."""
+    loop runs on, and another request_id is locked at once. The wait uses no
+    worker thread: a send can stay at Google for long, and the retries
+    waiting behind it would use up the pool every other call needs."""
     import anyio
+    import anyio.to_thread
     import sent_log
     path = str(tmp_path / "sent_log.json")
     order = []
+
+    async def no_thread(*args, **kwargs):
+        order.append("a worker thread")
+        raise AssertionError("a request lock is not waited for on a worker thread")
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", no_thread)
 
     async def until(step):
         with anyio.fail_after(_WAIT):
@@ -549,7 +558,8 @@ def test_a_request_lock_is_waited_for_on_the_event_loop(tmp_path):
             await until("other")
             release.set()
 
-    anyio.run(scenario)
+    # Run aside: a wait that held the loop would never end.
+    assert _finishes_within(_WAIT, lambda: anyio.run(scenario)), order
     assert order == ["first in", "other", "first out", "second"]
 
 
