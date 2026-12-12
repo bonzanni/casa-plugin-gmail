@@ -170,7 +170,7 @@ def test_a_send_holding_the_sends_lock_stops_the_erase(world, keep_sign_in):
         before = _names(data)
         result = world.erase(keep_sign_in=keep_sign_in)
         assert result["erasure"] == "incomplete"
-        assert "sending an email or saving an attachment" in result["report"]
+        assert "sending an email, or saving or handing over an attachment" in result["report"]
         assert result["report"] == T.erase_outer_busy.format(reason=SENDING)
         assert _names(data) == before
         assert world.store.epoch() == 0             # not even the first step was taken
@@ -583,7 +583,7 @@ def test_an_erase_during_an_attachment_save_is_incomplete(saving, monkeypatch, e
         patched.setattr(server._att, "validate_save_destination", validate_then_erase)
         out = json.loads(server.save_attachment(source, "tax/invoice.pdf"))
     assert [e["erasure"] for e in erased] == ["incomplete"]
-    assert "sending an email or saving an attachment" in erased[0]["report"]
+    assert "sending an email, or saving or handing over an attachment" in erased[0]["report"]
     assert out == {"path": str(data / "saved" / "tax" / "invoice.pdf")}
     assert (data / "saved" / "tax" / "invoice.pdf").read_bytes() == b"%PDF"
     # Run again once the save is done, the same erase completes.

@@ -964,7 +964,8 @@ def test_readme_says_an_erase_waits_out_an_attachment_save():
     assert "can still write its file after an erase" not in text
     uninstalling = text.split("### Uninstalling")[1].split(" ## ")[0]
     assert ("An erase does not run while an email is being sent or an attachment is "
-            "being saved, in any casa session") in uninstalling
+            "being saved or handed over (`download_attachment`, "
+            "`send_attachment_to_chat`), in any casa session") in uninstalling
     assert "A session still running a version before 0.18.2" in uninstalling
 
 
@@ -1051,6 +1052,32 @@ def test_readme_names_the_changes_of_0_19_0():
         assert phrase in section, phrase
     assert "**Casa 0.397.0 or later.**" in readme
     assert "Casa 0.395.0 or later" not in readme
+
+
+# ── 0.19.1: the sign-in is checked again under the sends lock ──────────────
+
+def test_readme_names_the_changes_of_0_19_1():
+    """Each change of behaviour in 0.19.1 has its sentence under "Updating to
+    0.19.1", and the uninstall section says the same;
+    tests/test_erase_meets_work_in_flight.py holds the tests."""
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.19.1")
+    section = readme[start:readme.index("#### Updating to 0.19.0", start)]
+    for phrase in ("needs no new sign-in when it replaces 0.19.0",
+                   "restart every casa session that uses Gmail, or let it finish",
+                   "Nothing is sent, saved or handed over after Erase everything reported complete",
+                   "check the sign-in a second time",
+                   "An erase does not run while an attachment is being handed over",
+                   "that erase keeps the sign-in"):
+        assert phrase in section, phrase
+    # What an erase answers while such work is running, quoted whole.
+    busy = T.erase_outer_busy.format(reason=CONFIG.erase.outer_busy_text)
+    assert f'"{busy.split(" Google lists")[0]}"' in section
+    text = " ".join(readme.split())
+    uninstalling = text.split("### Uninstalling")[1].split(" ## ")[0]
+    assert ("is refused as not authenticated: nothing is sent, saved or handed over "
+            "after that erase reported complete") in uninstalling
+    assert "A session still running a version before 0.19.1" in uninstalling
 
 
 def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():

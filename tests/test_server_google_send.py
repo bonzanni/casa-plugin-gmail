@@ -638,7 +638,7 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, data,
         return json.loads(erased.content[0].text), json.loads((await send).content[0].text)
 
     erased, sent = asyncio.run(scenario())
-    assert erased["erasure"] == "incomplete" and "sending an email or saving an attachment" in erased["report"]
+    assert erased["erasure"] == "incomplete" and "sending an email, or saving or handing over an attachment" in erased["report"]
     assert sent == {"message_id": "sent-1", "already_sent": False}
     assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": True}
     assert google.sent == ["send_message"]

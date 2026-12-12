@@ -43,8 +43,15 @@ def _no_send_running(data_dir: Path):
     never asked for while the erase waits for a sign-in step, so that wait
     holds up no send. A send holds that lock shared from before it waits its
     turn for its request_id until its receipt is written, and a tool holds
-    it while it writes a file under the data directory. So an erase never
-    runs under either, in any session: it changes nothing and says so."""
+    it while it writes a file under the data directory, or fetches an
+    attachment and hands it to Casa. So an erase never runs under any of
+    them, in any session: it changes nothing and says so.
+
+    Each of them checks the sign-in again once it holds the lock. A full
+    erase raises the erase count only after it got this lock, so work that
+    took the lock after the erase finds the count raised and is refused:
+    nothing is sent, saved or handed over after the erase reported
+    complete."""
     return sent_log.no_send_running(str(data_dir / SENT_LOG_NAME))
 
 
@@ -83,7 +90,8 @@ CONFIG = PluginConfig(
         # open anywhere.
         extra_keep=frozenset({sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME}),
         outer_context=_no_send_running,
-        outer_busy_text="Gmail is sending an email or saving an attachment right now",
+        outer_busy_text=("Gmail is sending an email, or saving or handing over an "
+                         "attachment, right now"),
         walk_context=_log_lock,
         report_note=(
             "Attachments already handed to Casa's handoff folder are Casa's and expire "

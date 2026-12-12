@@ -704,36 +704,45 @@ def list_attachments(message_id: str) -> str:
 def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10485760) -> str:
     """Download an email attachment into Casa's handoff folder and return its path, under the attachment's own filename. Other plugins can take the file from that path (e.g. to store an invoice), and send_message, reply and forward can attach it. To give the user the file in their chat, call send_attachment_to_chat instead. Kept 7 days. Files over 25 MB are refused whatever max_bytes says."""
     _signin.require()
-    att_meta = _client.find_attachment(message_id, attachment_id)
-    size = att_meta["size_bytes"]
-    if max_bytes > 0 and size > max_bytes:
-        raise ValueError(f"Attachment exceeds size limit of {max_bytes} bytes. Pass max_bytes=0 to disable the limit.")
-    if size > casa_handoff.MAX_FILE_BYTES:
-        raise ValueError(f"Attachment is larger than {casa_handoff.MAX_FILE_BYTES} bytes, the handoff limit.")
-    data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
-    fallback = f"attachment_{attachment_id}"[:100]
-    try:
-        out = casa_handoff.publish(
-            "gmail", casa_handoff.clean_filename(att_meta["filename"], fallback), data=data)
-    except casa_handoff.HandoffError as exc:
-        raise ValueError(str(exc)) from None
-    return _ok(_marked({
-        "path": out["path"],
-        "filename": att_meta["filename"],
-        "saved_as": out["filename"],
-        "mime_type": att_meta["mime_type"],
-        "size_bytes": out["size_bytes"],
-        "expires_at": out["expires_at"],
-    }))
+    # Under the sends lock from here until the file is published, and the
+    # sign-in checked again under it (sent_log.writing): an erase in another
+    # session either finds this running and erases nothing, or completed
+    # first, and then nothing is fetched or published.
+    with sent_log.writing(_log.path):
+        _signin.require()
+        att_meta = _client.find_attachment(message_id, attachment_id)
+        size = att_meta["size_bytes"]
+        if max_bytes > 0 and size > max_bytes:
+            raise ValueError(f"Attachment exceeds size limit of {max_bytes} bytes. Pass max_bytes=0 to disable the limit.")
+        if size > casa_handoff.MAX_FILE_BYTES:
+            raise ValueError(f"Attachment is larger than {casa_handoff.MAX_FILE_BYTES} bytes, the handoff limit.")
+        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        fallback = f"attachment_{attachment_id}"[:100]
+        try:
+            out = casa_handoff.publish(
+                "gmail", casa_handoff.clean_filename(att_meta["filename"], fallback), data=data)
+        except casa_handoff.HandoffError as exc:
+            raise ValueError(str(exc)) from None
+        return _ok(_marked({
+            "path": out["path"],
+            "filename": att_meta["filename"],
+            "saved_as": out["filename"],
+            "mime_type": att_meta["mime_type"],
+            "size_bytes": out["size_bytes"],
+            "expires_at": out["expires_at"],
+        }))
 
 
 @_tool
 def save_attachment(cached_path: str, destination: str, overwrite: bool = False) -> str:
     """Permanently save a downloaded attachment: cached_path is the path download_attachment returned. destination is a relative path under saved/."""
     _signin.require()
-    # Under the sends lock, as a send is: an erase in another session then
-    # either ran before this write or reports incomplete (signin_config.py).
+    # Under the sends lock, as a send is, and the sign-in checked again
+    # under it (sent_log.writing): an erase in another session either finds
+    # this running and erases nothing, or completed first, and then nothing
+    # is written.
     with sent_log.writing(_log.path):
+        _signin.require()
         path = _att.save_attachment(cached_path, destination, overwrite)
     return _ok({"path": path})
 
@@ -850,30 +859,36 @@ def _stage_in_outbox(data: bytes, ext: str) -> str:
 def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = "") -> str:
     """Send an email attachment to the user as a file in their chat; Casa posts it. This is the way to hand the user an attachment: Casa's send_media does not take the path download_attachment returns. attachment_id comes from list_attachments. PDF, JPEG, PNG, MP3, plain-text, zip, .docx, .xlsx and .pptx files arrive as they are when they pass Casa's content and size checks; anything else arrives inside a zip. At most 20 MB. caption: an optional single short line."""
     _signin.require()
-    att_meta = _client.find_attachment(message_id, attachment_id)
-    too_large = ("Attachment is larger than 20 MB, the most Casa can send to the chat; "
-                 "nothing was sent.")
-    if att_meta["size_bytes"] > CHAT_MAX_BYTES:
-        raise ValueError(too_large)
-    data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
-    name = casa_handoff.clean_filename(
-        att_meta["filename"], f"attachment_{attachment_id}"[:100])
-    kind, sent_as, payload = _chat_form(name, data)
-    if len(payload) > CHAT_MAX_BYTES:
-        raise ValueError(too_large)
-    path = _stage_in_outbox(payload, os.path.splitext(sent_as)[1].lower())
-    try:
-        reference = _deposit_file(FILE_SLOT, path, kind=kind, caption=caption,
-                                  filename=sent_as)
-    except casa_broker.DepositFailed as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise ValueError(
-            f"Casa did not accept the file for the chat ({exc.code}); nothing was sent."
-            + (" The caption must be one short line." if exc.code == "bad_caption" else "")
-        ) from None
-    return _ok({FILE_SLOT: reference, "filename": att_meta["filename"],
-                "sent_as": sent_as, "kind": kind})
+    # Under the sends lock from here until Casa has the file, and the
+    # sign-in checked again under it (sent_log.writing): an erase in another
+    # session either finds this running and erases nothing, or completed
+    # first, and then nothing is fetched or handed over.
+    with sent_log.writing(_log.path):
+        _signin.require()
+        att_meta = _client.find_attachment(message_id, attachment_id)
+        too_large = ("Attachment is larger than 20 MB, the most Casa can send to the chat; "
+                     "nothing was sent.")
+        if att_meta["size_bytes"] > CHAT_MAX_BYTES:
+            raise ValueError(too_large)
+        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        name = casa_handoff.clean_filename(
+            att_meta["filename"], f"attachment_{attachment_id}"[:100])
+        kind, sent_as, payload = _chat_form(name, data)
+        if len(payload) > CHAT_MAX_BYTES:
+            raise ValueError(too_large)
+        path = _stage_in_outbox(payload, os.path.splitext(sent_as)[1].lower())
+        try:
+            reference = _deposit_file(FILE_SLOT, path, kind=kind, caption=caption,
+                                      filename=sent_as)
+        except casa_broker.DepositFailed as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise ValueError(
+                f"Casa did not accept the file for the chat ({exc.code}); nothing was sent."
+                + (" The caption must be one short line." if exc.code == "bad_caption" else "")
+            ) from None
+        return _ok({FILE_SLOT: reference, "filename": att_meta["filename"],
+                    "sent_as": sent_as, "kind": kind})
 
 
 # ── SendAs ─────────────────────────────────────────────────────────────────
@@ -970,42 +985,54 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
     included, holds the sends lock: an erase meanwhile, here or in another
     process, does nothing and reports incomplete (signin_config.py).
 
+    The caller checked the sign-in before it came here, holding nothing. It
+    is checked again as soon as the sends lock is held, before anything else:
+    a full erase in another session may have completed between the caller's
+    check and the lock (the send may have waited for the lock, and the erase
+    been served first). The check then refuses the send as not connected.
+    What it raises leaves through the shield and ends the call; the sends
+    lock is let go, nothing was sent or recorded, and no request lock was
+    taken, so the folder of request lock files the erase deleted is not made
+    again.
+
     The locks are always taken in this order: the sends lock, this process's
     lock for the request_id, then the request_id's lock file, which makes it
     one send per request_id across every server process on the data folder."""
     with anyio.CancelScope(shield=True):
         try:
-            async with (sent_log.sending(_log.path), _one_send_at_a_time(request_id),
-                        sent_log.request_lock(_log.path, request_id)):
-                if request_id:
+            async with sent_log.sending(_log.path):
+                _signin.require()
+                async with (_one_send_at_a_time(request_id),
+                            sent_log.request_lock(_log.path, request_id)):
+                    if request_id:
+                        try:
+                            existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc,
+                                                  reply=reply)
+                        except OSError as exc:
+                            # Not knowing whether it was sent is no ground for sending.
+                            raise ValueError(
+                                f"The sent log could not be read ({exc}), so I cannot tell "
+                                "whether this request_id was already sent. Nothing was sent. "
+                                "Try again in a moment.") from None
+                        if existing is not None:
+                            return _ok({"message_id": existing, "already_sent": True})
                     try:
-                        existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc,
-                                              reply=reply)
-                    except OSError as exc:
-                        # Not knowing whether it was sent is no ground for sending.
-                        raise ValueError(
-                            f"The sent log could not be read ({exc}), so I cannot tell "
-                            "whether this request_id was already sent. Nothing was sent. "
-                            "Try again in a moment.") from None
-                    if existing is not None:
-                        return _ok({"message_id": existing, "already_sent": True})
-                try:
-                    message_id = await send()
-                except GoogleWriteUnconfirmed as exc:
-                    # Google may have sent it; with no id there is nothing to record.
-                    return _ok({"status": "sent_unconfirmed", "message": str(exc)})
-                except ConfirmationRequired as exc:
-                    raise ValueError(f"{exc} Nothing was sent.") from None
-                result = {"message_id": message_id, "already_sent": False}
-                if request_id:
-                    try:
-                        _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
-                    except OSError as exc:
-                        # Sent all the same: say so, and that a retry would send again.
-                        result["note"] = (
-                            f"Sent, but the sent log could not be written ({exc}), so a "
-                            "retry with this request_id would send it again.")
-                return _ok(result)
+                        message_id = await send()
+                    except GoogleWriteUnconfirmed as exc:
+                        # Google may have sent it; with no id there is nothing to record.
+                        return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+                    except ConfirmationRequired as exc:
+                        raise ValueError(f"{exc} Nothing was sent.") from None
+                    result = {"message_id": message_id, "already_sent": False}
+                    if request_id:
+                        try:
+                            _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
+                        except OSError as exc:
+                            # Sent all the same: say so, and that a retry would send again.
+                            result["note"] = (
+                                f"Sent, but the sent log could not be written ({exc}), so a "
+                                "retry with this request_id would send it again.")
+                    return _ok(result)
         except sent_log.RequestLockUnavailable as exc:
             # Raised before the lock is held, so before the check and the send;
             # the sends lock and this process's lock are released on the way out.
