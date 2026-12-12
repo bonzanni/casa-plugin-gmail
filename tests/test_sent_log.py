@@ -1,8 +1,10 @@
 import fcntl
+import hashlib
 import json
 import multiprocessing
 import os
 import signal
+import stat
 import threading
 import time
 import pytest
@@ -468,3 +470,115 @@ def test_one_folder_spelled_two_ways_is_one_lock(tmp_path):
                     pass
 
     assert _finishes_within(1.0, nested)
+
+
+# --- one lock file per request_id, for every server process (#29) ---
+
+def _hold_a_request_lock(path, request_id, held, release):
+    import anyio
+    from sent_log import request_lock
+
+    async def hold():
+        async with request_lock(path, request_id):
+            held.set()
+            while not release.is_set():
+                await anyio.sleep(0.01)
+
+    anyio.run(hold)
+
+
+def test_a_request_lock_is_a_private_file_named_by_the_hash_of_its_request_id(tmp_path):
+    import anyio
+    import sent_log
+    directory = tmp_path / sent_log.SEND_IDS_DIR
+
+    async def take():
+        async with sent_log.request_lock(str(tmp_path / "sent_log.json"), "r-1"):
+            return os.listdir(directory)
+
+    name = hashlib.sha256(b"r-1").hexdigest() + ".lock"
+    assert anyio.run(take) == [name]
+    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(directory / name).st_mode) == 0o600
+
+
+def test_a_send_without_a_request_id_takes_no_request_lock(tmp_path):
+    import anyio
+    import sent_log
+
+    async def take():
+        async with sent_log.request_lock(str(tmp_path / "sent_log.json"), ""):
+            return os.listdir(tmp_path)
+
+    assert anyio.run(take) == []
+
+
+def test_a_request_lock_is_waited_for_on_the_event_loop(tmp_path):
+    """The second taker of one request_id waits for the first; meanwhile the
+    loop runs on, and another request_id is locked at once."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+    order = []
+
+    async def until(step):
+        with anyio.fail_after(_WAIT):
+            while step not in order:
+                await anyio.sleep(0.01)
+
+    async def scenario():
+        release = anyio.Event()
+
+        async def first():
+            async with sent_log.request_lock(path, "r-1"):
+                order.append("first in")
+                await release.wait()
+                order.append("first out")
+
+        async def take(name, request_id):
+            async with sent_log.request_lock(path, request_id):
+                order.append(name)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(first)
+            await until("first in")
+            group.start_soon(take, "second", "r-1")
+            await anyio.sleep(0.3)          # several tries of the lock
+            assert order == ["first in"]
+            group.start_soon(take, "other", "r-2")
+            await until("other")
+            release.set()
+
+    anyio.run(scenario)
+    assert order == ["first in", "other", "first out", "second"]
+
+
+def test_a_request_lock_held_by_a_dead_process_is_free(tmp_path):
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+    held, release = _SPAWN.Event(), _SPAWN.Event()
+    holder = _SPAWN.Process(target=_hold_a_request_lock, args=(path, "r-1", held, release))
+    try:
+        holder.start()
+        _wait_for(held, holder)
+        # The child really holds it: another open of the lock file is refused.
+        name = hashlib.sha256(b"r-1").hexdigest() + ".lock"
+        fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / name, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.join(_WAIT)
+        assert holder.exitcode == -signal.SIGKILL
+    finally:
+        _end(holder)
+
+    async def take():
+        with anyio.fail_after(1.0):
+            async with sent_log.request_lock(path, "r-1"):
+                return True
+
+    assert anyio.run(take)

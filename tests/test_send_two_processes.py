@@ -153,3 +153,36 @@ def test_two_processes_send_one_request_id_once(tmp_path):
     assert outs == [{"message_id": "sent-by-first", "already_sent": False},
                     {"message_id": "sent-by-first", "already_sent": True}]
     assert waited
+
+
+def test_two_processes_with_different_request_ids_do_not_wait(tmp_path):
+    """A request_id's lock is its own file: a send held at Google delays
+    retries of its own request_id and no other send."""
+    release = _SPAWN.Event()
+    first = _Server(tmp_path, "first", SEND | {"request_id": "r-1"}, release)
+    second = _Server(tmp_path, "second", SEND | {"request_id": "r-2"}, release, hold=False)
+    try:
+        first.child.start()
+        second.child.start()
+        first.start.set()
+        _wait_for(first.at_google, first.child)
+        second.start.set()
+        deadline = time.monotonic() + _WAIT
+        while not second.answered():
+            assert not second.waiting.is_set(), "r-2 waited for r-1's lock"
+            assert second.child.is_alive() or second.answered(), (
+                f"the second process exited with {second.child.exitcode}")
+            assert time.monotonic() < deadline, "the second send never returned"
+            time.sleep(0.01)
+        assert not first.answered(), "the first send was not held at Google"
+        release.set()
+        outs = [first.answer(), second.answer()]
+        for server in (first, second):
+            server.child.join(_WAIT)
+            assert server.child.exitcode == 0
+    finally:
+        release.set()
+        _end(first.child, second.child)
+    assert _posts(tmp_path) == ["first send_message", "second send_message"]
+    assert outs == [{"message_id": "sent-by-first", "already_sent": False},
+                    {"message_id": "sent-by-second", "already_sent": False}]
