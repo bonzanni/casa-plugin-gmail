@@ -71,7 +71,7 @@
   "erase_busy": "Nothing was erased: another Example sign-in step is running; run the erase again in a moment. Google lists the apps with access to the account at https://myaccount.google.com/permissions.",
   "erase_epoch_failed": "The erase stopped at its first step (see the plugin log): no file was deleted, but the current sign-in may already have stopped working here; run the erase again. Google lists the apps with access to the account at https://myaccount.google.com/permissions.",
   "erase_done": "The stored Example sign-in is deleted. Example's access at Google was not withdrawn: Casa held the only copy of the sign-in. To withdraw it, remove the app at https://myaccount.google.com/permissions (this signs out every Casa plugin that shares its Google Cloud project), or delete Example's OAuth client in the Google Cloud console (this ends Example's access only; a deleted client can be restored within 30 days).",
-  "erase_data_done": "The Example sign-in files are kept; the plugin stores nothing else. Google lists the apps with access to the account at https://myaccount.google.com/permissions.",
+  "erase_data_done": "The Example sign-in files are kept; whatever else the plugin stored is deleted. Google lists the apps with access to the account at https://myaccount.google.com/permissions.",
   "erase_incomplete": "The erase is not complete: could not delete {items}. Run it again; if it stays that way, remove the app's access at https://myaccount.google.com/permissions (this signs out every Casa plugin that shares its Google Cloud project).",
   "erase_data_incomplete": "The erase is not complete: could not delete {items}. Run it again."
 }

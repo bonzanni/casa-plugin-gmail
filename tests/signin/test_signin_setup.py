@@ -246,13 +246,11 @@ def test_setup_makes_the_data_directory_and_a_later_erase_ends_its_link(world):
     assert world.erase()["report"] == T.nothing_held and not world.dir.exists()
 
     assert world.service().setup() == link(world)
-    (state, meta), = world.casa.mints
+    (_state, meta), = world.casa.mints
     assert world.dir.is_dir() and meta["epoch"] == 0
 
     assert world.erase()["erasure"] == "complete" and world.raw("epoch") == 1
-    flow = state_hash(state)
-    world.google.code(f"code-{flow}", "rt-late", OP, SCOPES)
-    world.casa.redirect(flow, [["code", f"code-{flow}"]])
+    flow = world.user_signs_in("rt-late")
     answer = world.collect()
     assert answer["promoted"] is False and answer["messages"] == [T.old_sign_in]
     assert world.google.exchanges == [] and world.casa.acked == [flow]
@@ -580,7 +578,7 @@ def test_a_sign_in_that_cannot_be_brought_into_service_is_unavailable(world):
     result = service.setup()
 
     assert result == no_link(
-        "unavailable", T.setup_not_in_service.format(account=OP, detail="runtime not rebuilt"),
+        "unavailable", T.setup_not_in_service.format(account=OP, detail="the on_activate hook raised RuntimeError"),
         account=OP)
     assert nothing_made(world) and not service.in_service
     assert world.files() == files and lock_is_free(world)

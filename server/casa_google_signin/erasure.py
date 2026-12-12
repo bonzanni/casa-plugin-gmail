@@ -35,9 +35,26 @@ under the lock, so nothing read before the lock decides what is deleted. The
 erase deletes whatever sign-in is stored, whichever session made it.
 
 A plugin with data of its own adds to this through `EraseConfig`: lock files
-to keep, a context to enter first (work that must not be interrupted), and a
-context to hold around the walk. The order is always: the plugin's outer
-context, the sign-in lock, the plugin's walk context.
+to keep, an outer context (work that must not be interrupted), and a context
+to hold around the walk. The order is always: the sign-in lock, waited for
+with nothing else held; under it the plugin's outer context, tried once and
+never waited for; then the epoch; then the plugin's walk context. Each is
+let go inside the one taken before it.
+
+The erase holds nothing of the plugin's while it waits for the sign-in lock.
+Work of the plugin's that passed the sign-in check during that wait would
+otherwise queue on the plugin's lock, behind an erase that has raised no
+epoch yet, and run once the erase had reported complete. As it is, such work
+runs, and the erase finds it running: nothing was erased.
+
+The erase waits for a lock at two places only: for the sign-in lock, where
+it holds nothing, and for the walk context, where it holds the sign-in lock
+and the outer context. What it runs for the plugin on the way (`on_leave`,
+`before_delete`) waits for nothing that another process has to do first. So
+no wait can close a circle through an erase as long as the outer context
+never waits and the walk context's lock is an innermost one: whoever holds
+it waits for nothing while holding it (`EraseConfig` says what each of them
+must keep to).
 """
 from __future__ import annotations
 
@@ -84,12 +101,16 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
     `service` is the session: `service.auth` is its `GoogleAuth`, and
     `service.leave()` takes the process out of service. `before_delete` runs
     under every lock just before the walk, for in-memory state that would
-    otherwise write deleted files back.
+    otherwise write deleted files back; it waits for nothing another
+    process has to do first.
 
-    The sign-in lock is held from the epoch to the end of the walk, so no
-    collect pass or recovery stages or promotes a grant in between. It is
-    waited for ERASE_LOCK_WAIT_S; a lock still held then is an incomplete
-    erase that changed nothing.
+    The sign-in lock is taken first and held to the end of the walk, so no
+    collect pass or recovery stages or promotes a grant between the epoch
+    and the walk. It is waited for ERASE_LOCK_WAIT_S, with nothing else
+    held; a lock still held then is an incomplete erase that changed
+    nothing. The plugin's outer context is tried once under it: work that
+    is running is an incomplete erase that changed nothing, and the lock is
+    let go at once.
     """
     auth = service.auth
     config, texts, store = auth.config, auth.config.texts, auth.store
@@ -108,53 +129,56 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
     if not stat.S_ISDIR(mode):
         return _result(False, texts.erase_uninspectable.format(detail="it is not a directory"))
 
-    # 2. The plugin's own work that must not be interrupted, tried once. A
-    # context that cannot be entered (its own lock file unreadable) fails
-    # here, before anything was changed.
-    with ExitStack() as outer:
+    with ExitStack() as locked:
+        # 2. The sign-in lock, waited for. Nothing else is held during the
+        # wait: the plugin's own work starts and ends as if no erase had
+        # begun. A directory that is there but cannot be opened fails here,
+        # before anything was changed.
         try:
-            free = _enter(outer, hooks.outer_context, data_dir, True)
+            held = locked.enter_context(collect_lock(data_dir, wait=ERASE_LOCK_WAIT_S))
+        except OSError as exc:
+            return _result(False, texts.erase_uninspectable.format(detail=exc.strerror or exc))
+        if not held:
+            return _result(False, texts.erase_busy)
+        # 3. Under it, the plugin's own work that must not be interrupted:
+        # tried once, never waited for. Work that is running, or a context
+        # that cannot be entered (its own lock file unreadable), ends the
+        # erase here, before anything was changed, and the sign-in lock is
+        # let go on the way out.
+        try:
+            free = _enter(locked, hooks.outer_context, data_dir, True)
         except OSError as exc:
             return _result(False, texts.erase_uninspectable.format(detail=exc.strerror or exc))
         if not free:
             return _result(False, texts.erase_outer_busy.format(reason=hooks.outer_busy_text))
-        # 3. The sign-in lock. A directory that is there but cannot be
-        # opened fails here, before anything was changed.
-        with ExitStack() as locked:
+        keep = {LOCK_NAME, EPOCH_NAME} | hooks.extra_keep
+        if keep_sign_in:
+            keep |= SIGN_IN_FILES
+        else:
+            # 4. The epoch first: from here nothing older connects or is
+            # served. Then this process stops serving.
             try:
-                held = locked.enter_context(collect_lock(data_dir, wait=ERASE_LOCK_WAIT_S))
+                store.bump_epoch()
             except OSError as exc:
-                return _result(False, texts.erase_uninspectable.format(detail=exc.strerror or exc))
-            if not held:
-                return _result(False, texts.erase_busy)
-            keep = {LOCK_NAME, EPOCH_NAME} | hooks.extra_keep
-            if keep_sign_in:
-                keep |= SIGN_IN_FILES
-            else:
-                # 4. The epoch first: from here nothing older connects or is
-                # served. Then this process stops serving.
-                try:
-                    store.bump_epoch()
-                except OSError as exc:
-                    # Not "nothing was erased": the epoch may have been
-                    # written before the error, and a raised epoch already
-                    # hides the current sign-in.
-                    print(f"{config.log_prefix}: the erase could not raise the sign-in epoch "
-                          f"({exc}).", file=sys.stderr)
-                    return _result(False, texts.erase_epoch_failed)
-                service.leave()
-            # 5. The walk, under the plugin's own lock on its files. A lock
-            # that cannot be taken deletes nothing; in a full erase the epoch
-            # is raised already, so that is an incomplete erase, not one
-            # that changed nothing.
-            try:
-                _enter(locked, hooks.walk_context, data_dir, None)
-            except OSError as exc:
-                errors, left = [f"any file ({exc.strerror or exc})"], []
-            else:
-                if before_delete is not None:
-                    before_delete()
-                errors, left = _delete_all_but(data_dir, keep)
+                # Not "nothing was erased": the epoch may have been written
+                # before the error, and a raised epoch already hides the
+                # current sign-in.
+                print(f"{config.log_prefix}: the erase could not raise the sign-in epoch "
+                      f"({exc}).", file=sys.stderr)
+                return _result(False, texts.erase_epoch_failed)
+            service.leave()
+        # 5. The walk, under the plugin's own lock on its files. A lock that
+        # cannot be taken deletes nothing; in a full erase the epoch is
+        # raised already, so that is an incomplete erase, not one that
+        # changed nothing.
+        try:
+            _enter(locked, hooks.walk_context, data_dir, None)
+        except OSError as exc:
+            errors, left = [f"any file ({exc.strerror or exc})"], []
+        else:
+            if before_delete is not None:
+                before_delete()
+            errors, left = _delete_all_but(data_dir, keep)
 
     # 6. The report.
     if errors or left:

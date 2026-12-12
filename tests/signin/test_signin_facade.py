@@ -10,21 +10,23 @@ These tests build the object as a plugin does, on the test world's
 directories, and use nothing but its public members.
 """
 import fcntl
+import json
 import os
+import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 import casa_google_signin
-from casa_google_signin import SignIn
+from casa_google_signin import SignIn, casa_broker
 from casa_google_signin.casa_callback import CasaCallback
-from casa_google_signin.errors import NotConnected
+from casa_google_signin.errors import ActivationHookFailed, NotConnected
 from casa_google_signin.google_mcp import GoogleMcp
 from casa_google_signin.locks import collect_lock, held
 from casa_google_signin.service import Service
 from casa_google_signin.testing.example import EXAMPLE_CONFIG
-from casa_google_signin.testing.fake_casa import state_hash
 from casa_google_signin.token_store import ACTIVE_NAME, EPOCH_NAME, STAGED_NAME
 
 OP = "operator@example.com"
@@ -64,16 +66,6 @@ def served_with(world, signin) -> str:
     return world.google.behind(access_token)
 
 
-def use_the_link(world, token: str) -> str:
-    """The user opens the newest link and grants access: Casa has a result
-    for it. Returns the flow."""
-    state, _meta = world.casa.mints[-1]
-    flow = state_hash(state)
-    world.google.code(f"code-{flow}", token, OP, SCOPES)
-    world.casa.redirect(flow, [["code", f"code-{flow}"]])
-    return flow
-
-
 # ── Building it ──────────────────────────────────────────────────────────────
 
 def test_building_it_reads_nothing_and_creates_nothing(world, monkeypatch):
@@ -105,6 +97,38 @@ def test_the_hooks_and_the_spool_are_optional_and_everything_else_is_named(world
     assert signin.auth.on_activate is None and signin.service.on_leave is None
     with pytest.raises(TypeError):
         SignIn(EXAMPLE_CONFIG, str(world.dir), str(world.casa.plugin_root))
+
+
+def test_what_it_was_built_with_is_read_back_and_cannot_be_set(world, monkeypatch):
+    """The data directory and the plugin's root as the server gave them,
+    and the configured address as the library compares it: stripped and
+    lower-cased, and None until `startup()` read it."""
+    signin = build(world)
+    assert signin.data_dir == str(world.dir) and signin.plugin_root == str(world.casa.plugin_root)
+    assert signin.account is None
+
+    monkeypatch.setenv("EXAMPLE_USER_EMAIL", "  Operator@Example.COM ")
+    signin.startup()
+    assert signin.account == OP == signin.auth.owner.address
+    for name in ("account", "data_dir", "plugin_root"):
+        with pytest.raises(AttributeError):
+            setattr(signin, name, "b@example.com")
+    assert signin.account == OP
+
+
+def test_no_read_only_fact_on_it_holds_a_secret(world):
+    """In service, with a grant: the facts it offers by name are three,
+    and none of them is a token, the client secret or the credentials."""
+    world.active("rt-A")
+    signin = started(world)
+    signin.require()
+    properties = {name for name, value in vars(SignIn).items()
+                  if isinstance(value, property) and not name.startswith("_")}
+    assert properties == {"account", "data_dir", "plugin_root"}
+    secrets_held = {"rt-A", world.SECRET, signin.auth.credentials.token}
+    for name in properties:
+        value = getattr(signin, name)
+        assert isinstance(value, str) and not any(secret in value for secret in secrets_held)
 
 
 def test_its_callback_client_is_the_plugins_own(world):
@@ -195,7 +219,7 @@ def test_a_sign_in_from_the_first_call_to_the_erase(world):
 
     answer = signin.setup()
     assert set(answer) == {"auth_url", "redirect_uri", "instructions"}
-    use_the_link(world, "rt-A")
+    world.user_signs_in("rt-A")
 
     collected = signin.collect()
     assert collected["promoted"] is True and collected["status"] == "ok"
@@ -307,6 +331,35 @@ def test_the_google_client_takes_the_plugins_configuration_and_a_timeout(world):
     assert signin.google_mcp(timeout=5.0)._timeout == 5.0
     with pytest.raises(TypeError):
         signin.google_mcp(5.0)
+
+
+# ── The tool call being served ───────────────────────────────────────────────
+
+def served_call(call_id) -> SimpleNamespace:
+    """The `mcp` server's Context for a tool call, as far as the library
+    reads it: the request's `_meta`, where Claude Code puts the call's id."""
+    return SimpleNamespace(request_context=SimpleNamespace(meta={"claudecode/toolUseId": call_id}))
+
+
+def test_serving_names_the_call_being_served_while_the_block_runs(world):
+    """A server's tool wrapper enters `serving(ctx)` around every call, so a
+    link handed to Casa during the call carries that call's id."""
+    signin = started(world)
+    assert casa_broker.call_id() is None
+    with signin.serving(served_call("toolu_one")):
+        assert casa_broker.call_id() == "toolu_one"
+        with signin.serving(served_call("toolu_two")):
+            assert casa_broker.call_id() == "toolu_two"
+        assert casa_broker.call_id() == "toolu_one"
+    assert casa_broker.call_id() is None
+
+
+def test_serving_forgets_the_call_when_the_tool_raises(world):
+    signin = started(world)
+    with pytest.raises(NotConnected):
+        with signin.serving(served_call("toolu_one")):
+            signin.require()
+    assert casa_broker.call_id() is None
 
 
 # ── The plugin's runtime: built on activation, dropped on leaving ────────────
@@ -474,6 +527,173 @@ def test_a_full_erase_completes_when_a_failing_leave_hook_cannot_be_logged(world
     assert signin.auth.credentials is None
 
 
+# What a failing `on_activate` says is its own: it must not reach the agent or
+# the log, wherever the activation ran.
+HOOK_TEXT = "hook-said-this"
+
+
+def failing_activate_hook(raises: str, broken: list):
+    """A plugin's `on_activate` that fails while `broken` holds anything."""
+    def build_runtime():
+        if broken:
+            if raises == "Unprintable":
+                raise Unprintable()
+            raise KeyError(HOOK_TEXT)
+    return build_runtime
+
+
+def activate_hook_failed(kind: str) -> str:
+    return f"the on_activate hook raised {kind}"
+
+
+def not_brought_into_service_line(kind: str) -> str:
+    return (f"{EXAMPLE_CONFIG.log_prefix}: could not bring the stored sign-in into service "
+            f"({activate_hook_failed(kind)}); it is kept.\n")
+
+
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
+@pytest.mark.parametrize("path", ["require", "setup", "collect", "takeover", "google_grant"])
+def test_an_activate_hook_that_fails_is_named_by_its_type_alone(world, capsys, path, raises):
+    """Every place an activation runs: the recovery of a call, setup's
+    settle, the collect's promotion, the in-place takeover of the per-call
+    check, and a newer grant adopted when Google is asked. What the agent
+    is answered and what is logged name the type of what the hook raised,
+    never its text, as for `on_leave`."""
+    kind = raises
+    broken = [] if path in ("takeover", "google_grant") else [True]
+    signin = started(world, on_activate=failing_activate_hook(raises, broken))
+    said = []
+    if path == "require":
+        world.active("rt-A")
+        said.append(refusal(signin))
+        assert said == [T.require_kept.format(account=OP)]
+    elif path == "setup":
+        world.active("rt-A")
+        answer = signin.setup()
+        said.append(json.dumps(answer))
+        assert answer["status"] == "unavailable" and answer["instructions"] == \
+            T.setup_not_in_service.format(account=OP, detail=activate_hook_failed(kind))
+    elif path == "collect":
+        signin.setup()
+        world.user_signs_in("rt-A")
+        answer = signin.collect()
+        said.append(json.dumps(answer))
+        assert answer == {"status": "retry_later", "promoted": False,
+                          "messages": [T.activation_failed.format(detail=activate_hook_failed(kind))]}
+    elif path == "takeover":
+        world.active("rt-A")
+        signin.require()
+        world.active("rt-B")                              # replaced by this same session
+        broken.append(True)
+        said.append(refusal(signin))
+        assert said == [T.require_kept.format(account=OP)]
+    else:
+        world.active("rt-A", scopes=SCOPES[:-1])
+        signin.require()                                  # in service on a grant that lacks a scope
+        world.active("rt-B")                              # a newer, complete one is stored
+        broken.append(True)
+        with pytest.raises(ActivationHookFailed) as failed:
+            signin.auth.google_grant()
+        said.append(str(failed.value))
+        assert said == [activate_hook_failed(kind)]
+    assert not signin.auth.in_service and ACTIVE_NAME in world.files()
+    logged = capsys.readouterr().err
+    if path in ("require", "setup", "takeover"):          # each recovered, or took over, first
+        assert not_brought_into_service_line(kind) in logged
+    assert HOOK_TEXT not in logged and not any(HOOK_TEXT in text for text in said)
+    assert "no text for this one" not in logged
+
+
+@pytest.mark.parametrize("how", ["recovery", "takeover"])
+def test_an_activate_hook_that_fails_half_way_is_followed_by_on_leave(world, how):
+    """The hook built part of the plugin's runtime and then raised. The
+    process is out of service, and `on_leave` runs after each such
+    activation, so the plugin drops what it built. The stored sign-in is
+    untouched, and the next call recovers once the hook works again."""
+    runtime, events, broken = {}, [], [True] if how == "recovery" else []
+
+    def build_runtime():
+        runtime["google"] = signin.auth.active_refresh_token
+        events.append("built")
+        if broken:
+            raise RuntimeError("half way")
+
+    def drop_runtime():
+        events.append("dropped")
+        runtime.clear()
+    world.active("rt-A")
+    signin = started(world, on_activate=build_runtime, on_leave=drop_runtime)
+    if how == "takeover":
+        signin.require()                                  # in service on rt-A
+        world.active("rt-B")                              # replaced by this same session
+        broken.append(True)
+        events.clear()
+    stored = world.files()
+
+    assert refusal(signin) == T.require_kept.format(account=OP)
+    # Each failed activation is followed by one leave: the recovery tries
+    # once; a takeover that fails leaves service, and its recovery tries again.
+    assert events == ["built", "dropped"] * (1 if how == "recovery" else 2)
+    assert runtime == {} and not signin.auth.in_service and signin.auth.credentials is None
+    assert world.files() == stored
+
+    broken.clear()
+    events.clear()
+    assert signin.require() is None and events == ["built"]
+    assert runtime == {"google": served_with(world, signin)}
+    assert served_with(world, signin) == ("rt-A" if how == "recovery" else "rt-B")
+
+
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
+def test_a_leave_hook_that_fails_after_a_failed_activation_is_logged_by_its_type(world, capsys, raises):
+    world.active("rt-A")
+    left = []
+    signin = started(world, on_activate=failing_activate_hook("KeyError", [True]),
+                     on_leave=failing_leave_hook(left, raises))
+    assert refusal(signin) == T.require_kept.format(account=OP)
+    assert left == ["left"] and not signin.auth.in_service
+    logged = capsys.readouterr().err
+    assert leave_hook_failed(raises) in logged and not_brought_into_service_line("KeyError") in logged
+    assert HOOK_TEXT not in logged
+
+
+@pytest.mark.parametrize("leave", ["drops", "raises"])
+def test_an_activation_interrupted_in_its_hook_leaves_as_every_failed_one_does(world, capsys, leave):
+    """What is not an Exception (an interrupt) goes through unchanged, and
+    the process leaves service the same way: `on_leave` runs, so a runtime
+    the hook had half built does not keep the grant's credentials. Also
+    when `on_leave` itself fails during that leave."""
+    runtime, events, interrupted = {}, [], [True]
+
+    def build_runtime():
+        runtime["credentials"] = signin.auth.credentials
+        events.append("built")
+        if interrupted:
+            raise KeyboardInterrupt()
+
+    def drop_runtime():
+        events.append("dropped")
+        runtime.clear()
+        if leave == "raises":
+            raise KeyError("nothing to drop")
+    world.active("rt-A")
+    signin = started(world, on_activate=build_runtime, on_leave=drop_runtime)
+    stored = world.files()
+
+    with pytest.raises(KeyboardInterrupt):
+        signin.require()
+    assert events == ["built", "dropped"] and runtime == {}
+    assert not signin.auth.in_service and signin.auth.credentials is None
+    assert world.files() == stored
+    if leave == "raises":
+        assert leave_hook_failed("KeyError") in capsys.readouterr().err
+
+    interrupted.clear()
+    events.clear()
+    assert signin.require() is None and events == ["built"]
+    assert runtime["credentials"] is signin.auth.credentials and served_with(world, signin) == "rt-A"
+
+
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
     """Two servers on one data directory, as Casa runs them: both serve the
     stored sign-in, and both move to the one that replaces it."""
@@ -497,7 +717,8 @@ def test_the_package_names_what_a_plugin_builds_and_catches():
                        ("NotConnected", errors), ("SignInUnreadable", errors),
                        ("ConfirmationRequired", errors), ("GoogleSignInNeeded", errors),
                        ("GoogleQuotaExceeded", errors), ("GoogleUnavailable", errors),
-                       ("GoogleWriteUnconfirmed", errors), ("GoogleToolError", errors)]:
+                       ("GoogleWriteUnconfirmed", errors), ("GoogleToolError", errors),
+                       ("ActivationHookFailed", errors)]:
         assert getattr(casa_google_signin, name) is getattr(home, name), name
         assert name in casa_google_signin.__all__
     assert "SignIn" in casa_google_signin.__all__ and "__version__" in casa_google_signin.__all__
@@ -519,3 +740,44 @@ def test_a_server_that_imports_the_package_loads_no_test_support(signin_home):
             "print(loaded)\n")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# What a server may import besides `SignIn`, with the README's list beside it.
+SUPPORTED_IMPORTS = {
+    "casa_google_signin.casa_broker.deposit_file",
+    "casa_google_signin.casa_broker.DepositFailed",
+    "casa_google_signin.casa_broker.call_id",
+    "casa_google_signin.casa_broker.serving",
+    "casa_google_signin.durable.durable_write",
+    "casa_google_signin.userinfo.account_email",
+    "signin.auth.credentials",
+}
+SUPPORTED_HEADING = "### What a server may import besides `SignIn`"
+
+
+def readme_supported_imports(readme: str) -> set[str]:
+    """The names in the first column of the README's table under the
+    heading, up to the next heading."""
+    section = readme.split(SUPPORTED_HEADING, 1)[1].split("\n#", 1)[0]
+    return {match.group(1) for match in re.finditer(r"^\| `([^`]+)` \|", section, re.MULTILINE)}
+
+
+def test_what_a_server_may_import_besides_the_facade_is_these_names_and_the_readme_says_so(
+        world, signin_home):
+    """A server needs a few things that are not calls of `SignIn`: handing
+    Casa a file of its own, writing its own files the way the sign-in's are
+    written, the identity function, and the grant's credentials inside
+    `on_activate` for a Google client library run in process. Exactly these
+    exist, and the README lists exactly these."""
+    import importlib
+
+    from casa_google_signin.auth import GoogleAuth
+    for name in SUPPORTED_IMPORTS - {"signin.auth.credentials"}:
+        module, attribute = name.rsplit(".", 1)
+        assert callable(getattr(importlib.import_module(module), attribute)), name
+    assert isinstance(build(world).auth, GoogleAuth)
+    assert isinstance(vars(GoogleAuth)["credentials"], property)
+    if signin_home.in_plugin:
+        return                      # the README stays in the library's repository
+    readme = (signin_home.package.parent.parent / "README.md").read_text(encoding="utf-8")
+    assert readme_supported_imports(readme) == SUPPORTED_IMPORTS

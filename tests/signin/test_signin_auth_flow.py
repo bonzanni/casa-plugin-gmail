@@ -246,7 +246,7 @@ def test_a_failed_activation_leaves_the_flow_unacked(signin_world):
         raise RuntimeError("runtime not rebuilt")
     world.auth.on_activate = hook
     outcome, message = reconcile(world)
-    assert outcome == "retain" and message == T.activation_failed.format(detail="runtime not rebuilt")
+    assert outcome == "retain" and message == T.activation_failed.format(detail="the on_activate hook raised RuntimeError")
     assert world.casa.acked == [] and not world.auth.in_service
     assert world.store.load_active().refresh_token == "rt-new"
 
@@ -1098,7 +1098,7 @@ def test_a_stored_sign_in_whose_activation_fails_is_not_acked(signin_world):
     again.on_activate = hook
     out = world.collect(again)
     assert out == {"status": "retry_later", "promoted": False,
-                   "messages": [T.activation_failed.format(detail="runtime not rebuilt")]}
+                   "messages": [T.activation_failed.format(detail="the on_activate hook raised RuntimeError")]}
     assert world.casa.acked == [] and not again.in_service
     assert world.casa.waiting() == [flow, other]             # the pass ended there
 
@@ -1435,7 +1435,7 @@ def test_no_connected_sentence_is_made_untrue_later_in_the_same_pass(signin_worl
     assert NOTICE_NAME not in world.files()
     if activation == "raises":
         assert out == {"status": "retry_later", "promoted": False,
-                       "messages": [T.activation_failed.format(detail="runtime not rebuilt")]}
+                       "messages": [T.activation_failed.format(detail="the on_activate hook raised RuntimeError")]}
         assert not world.auth.in_service and world.casa.acked[-1] != flow_b
     else:
         assert out == {"status": "ok", "messages": [CONNECTED], "promoted": True}
@@ -1462,7 +1462,7 @@ def test_a_connected_sentence_of_this_pass_is_dropped_when_a_later_sign_in_is_no
     assert activated == ["rt-first", "rt-second"]
     assert world.raw("active")["flow"] == second and not world.auth.in_service
     assert out == {"status": "retry_later", "promoted": False,
-                   "messages": [T.activation_failed.format(detail="runtime not rebuilt")]}
+                   "messages": [T.activation_failed.format(detail="the on_activate hook raised RuntimeError")]}
     assert world.casa.acked == [first]
 
 

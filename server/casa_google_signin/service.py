@@ -123,8 +123,10 @@ class Service:
         self.cb = cb
         # Run whenever this object takes the process out of service. The
         # plugin's server drops there whatever it built from the grant. If
-        # it raises, `leave` logs the exception's type and goes on.
+        # it raises, `leave` logs the exception's type and goes on. An
+        # activation whose `on_activate` raised leaves through here too.
         self.on_leave = on_leave
+        auth.leave_after_failed_activation = self.leave
 
     @property
     def in_service(self) -> bool:
@@ -133,6 +135,9 @@ class Service:
     def leave(self) -> None:
         """Take the process out of service: the grant first, then the
         plugin's own runtime.
+
+        Also run when an activation's `on_activate` raised, so a plugin
+        whose hook built half of its runtime drops it.
 
         A hook that fails is the plugin's failure, not a reason to stop
         what left service: the recovery of this call, or an erase that has

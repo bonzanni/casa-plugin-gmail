@@ -23,6 +23,7 @@ import types
 import urllib.parse
 from pathlib import Path
 
+from .. import casa_broker
 from ..casa_broker import DepositFailed
 from ..casa_callback import CALLBACK_NAME, CasaCallback
 
@@ -43,16 +44,24 @@ def state_hash(state: str) -> str:
 class FakeBroker:
     """Casa's deposit route, as `casa_broker.deposit_link` is called: it
     records each deposit and answers with a reference of Casa's shape, or
-    refuses with `refuse`'s code as the real call raises it."""
+    refuses with `refuse`'s code as the real call raises it.
+
+    `call_ids` holds, for each deposit it took, the id of the tool call
+    being served at that moment (`casa_broker.call_id()`, None when none
+    was): what the real call puts in the request as `tool_use_id`. A plugin
+    reads it to check that its tool wrapper enters `SignIn.serving`. A
+    refused deposit is in neither list."""
 
     def __init__(self):
         self.deposits: list[tuple[str, str, str, str]] = []    # (slot, url, label, caption)
+        self.call_ids: list[str | None] = []                   # one per deposit, in order
         self.refuse: str | None = None
 
     def __call__(self, slot: str, url: str, *, label: str, caption: str) -> str:
         if self.refuse is not None:
             raise DepositFailed(self.refuse)
         self.deposits.append((slot, url, label, caption))
+        self.call_ids.append(casa_broker.call_id())
         return "casa-cap-%032x" % len(self.deposits)
 
 
@@ -202,6 +211,12 @@ class FakeCasa:
         elif query is not None:
             self.redirect(h, query)
         return h
+
+    def awaits_redirect(self, h: str) -> bool:
+        """Whether Casa still lists the flow `h` (not acked) and waits for
+        the browser to come back to it."""
+        path = self._attempt_path(h)
+        return path.exists() and json.loads(path.read_text())["status"] == "awaiting_redirect"
 
     def redirect(self, h: str, query) -> None:
         """The browser came back to Casa's callback with `query`, a list of

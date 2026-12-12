@@ -76,6 +76,19 @@ def test_resolve_unavailable_message_is_neutral(tmp_path):
         assert reason in msg
 
 
+def test_the_reasons_the_route_can_be_closed_are_public_and_named_in_the_text(tmp_path):
+    """A plugin's README lists them for the user: it reads them here."""
+    from casa_google_signin import casa_callback
+    assert casa_callback.REASONS.split(", ") == [
+        "callback_pending_ack", "callback_base_url_invalid", "callback_no_target",
+        "callback_invalid", "callback_spool_error"]
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    with pytest.raises(CallbackUnavailable) as exc:
+        make_cb(spool, root).resolve()
+    assert casa_callback.REASONS in str(exc.value)
+
+
 @pytest.mark.parametrize("payload", [
     {"v": 2, "plugin_dir": "gmail", "callbacks": {}},
     {"v": 1, "plugin_dir": "gmail", "callbacks": {}},

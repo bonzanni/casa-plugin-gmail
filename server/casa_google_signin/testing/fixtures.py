@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -194,6 +195,34 @@ class SignInWorld:
         if claimed:
             self.cb.collect(h)
             self.casa.claim(h)
+        return h
+
+    def user_signs_in(self, token: str, *, account: str | None = None, scopes=CURRENT) -> str:
+        """The user opens the newest link handed to Casa (`setup()` made
+        it) and grants access, and Google sends them back to Casa's
+        callback with a code: Casa publishes the result. The code exchanges
+        for `token`, granted by `account` (left out: the address this
+        session is configured with) with `scopes` (left out: every
+        configured scope). Anything given, an empty address or no scopes
+        included, is what Google is told. Returns the flow, the name Casa files the result
+        under; a collect then finds it.
+
+        Fails when no link was handed to Casa, or when Casa no longer waits
+        on the newest one: a link the user never got cannot be opened."""
+        # Raised, not asserted, so the checks hold under `python -O` too.
+        if not self.casa.broker.deposits:
+            raise AssertionError("no link was handed to Casa")
+        _slot, url, _label, _caption = self.casa.broker.deposits[-1]
+        states = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("state", [])
+        if len(states) != 1:
+            raise AssertionError("the newest link carries no single state")
+        h = state_hash(states[0])
+        if not self.casa.awaits_redirect(h):
+            raise AssertionError("Casa no longer waits on the newest link")
+        self.google.code(f"code-{h}", token,
+                         self.auth.subject_email if account is None else account,
+                         self.config.scopes if scopes is CURRENT else scopes)
+        self.casa.redirect(h, [["code", f"code-{h}"]])
         return h
 
     def connect(self, token: str, account: str | None = None, **attempt) -> dict:

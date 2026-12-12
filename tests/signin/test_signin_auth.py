@@ -36,7 +36,7 @@ from casa_google_signin import auth as auth_module
 from casa_google_signin import userinfo
 from casa_google_signin.auth import (EXCHANGE, REFRESH, GoogleAuth, classify_token_answer,
                                      missing_scopes, owner_of)
-from casa_google_signin.errors import (ExchangeConfigError, ExchangeRetryable, ExchangeTerminal,
+from casa_google_signin.errors import (ActivationHookFailed, ExchangeConfigError, ExchangeRetryable, ExchangeTerminal,
                                        RefreshConfigError, RefreshRetryable, RefreshScopeError,
                                        RefreshTerminal, SignInUnreadable)
 from casa_google_signin.locks import collect_lock
@@ -307,7 +307,10 @@ def test_a_sign_in_whose_activation_fails_is_kept_and_not_in_service(signin_worl
     world.auth.on_activate = hook
     assert _load(world) is False
     assert world.files() == before and not world.auth.in_service
-    assert "runtime not rebuilt" in capsys.readouterr().err
+    logged = capsys.readouterr().err
+    assert (f"{EXAMPLE_CONFIG.log_prefix}: could not bring the stored sign-in into service "
+            "(the on_activate hook raised RuntimeError); it is kept.\n") in logged
+    assert "runtime not rebuilt" not in logged          # the hook's text is the plugin's
 
 
 def test_an_unreadable_sign_in_is_not_an_absent_one(signin_world):
@@ -342,8 +345,12 @@ def test_a_failed_activation_hook_leaves_service(signin_world):
     def hook():
         raise RuntimeError("runtime not rebuilt")
     world.auth.on_activate = hook
-    with pytest.raises(RuntimeError, match="runtime not rebuilt"):
+    with pytest.raises(ActivationHookFailed) as failed:
         world.auth.activate(world.active("rt-2"))
+    # Only the type of what the hook raised leaves the activation: its text
+    # is whatever the plugin put there, and none of it is chained along.
+    assert str(failed.value) == "the on_activate hook raised RuntimeError"
+    assert failed.value.__cause__ is None and failed.value.__context__ is None
     auth = world.auth
     assert not auth.in_service and auth.credentials is None
     assert auth.active_refresh_token is None and auth.active_epoch is None

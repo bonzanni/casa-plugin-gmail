@@ -14,6 +14,7 @@ section breaks one step at a time and checks the run fails there.
 """
 import contextlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -303,6 +304,113 @@ def test_a_used_link_exchanges_for_the_token_it_was_made_for(signin_world):
     assert world.collect()["promoted"] and world.raw("active")["refresh_token"] == "rt-1"
     assert world.google.exchanges == [(f"code-{flow}", "client-example")]
     assert world.google.grants["rt-1"].account == "operator@example.com"
+
+
+def test_the_user_signs_in_through_the_newest_link_handed_to_casa(signin_world):
+    """The user opens the link setup handed to Casa and Google sends them
+    back with a code: the result is ready, and a collect connects it."""
+    world = signin_world
+    assert world.service().setup()["auth_url"] == "casa-cap-%032x" % 1
+    flow = world.user_signs_in("rt-1")
+    (state, _meta), = world.casa.mints
+    assert flow == state_hash(state) and world.casa.record(flow)["status"] == "result_ready"
+    assert world.collect() == {"status": "ok", "messages": [EXAMPLE_CONFIG.texts.connected.format(
+        account="operator@example.com")], "promoted": True}
+    assert world.raw("active")["refresh_token"] == "rt-1" and world.casa.acked == [flow]
+    assert world.google.grants["rt-1"].account == "operator@example.com"
+    assert set(world.raw("active")["scopes"]) == set(EXAMPLE_CONFIG.scopes)
+
+
+def test_the_user_who_signs_in_and_what_they_grant_are_the_tests_to_choose(signin_world):
+    world = signin_world
+    world.service().setup()
+    granted = EXAMPLE_CONFIG.scopes[:-1]
+    world.user_signs_in("rt-1", account="b@example.com", scopes=granted)
+    world.collect()                                       # exchanged: Google issued the grant
+    assert world.google.grants["rt-1"].account == "b@example.com"
+    assert world.google.grants["rt-1"].scopes == tuple(granted)
+
+
+def test_an_empty_account_or_no_scopes_are_what_the_user_signs_in_with(signin_world):
+    """Only an account left out is the configured one: an empty address is
+    passed to Google as given, and so is an empty grant."""
+    world = signin_world
+    world.service().setup()
+    world.user_signs_in("rt-1", account="")
+    answer = world.collect()
+    assert world.google.grants["rt-1"].account == ""
+    assert answer == {"status": "ok", "messages": [EXAMPLE_CONFIG.texts.no_account],
+                      "promoted": False}
+    assert world.store.load_active() is None
+
+    world.service().setup()
+    world.user_signs_in("rt-2", scopes=())
+    world.collect()
+    assert world.google.grants["rt-2"].scopes == ()
+    assert world.store.load_active() is None
+
+
+def test_the_user_signs_in_only_through_a_link_casa_still_waits_on(signin_world):
+    """No link handed over, or the newest one already settled: there is
+    nothing to open, and the step says so instead of making a result."""
+    world = signin_world
+    with pytest.raises(AssertionError, match="no link was handed to Casa"):
+        world.user_signs_in("rt-1")
+    world.casa.broker.refuse = "slot_taken"
+    assert world.service().setup()["status"] == "link_not_handed_over"
+    with pytest.raises(AssertionError, match="no link was handed to Casa"):
+        world.user_signs_in("rt-1")
+    world.casa.broker.refuse = None
+    world.service().setup()
+    flow = world.user_signs_in("rt-1")
+    world.collect()
+    with pytest.raises(AssertionError, match="no longer waits"):
+        world.user_signs_in("rt-2")
+    assert world.casa.record(flow)["status"] == "result_ready" and flow in world.casa.acked
+
+
+def test_the_link_the_user_opens_is_the_one_casa_posted_not_one_made_after_it(signin_world):
+    """A link made and refused by Casa never reached the user: the newest
+    link they can open is the last one handed over."""
+    world = signin_world
+    world.service().setup()
+    (posted, _meta), = world.casa.mints
+    world.casa.broker.refuse = "slot_taken"
+    assert world.service().setup()["status"] == "link_not_handed_over"
+    assert len(world.casa.mints) == 2
+    assert world.user_signs_in("rt-1") == state_hash(posted)
+
+
+def test_of_two_links_handed_to_casa_the_user_opens_the_newer(signin_world):
+    """Setup ran twice and Casa took both links: the user opens the one
+    posted last."""
+    world = signin_world
+    assert world.service().setup()["auth_url"] == "casa-cap-%032x" % 1
+    assert world.service().setup()["auth_url"] == "casa-cap-%032x" % 2
+    (first, _), (second, _) = world.casa.mints
+    assert world.casa.awaits_redirect(state_hash(first))
+    assert world.user_signs_in("rt-1") == state_hash(second) != state_hash(first)
+    assert world.casa.awaits_redirect(state_hash(first))
+
+
+def test_the_broker_records_the_call_being_served_at_each_hand_over(signin_world):
+    """A plugin checks that its tool wrapper enters `SignIn.serving` by
+    calling its setup tool as Claude Code does and reading the id the link
+    was handed over under."""
+    world = signin_world
+    signin = world.signin()
+    signin.startup()
+    ctx = SimpleNamespace(request_context=SimpleNamespace(meta={"claudecode/toolUseId": "toolu_1"}))
+    with signin.serving(ctx):
+        assert signin.setup()["auth_url"] == "casa-cap-%032x" % 1
+    assert signin.setup()["auth_url"] == "casa-cap-%032x" % 2
+    assert world.casa.broker.call_ids == ["toolu_1", None]
+    assert len(world.casa.broker.deposits) == 2
+
+    world.casa.broker.refuse = "slot_taken"                # a refused one is not handed over
+    with signin.serving(ctx):
+        assert signin.setup()["status"] == "link_not_handed_over"
+    assert world.casa.broker.call_ids == ["toolu_1", None]
 
 
 # ── The long run ─────────────────────────────────────────────────────────────

@@ -40,6 +40,26 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator
 
+# What a plugin's tests arrange situations with, under one name each. The
+# same objects the library uses, re-exported. The lock waits are not here:
+# a test patches `casa_google_signin.service.RECOVERY_WAIT_S` and
+# `casa_google_signin.erasure.ERASE_LOCK_WAIT_S` in their own modules, where
+# they are read each time they are used. A copy patched here would change
+# nothing, and nothing would say so.
+from ..erasure import SIGN_IN_FILES
+from ..locks import LOCK_NAME, collect_lock
+from ..records import Owner, notice_key
+from ..service import AUTH_SLOT
+from ..token_store import EPOCH_NAME
+from .fake_casa import FakeCasa, state_hash
+from .fake_google_accounts import FakeGoogleAccounts
+
+__all__ = [
+    "network_guard", "NetworkGuard", "NetworkBlocked", "is_revoke", "is_this_machine",
+    "collect_lock", "Owner", "state_hash", "AUTH_SLOT",
+    "EPOCH_NAME", "SIGN_IN_FILES", "LOCK_NAME", "notice_key", "FakeGoogleAccounts", "FakeCasa",
+]
+
 
 # Cleared while the guard runs, in any letter case (clients read them so),
 # so no HTTP client goes through a proxy.

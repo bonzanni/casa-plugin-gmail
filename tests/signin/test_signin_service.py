@@ -1034,8 +1034,23 @@ def test_settle_answers_error_when_the_record_cannot_be_brought_into_service(wor
         raise failure
     service.auth.on_activate = failing
     settled = service.settle(service.stored(), live=True)
-    assert settled.result is Settle.ERROR and settled.detail == str(failure)
+    assert settled.result is Settle.ERROR
+    assert settled.detail == f"the on_activate hook raised {type(failure).__name__}"
     assert not service.in_service and world.files() == files and lock_is_free(world)
+
+
+def test_settle_keeps_the_text_of_a_failure_of_the_librarys_own_activation(world, monkeypatch):
+    """Only what comes out of the plugin's hook is reduced to its type: a
+    failure of the activation itself says what it is."""
+    world.active("rt-A")
+    service = world.service()
+
+    def credentials_for(*args):
+        raise RuntimeError("the credentials could not be built")
+    monkeypatch.setattr(service.auth, "credentials_for", credentials_for)
+    settled = service.settle(service.stored(), live=True)
+    assert settled.result is Settle.ERROR and settled.detail == "the credentials could not be built"
+    assert not service.in_service
 
 
 @pytest.mark.parametrize("differs", ["address", "client"])

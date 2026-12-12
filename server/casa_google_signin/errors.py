@@ -78,6 +78,20 @@ class SignInUnreadable(OSError):
         super().__init__(text)
 
 
+# ── The plugin's activation hook ─────────────────────────────────────────────
+
+class ActivationHookFailed(RuntimeError):
+    """The plugin's `on_activate` hook raised. The text names the type of
+    what it raised and nothing else: its text is whatever the plugin put
+    there (a token included), so it reaches neither the agent nor the log,
+    as for `on_leave`. Nothing of the hook's exception travels with it,
+    neither as its cause nor as its context."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        super().__init__(f"the on_activate hook raised {kind}")
+
+
 # ── Casa's authorization callback ────────────────────────────────────────────
 
 class MalformedCallback(ValueError):

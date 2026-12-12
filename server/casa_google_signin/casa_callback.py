@@ -19,7 +19,9 @@ CALLBACK_NAME = "oauth"
 DEFAULT_SPOOL_ROOT = "/data/callbacks"
 DEFAULT_LIB_DIR = "/opt/casa"
 
-_REASONS = (
+# Why Casa may keep the callback route closed, as its plugin health names
+# it. The unavailable sentence lists them; a plugin's README may too.
+REASONS = (
     "callback_pending_ack, callback_base_url_invalid, callback_no_target, "
     "callback_invalid, callback_spool_error"
 )
@@ -35,7 +37,7 @@ class Route:
 def _unavailable(product: str) -> CallbackUnavailable:
     return CallbackUnavailable(
         f"The {product} authorization callback route is not open. Check casa's plugin "
-        f"health for the reason — it will be one of: {_REASONS}."
+        f"health for the reason — it will be one of: {REASONS}."
     )
 
 

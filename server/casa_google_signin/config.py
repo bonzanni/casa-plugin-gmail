@@ -86,17 +86,50 @@ class McpConfig:
 @dataclass(frozen=True)
 class EraseConfig:
     """What a plugin adds to the erase of its data directory. Every field is
-    optional: a plugin that stores nothing but the sign-in passes none."""
+    optional: a plugin that stores nothing but the sign-in passes none.
+
+    An erase takes the sign-in lock first, waited for with nothing else
+    held; under it `outer_context`, tried once; then, after the epoch,
+    `walk_context`. Each is let go inside the one taken before it. The two
+    contexts keep to the rules below so that no wait of an erase and no wait
+    of the plugin's can ever be for each other: the plugin's work may then
+    hold its own lock while it calls the sign-in.
+
+    One more rule goes with them, for what the library runs for the plugin
+    under these locks: `on_activate` and `on_leave` (under the sign-in lock;
+    `on_leave` in an erase inside `outer_context` too), an erase's
+    `before_delete` (inside all three) and `PluginConfig.identity` (under
+    the sign-in lock). None of them waits for anything that another
+    process, or another call in this one, has to do first: a lock (one
+    attempt, and on without it if it is not free), a process ending, a
+    reply from one; and none calls the sign-in. `identity` asking Google is
+    no such wait: Google's answer waits for nothing of the plugin's. A lock
+    the plugin's work takes only after its call to the sign-in returned is
+    no exception: its holder may be waiting for the lock `outer_context`
+    tries, which the erase that runs the hook holds. The one thing they may
+    wait for is an innermost lock, as `walk_context`'s is."""
     # Names in the data directory that no erase deletes, beside the sign-in
     # lock and the epoch: the plugin's own lock files. Never a sign-in file.
     extra_keep: frozenset[str] = frozenset()
-    # Entered first, before the sign-in lock, and tried once: yields False
-    # when work that must not be interrupted is running, and the erase then
-    # changes nothing and answers with `outer_busy_text`.
+    # Entered under the sign-in lock, once the erase has waited for that
+    # with nothing of the plugin's held, and tried once: yields False when
+    # work that must not be interrupted is running, and the erase then
+    # changes nothing, lets the sign-in lock go and answers with
+    # `outer_busy_text`. Yielding True, it keeps that work from starting
+    # until it is left.
+    #
+    # It must answer at once: one attempt at the plugin's own lock, never a
+    # wait, and no call to the sign-in (`require`, `setup`, `collect`,
+    # `erase`). The erase holds the sign-in lock while it asks, and whoever
+    # holds the plugin's lock may be waiting for the sign-in lock.
     outer_context: Callable[[Path], ContextManager[bool]] | None = None
     # What is running, as it fits after "Nothing was erased: ".
     outer_busy_text: str = ""
-    # Held around the deletion walk, inside the sign-in lock.
+    # Held around the deletion walk, inside the sign-in lock and
+    # `outer_context`. It may wait for its lock, which must be an innermost
+    # one: whoever holds it, in any process, waits for nothing while holding
+    # it, no other lock and no call to the sign-in. The erase holds the
+    # sign-in lock and `outer_context` while it waits here.
     walk_context: Callable[[Path], ContextManager] | None = None
     # A sentence added to the report of an erase.
     report_note: str = ""
@@ -487,7 +520,8 @@ class Texts:
                 f"(this ends {product}'s access only; a deleted client can be restored within "
                 "30 days)."),
             erase_data_done=(
-                f"The {product} sign-in files are kept; the plugin stores nothing else. "
+                f"The {product} sign-in files are kept; whatever else the plugin stored "
+                "is deleted. "
                 f"{apps}"),
             erase_incomplete=(
                 "The erase is not complete: could not delete {items}. Run it again; if it "

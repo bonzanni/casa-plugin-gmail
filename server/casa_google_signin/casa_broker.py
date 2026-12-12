@@ -94,7 +94,8 @@ def serving(ctx):
     """Mark `ctx`, the `mcp` server's Context for the tool call being served,
     as the call `call_id` reads from while the block runs. mcp 2.x hands a
     tool its Context as an argument and keeps no request context of its own
-    to look up, so server's `_tool` wrapper enters this around every call."""
+    to look up, so a server's tool wrapper enters this, as `SignIn.serving`,
+    around every call."""
     token = _serving.set(ctx)
     try:
         yield
