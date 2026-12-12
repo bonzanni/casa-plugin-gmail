@@ -645,7 +645,6 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path
                                                        monkeypatch, eraser):
     """Round 2, Terra S1: the erase used to complete under a held send and
     drop its receipt, so the retry delivered twice."""
-    monkeypatch.setattr("erasure.revoke_token", lambda token: ("revoked", ""))
     log = tmp_path / "sent_log.json"
     arguments = SEND | {"request_id": "r-1"}
     google.hold = threading.Event()
@@ -867,4 +866,7 @@ def test_setup_probes_a_legacy_grant_without_scopes(served, google, monkeypatch,
     served._auth.store.write_active(_legacy())
     out = call("setup_gmail", {})
     assert out["status"] == "permissions_update_needed", out
-    assert [("scope" in b) for b in endpoint.bodies] == [False]
+    # The session first adopts the stored grant (it is not the one in service),
+    # then setup probes it: both refreshes unscoped, both of the legacy grant.
+    assert [("scope" in b) for b in endpoint.bodies] == [False, False]
+    assert {b["refresh_token"] for b in endpoint.bodies} == {"rt-legacy"}

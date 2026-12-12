@@ -63,9 +63,10 @@ received" wording above. Its other results have `auth_url` `null` and are not li
   and nothing was changed — including by the update, if that is what prompted the call.
   Say that plainly, and do not offer a link — it is not a new connection, so
   **do not report it as a new authorization**, and do not call it a restored one either.
-- `status` of `already_pending` → a link was already made and handed to casa and is
-  still outstanding, so no second one was created. If the user has casa's link message,
-  they should use it; do not call the tool again to get one. If it never arrived, it
+- `status` of `already_pending` → a link was already made and is still outstanding, so
+  no second one was created. It may never have reached the user. If they received casa's
+  link message and Gmail has not been erased since, they should use it; do not call the
+  tool again to get one. If it never arrived, it
   expires 30 minutes after it was made and `setup_gmail` then makes a fresh one. The result
   still carries `redirect_uri`: give it to them when they ask for it.
 - `status` of `reauthorization_needed` → the stored connection was found revoked, and the
@@ -75,7 +76,10 @@ received" wording above. Its other results have `auth_url` `null` and are not li
   authorization predates a permission the plugin now needs (named in
   `missing_permissions`). The link handed to casa adds it, once; treat it as a real link
   with the delivery wording above, and ask the user to leave every permission ticked. Do
-  not call the connection broken or revoked.
+  not call the connection broken or revoked. If the `instructions` say Google refused the
+  refresh, do not say it keeps working: say re-consent is needed to renew access.
+  If `missing_permissions` is empty, Google did not say which permission it refused:
+  name none, and follow the `instructions` (re-consent renews access).
 - `status` of `link_not_handed_over` → a link was made but casa did not accept it, so
   none reached the user. Relay the `instructions` — they name the code and say how long
   until `setup_gmail` can make a fresh one — and do not describe a link as sent.

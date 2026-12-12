@@ -21,6 +21,7 @@ from pathlib import Path
 ACTIVE_NAME = "oauth_token.json"
 STAGED_NAME = "oauth_token.staged.json"
 NOTICE_NAME = "pending_notices.json"
+EPOCH_NAME = "sign_in_epoch"          # an integer; 0 when absent; no erase deletes it
 SCHEMA_VERSION = 3
 
 # How many times a pending notice may be offered before it is retired for good
@@ -44,6 +45,10 @@ class Credential:
     # which never stored them: such a credential refreshes without a scope
     # parameter, exactly as it did before scopes were recorded.
     scopes: tuple[str, ...] = ()
+    # Stage only: the address the sign-in link was made for (None for a link
+    # from 0.18.0 or earlier). The process configured for another address
+    # leaves the stage alone.
+    bound: str | None = None
 
 
 def _tmp_path(path: Path) -> Path:
@@ -93,6 +98,7 @@ def _read(path: Path) -> Credential | None:
         generation=float(gen) if isinstance(gen, (int, float)) else None,
         account=raw.get("account") if isinstance(raw.get("account"), str) else None,
         scopes=tuple(scopes),
+        bound=raw.get("bound") if isinstance(raw.get("bound"), str) else None,
     )
 
 
@@ -102,38 +108,37 @@ class TokenStore:
         self._active = self._dir / ACTIVE_NAME
         self._staged = self._dir / STAGED_NAME
         self._notices = self._dir / NOTICE_NAME
+        self._epoch = self._dir / EPOCH_NAME
 
     @property
     def dir(self) -> Path:
         return self._dir
 
-    def credential_files(self) -> dict[str, str | None]:
-        """Every credential file on disk -> its refresh token, or None when the
-        file is there but is not a readable credential.
+    # A full erase raises the sign-in epoch first. A sign-in link carries the
+    # epoch it was minted in, and the collect pass exchanges only a link of the
+    # current one, so nothing from before an erase connects after it.
 
-        Covers the active and staged slots AND their write temporaries: a write
-        interrupted between fsync and rename leaves a whole token there. None
-        is deliberately not "no token": a file that cannot be read, or cut
-        short, may hold a live grant or part of one, and nothing in it can
-        prove otherwise. Only a missing file is absent.
+    def epoch(self) -> int:
+        """The current sign-in epoch; 0 when the file is absent.
+
+        Raises ValueError (or OSError) when the file is there and holds no
+        integer: guessing 0 would bring links from before an erase back into
+        use. Unlike the sign-in files, this one is never read leniently.
         """
-        found: dict[str, str | None] = {}
-        for slot in (self._active, self._staged):
-            for path in (slot, _tmp_path(slot)):
-                try:
-                    raw = path.read_bytes()
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    found[path.name] = None
-                    continue
-                try:
-                    parsed = json.loads(raw)
-                except ValueError:
-                    parsed = None
-                token = parsed.get("refresh_token") if isinstance(parsed, dict) else None
-                found[path.name] = token if isinstance(token, str) and token else None
-        return found
+        try:
+            value = json.loads(self._epoch.read_text())
+        except FileNotFoundError:
+            return 0
+        if type(value) is not int:
+            raise ValueError(f"{EPOCH_NAME} holds no integer")
+        return value
+
+    def bump_epoch(self) -> int:
+        """Raise the epoch, durably. Returns the new one."""
+        n = self.epoch() + 1
+        self._dir.mkdir(parents=True, exist_ok=True)
+        _durable_write(self._epoch, n)
+        return n
 
     def load_active(self) -> Credential | None:
         return _read(self._active)
@@ -142,7 +147,7 @@ class TokenStore:
         return _read(self._staged)
 
     def stage(self, refresh_token: str, flow: str, minted_ts: float | None,
-              scopes: tuple[str, ...]) -> None:
+              scopes: tuple[str, ...], bound: str | None = None) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
         _durable_write(self._staged, {
             "v": SCHEMA_VERSION,
@@ -153,6 +158,7 @@ class TokenStore:
             "generation": minted_ts if minted_ts is not None else 0.0,
             "scopes": list(scopes),
             "staged_ts": time.time(),
+            "bound": bound,
         })
 
     def promote(self, expected_flow: str, account: str) -> Credential:

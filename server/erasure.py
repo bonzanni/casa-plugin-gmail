@@ -3,26 +3,30 @@
 Casa (>= 0.331.0) asks the operator at uninstall, runs the eraser this plugin
 declares for the chosen kind, and removes the plugin only when the eraser
 reports ``{"erasure": "complete"}``. So "complete" is a promise: nothing of the
-kind the operator chose is left, and every revocation Google was asked for was
-confirmed. Anything short of that is ``incomplete`` with a report that says
-what is left, and the plugin stays installed so the erase can be run again.
+kind the operator chose is left. Anything short of that is ``incomplete`` with
+a report that says what is left, and the plugin stays installed so the erase
+can be run again.
+
+Neither eraser asks Google to revoke anything. Google's revocation works on
+the whole Google Cloud project, not on one OAuth client, so in a project the
+Gmail, Calendar and Drive plugins share it would sign all of them out (#28).
+Casa holds the only copy of the sign-in, and the full erase deletes it; its
+report says how to withdraw the access at Google by hand.
 
 Two kinds, one walk over the data directory:
 
-* ``erase_everything`` (``casa.eraseTool``) revokes every stored grant at
-  Google, then deletes everything in ``CLAUDE_PLUGIN_DATA``. A grant whose
-  revocation is not confirmed keeps its token file, so a second run can still
-  revoke it — deleting it would leave the grant live at Google with no way to
-  reach it from Casa. A credential file that cannot be read whole (a read
-  error, a write cut short) is kept the same way and never offered to Google:
-  a fragment's ``invalid_token`` would prove nothing about the real grant.
+* ``erase_everything`` (``casa.eraseTool``) first raises the sign-in epoch, so
+  no sign-in link minted before it connects afterwards, then deletes
+  everything in ``CLAUDE_PLUGIN_DATA``, the stored sign-in included, whether
+  or not it can be read.
 * ``erase_data`` (``casa.eraseDataOnlyTool``) deletes everything EXCEPT the
   sign-in files (the token store), so a reinstall carries on without
   authorizing again.
 
 Both kinds leave the three lock files (the collect lock, the sent log's and
 the sends lock): they are empty, and other server processes may be holding
-or waiting on them.
+or waiting on them. Both leave the epoch: back at 0 it would let every link
+from before an erase connect again.
 
 Neither runs while an email is being sent, in any server process: every
 send holds the sends lock (shared) from before its duplicate check, its
@@ -37,65 +41,39 @@ file a future version adds is erased by default.
 """
 from __future__ import annotations
 
-import json
 import shutil
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 import sent_log
 from auth_flow import LOCK_NAME, collect_lock
-from token_store import ACTIVE_NAME, NOTICE_NAME, STAGED_NAME
+from token_store import ACTIVE_NAME, EPOCH_NAME, NOTICE_NAME, STAGED_NAME
 
-REVOKE_URI = "https://oauth2.googleapis.com/revoke"
 PERMISSIONS_PAGE = "https://myaccount.google.com/permissions"
 
 # What a data-only erase keeps: exactly what a reinstall needs to carry on
 # signed in, plus the notices that report a sign-in's outcome.
 SIGN_IN_FILES = frozenset({ACTIVE_NAME, STAGED_NAME, NOTICE_NAME})
 
-# What no erase deletes: the collect lock, the sent log's lock and the sends lock.
-LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME})
+# What no erase deletes: the collect lock, the sent log's lock, the sends lock
+# and the sign-in epoch.
+LOCK_FILES = frozenset({LOCK_NAME, sent_log.LOCK_NAME, sent_log.SENDS_LOCK_NAME, EPOCH_NAME})
 
 # The sent log, as the server names it. Its lock is found from its place in
 # the data directory, so the erase needs the path and no log object.
 _SENT_LOG_NAME = "sent_log.json"
 
+# Said by every full erase.
+_AT_GOOGLE = (
+    "Gmail's access at Google was not withdrawn: Casa held the only copy of the "
+    "sign-in, and the erase deletes it. To withdraw it as well, remove the app at "
+    f"{PERMISSIONS_PAGE}, which signs out every Casa plugin that shares its "
+    "Google Cloud project, or delete Gmail's OAuth client in the Google Cloud "
+    "console, which ends Gmail's access only and can be restored within 30 days.")
+
 _HANDOFF_NOTE = (
     "Attachments already handed to Casa's handoff folder are Casa's and expire "
     "there within 7 days. Your mail at Google is not touched, and Home "
     "Assistant backups taken earlier still hold this data.")
-
-
-def revoke_token(token: str, timeout: float = 15.0) -> tuple[str, str]:
-    """Ask Google to revoke `token`: ``(outcome, detail)``.
-
-    ``revoked`` on 200. ``already_invalid`` on 400 ``invalid_token`` — Google's
-    answer for a token that is revoked or expired, so no grant is live either
-    way. Everything else, transport failures included, is ``failed``: the grant
-    may still be live, and only a confirmed answer may say otherwise.
-    """
-    body = urllib.parse.urlencode({"token": token}).encode()
-    req = urllib.request.Request(REVOKE_URI, data=body, method="POST")
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.status
-    except urllib.error.HTTPError as exc:
-        try:
-            parsed = json.loads(exc.read().decode())
-        except Exception:
-            parsed = None
-        code = parsed.get("error") if isinstance(parsed, dict) else None
-        if exc.code == 400 and code == "invalid_token":
-            return "already_invalid", ""
-        return "failed", f"Google answered {exc.code} {code or ''}".strip()
-    except (urllib.error.URLError, OSError) as exc:
-        return "failed", f"could not reach Google ({exc})"
-    if status == 200:
-        return "revoked", ""
-    return "failed", f"Google answered {status}"
 
 
 def _remove(path: Path) -> None:
@@ -109,15 +87,14 @@ def _result(complete: bool, report: str) -> dict:
     return {"erasure": "complete" if complete else "incomplete", "report": report}
 
 
-def erase(store, *, keep_sign_in: bool, revoke=revoke_token,
-          before_delete=None) -> dict:
+def erase(store, *, keep_sign_in: bool, before_delete=None) -> dict:
     """Run one eraser over `store`'s directory; the result Casa reads.
 
     Holds the collect lock throughout, so no collect pass or startup recovery
-    can stage or promote a credential between the revocation and the delete.
-    A held lock is an incomplete erasure, never a wait.
+    can stage or promote a credential while the walk deletes. A held lock is
+    an incomplete erasure, never a wait.
 
-    Once Google has answered, it also holds the sent log's lock, from
+    For the walk it also holds the sent log's lock, from
     `before_delete` to the final look at what is left: no other server
     process, and no cleanup in this one, is then part-way through rewriting
     the log while the walk deletes. That lock is taken by the log's place in
@@ -134,10 +111,10 @@ def erase(store, *, keep_sign_in: bool, revoke=revoke_token,
             return _result(False, (
                 "Nothing was erased: an email is being sent right now. Run the "
                 "erase again in a moment."))
-        return _erase(store, data_dir, keep_sign_in, revoke, before_delete)
+        return _erase(store, data_dir, keep_sign_in, before_delete)
 
 
-def _erase(store, data_dir: Path, keep_sign_in: bool, revoke, before_delete) -> dict:
+def _erase(store, data_dir: Path, keep_sign_in: bool, before_delete) -> dict:
     with collect_lock(data_dir) as held:
         if not held:
             return _result(False, (
@@ -145,26 +122,13 @@ def _erase(store, data_dir: Path, keep_sign_in: bool, revoke, before_delete) -> 
                 "now. Run the erase again in a moment."))
         keep = set(SIGN_IN_FILES) if keep_sign_in else set()
         lines = []
-        failed = []
-        unreadable = []
         if not keep_sign_in:
-            tokens = {}
-            for name, token in store.credential_files().items():
-                if token is None:
-                    # Unreadable or cut short: whatever grant it holds cannot
-                    # be revoked from here, so it is neither deleted nor
-                    # counted as nothing.
-                    keep.add(name)
-                    unreadable.append(name)
-                else:
-                    tokens.setdefault(token, []).append(name)
-            for token, names in tokens.items():
-                outcome, detail = revoke(token)
-                if outcome == "failed":
-                    keep.update(names)
-                    failed.append(detail)
-            if tokens and not failed:
-                lines.append("Revoked Gmail's access at Google.")
+            try:
+                store.bump_epoch()          # first: from here no older link connects
+            except (OSError, ValueError) as exc:
+                return _result(False, (
+                    f"Nothing was deleted: the erase could not record itself ({exc}). "
+                    "Run the erase again."))
         with sent_log.log_lock(str(data_dir / _SENT_LOG_NAME)):
             if before_delete is not None:
                 before_delete()
@@ -189,19 +153,9 @@ def _erase(store, data_dir: Path, keep_sign_in: bool, revoke, before_delete) -> 
         lines.append("There was no stored Gmail data to delete.")
     if keep_sign_in:
         lines.append("The Gmail sign-in is kept, so a reinstall stays connected.")
-    if failed:
-        lines.append(
-            "Gmail's access could NOT be confirmed revoked ("
-            + "; ".join(failed) + "), so its sign-in is kept to try again. "
-            f"You can also remove access yourself at {PERMISSIONS_PAGE}.")
-    if unreadable:
-        lines.append(
-            "Could not read " + ", ".join(sorted(unreadable)) + " as a Gmail "
-            "sign-in, so any access it holds cannot be revoked from here; it is "
-            f"kept. Remove Gmail's access at {PERMISSIONS_PAGE}, then uninstall "
-            "again choosing Keep data.")
+    else:
+        lines.append(_AT_GOOGLE)
     if errors or left:
         lines.append("Could not delete: " + ", ".join(errors or left) + ".")
     lines.append(_HANDOFF_NOTE)
-    return _result(not failed and not unreadable and not errors and not left,
-                   " ".join(lines))
+    return _result(not errors and not left, " ".join(lines))

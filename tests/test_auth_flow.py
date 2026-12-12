@@ -90,9 +90,12 @@ def test_start_mints_non_bearer_meta():
     cb, auth = MagicMock(), MagicMock()
     cb.resolve.return_value = fake_route()
     auth.build_auth_url.return_value = "https://accounts.google.com/o"
+    auth.store.epoch.return_value = 3
+    auth.subject_email = "Operator@Example.com"
 
     start(auth, cb)
-    assert cb.mint.call_args[0][1] == {"kind": "gmail-oauth", "v": 1}
+    assert cb.mint.call_args[0][1] == {"kind": "gmail-oauth", "v": 1, "epoch": 3,
+                                       "address": "operator@example.com"}
 
 
 def test_start_uses_the_redirect_uri_from_casa_verbatim():
@@ -937,6 +940,14 @@ def test_an_empty_pass_says_plainly_that_nothing_was_waiting(tmp_path):
     assert out["promoted"] is False
     assert out["messages"], "an empty pass must not be silent"
     assert any("does NOT confirm" in m for m in out["messages"])
+    # A link from before an erase cannot connect: it is used only if Gmail
+    # was not erased since it was created, as setup_gmail says.
+    text = " ".join(out["messages"])
+    assert "only if Gmail has not been erased since it was created" in text
+    assert "otherwise run setup_gmail" in text
+    # An empty pass can follow a collect that succeeded elsewhere: predict nothing.
+    assert "If the link is gone, run setup_gmail to check whether another link is needed." in text
+    assert "already_pending" not in text and "fresh one" not in text
 
 
 def test_contended_lock_is_a_noop(tmp_path):

@@ -97,6 +97,8 @@ def test_every_quoted_diagnostic_matches_its_source():
          "Authorization was not granted ({error}). Nothing has changed."),
         ("server/auth_flow.py", "That authorization was granted by "),
         ("server/auth_flow.py", "No authorization result was waiting"),
+        ("server/auth_flow.py",
+         "A sign-in result that may date from before Gmail was erased was "),
     ]
     readme = _read(README)
     for source, fragment in pairs:
@@ -882,3 +884,47 @@ def test_the_skill_request_id_is_made_once_per_email_and_kept_for_retries():
     assert "A different email gets a new ID" in text
     for recipe in ("hashlib", "body[:50]", "timestamp_minute"):
         assert recipe not in text
+
+
+def test_readme_binds_a_link_to_its_address_only_with_both_ends_on_0_18_1():
+    text = " ".join(_read(README).split())
+    assert "Once every session runs 0.18.1 or later, a link created by 0.18.1" in text
+    assert "collected by a session still running 0.18.0" in text
+
+
+def test_readme_says_a_refused_permission_is_not_a_working_connection():
+    text = " ".join(_read(README).split())
+    row = text.split("`permissions_update_needed` (")[1].split("), or `unavailable`")[0]
+    assert "Google refused the refresh" in row and "re-consent is needed to renew access" in row
+    assert "only the permissions known to be missing" in row
+    assert "cannot be used" not in row
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert "Google refused the refresh" in skill and "cannot be used" not in skill
+
+
+def test_skill_says_a_pending_link_may_not_have_reached_the_user():
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    item = skill.split("`status` of `already_pending`")[1].split("`status` of")[0]
+    assert "handed to casa" not in item
+    assert "outstanding" in item and "erased" in item
+
+
+def test_skill_covers_an_empty_missing_permissions_list():
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    item = skill.split("`status` of `permissions_update_needed`")[1].split("`status` of")[0]
+    assert "If `missing_permissions` is empty, Google did not say which permission it refused" in item
+
+
+def test_readme_says_to_restart_every_session_after_changing_the_oauth_client():
+    text = " ".join(_read(README).split())
+    assert ("restart every casa session that uses Gmail before using Gmail: a session "
+            "still running with the old client can neither use nor safely handle the "
+            "new client's sign-in") in text
+
+
+def test_readme_empty_collect_entry_carries_the_erase_condition():
+    text = " ".join(_read(README).split())
+    entry = text.split("**`No authorization result was waiting …`**")[1].split("**`")[0]
+    assert "only if Gmail has not been erased since it was created" in entry
+    assert "If the link is gone, run `setup_gmail` to check whether another link is needed." in entry
+    assert "already_pending" not in entry and "fresh one" not in entry

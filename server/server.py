@@ -21,12 +21,13 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from auth import (GmailAuth, RefreshConfigError, RefreshRetryable,
-                  RefreshScopeError, RefreshTerminal, SCOPES, missing_scopes)
+                  RefreshScopeError, RefreshTerminal, missing_scopes)
 from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
 from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
-from auth_flow import collect_pass as _flow_collect
+from auth_flow import collect_lock
+from auth_flow import collect_pass as _flow_collect, for_another_address
 from auth_flow import start as _flow_start
 from auth_flow import recover as _flow_recover
 from casa_callback import CallbackUnavailable, CasaCallback
@@ -173,7 +174,16 @@ def _startup():
 def _recover() -> str | None:
     """Bring the stored credential into service if this process has not yet.
 
-    None when the process is already in service; otherwise the outcome of
+    A process in service first checks that its credential was read in the
+    current sign-in epoch, and that it is still the stored one: a re-consent
+    collected in another session is adopted here, before the call sends the
+    grant it replaced. A full erase in any session raises the epoch, and
+    nothing at Google ends the erased sign-in, so this process then leaves
+    service and recovers like a fresh one: onto a sign-in made after the
+    erase, or none. A sign-in file that cannot be read just now changes
+    nothing here.
+
+    None when the process is in service; otherwise the outcome of
     auth_flow.recover, which holds collect.lock across active-token loading
     AND staged recovery — both can mutate the store, so they are one unit. Do
     NOT call _auth.validate_and_init() separately. The runtime rebuild needs
@@ -183,6 +193,24 @@ def _recover() -> str | None:
     a busy lock, a Google 5xx or a stage that could not be verified yet heals
     at a later call instead of lasting for the life of the process.
     """
+    global _client, _authenticated
+    if _authenticated and not _auth.in_current_epoch():
+        _auth.deactivate()
+        _client = None
+        _authenticated = False
+    if _authenticated and _replaced_elsewhere():
+        # Another session stored a new grant (a re-consent), so the one in
+        # service is likely rejected by now. Adopt the stored one through the
+        # usual load (account check, refresh, epoch read under the lock); if
+        # it cannot be brought into service now, the one in service stays and
+        # a later call tries again.
+        try:
+            with collect_lock(_auth.store.dir) as held:
+                if held:
+                    _auth.load_active(reap=False)    # never deletes: see load_active
+        except Exception as exc:
+            print(f"Gmail plugin: could not adopt the stored sign-in ({exc}).",
+                  file=sys.stderr)
     if _authenticated:
         return None
     try:
@@ -199,6 +227,16 @@ def _recover() -> str | None:
     return outcome
 
 
+def _replaced_elsewhere() -> bool:
+    """True when the stored sign-in is another grant than the one in service."""
+    try:
+        stored = _auth.store.load_active()
+    except Exception:
+        return False
+    return (stored is not None
+            and stored.refresh_token != _auth.active_refresh_token)
+
+
 _BUSY_TEXT = ("another Gmail process is finishing its sign-in work right now")
 _WAITING_TEXT = ("a completed Gmail authorization is waiting to be confirmed, "
                  "and Google could not confirm it just now")
@@ -213,10 +251,11 @@ def _sign_in_waiting() -> bool:
     is settled (recovery, or gmail_auth_collect, verifies it and promotes or
     discards it) nothing shows that another sign-in is needed, so nothing may
     mint one or ask for one. Post-promote residue (the stage is the active
-    flow) is already settled and does not count.
+    flow) is already settled and does not count, and so does a stage made for
+    another address: the process configured for that address settles it.
     """
     staged = _auth.store.load_staged()
-    if staged is None or not staged.flow:
+    if staged is None or not staged.flow or for_another_address(_auth, staged.bound):
         return False
     active = _auth.store.load_active()
     return active is None or active.flow != staged.flow
@@ -313,41 +352,49 @@ def _stored_credential():
     return active
 
 
-def _bring_into_service(cred) -> str | None:
-    """Make a proven-live credential usable by the Gmail tools. None on success,
-    else the failure detail.
+# _settle's answer when the stored sign-in is no longer the one the probe
+# checked: erased or replaced in another session meanwhile.
+_SIGN_IN_CHANGED = "changed"
 
-    Reached only when the probe has just shown that `cred` refreshes and
-    authorizes the configured account. If the runtime is already up on this
-    same credential there is nothing to do — re-activating would swap the live
-    GmailClient for one whose access token has to be fetched again, for no
-    gain. If it is up on another (an older generation, which another process
-    has since replaced), `cred` is the one the probe just verified, so it goes
-    into service: "connected" must be true of the credential the tools use.
 
-    Why repair rather than merely report: on the restart path the credential is
-    good and `_authenticated` is false, so "already connected" would be true of
-    the store and false of the tools — every Gmail call still raises "Gmail is
-    not authenticated" until the process is restarted. Reporting a connection
-    the operator cannot use is the same class of lie as vouching for a revoked
-    one. `activate()` exists for
-    exactly this, its `on_activate` hook rebuilds the runtime, and both are
-    idempotent (see `_rebuild_runtime`). It writes no credential and removes
-    none: activation is a runtime operation, and the store is untouched — which
-    is also why it needs no collect lock, since that lock exists to serialize
-    the single staged SLOT (auth_flow.collect_lock) and nothing here goes near
-    it.
+def _settle(cred, live: bool) -> str | None:
+    """setup_gmail's one decision point, reached after the probe of `cred`
+    whatever it answered. None means: `cred` is still the stored sign-in, so
+    the probe's verdict stands and setup acts on it. Otherwise the answer is
+    `_BUSY_TEXT` (another session held the collect lock for RECOVERY_WAIT_S:
+    contention, answered with retry_later), `_SIGN_IN_CHANGED` (erased or
+    replaced in another session during the probe: the verdict is about a
+    sign-in that is gone, so no link, no "in place", no "connected"), or the
+    detail of an error.
 
-    Activation is allowed to fail (the hook may raise), and then the answer is
-    NOT "connected". It is not a Google problem either, so it is not
-    `retry_later`: it is the same shape as a closed callback route — automatic
-    setup did not complete, nothing was authorized, and it is worth retrying
-    once the local cause is fixed. That is `unavailable`.
+    The probe itself runs without the lock (it is a network call); the
+    comparison runs under it, so it sees every erase and promotion that
+    finished before it. A race after the lock is released costs at most a
+    stale message or one superfluous link, and a rerun of setup corrects it.
+
+    When the probe showed `cred` live (`live`), it is also brought into
+    service here, under the same lock, so it is bound to the sign-in epoch it
+    was read in (see GmailAuth.activate) — otherwise "already connected" would
+    be true of the store and false of every Gmail tool on the restart path. A
+    process already in service on this generation is left alone: re-activating
+    would only swap the live GmailClient for one that has to fetch its access
+    token again. "This generation" means the same refresh token too: a
+    generation is a mint time, and two grants can share one. `activate()` writes and removes nothing in the store, and may
+    fail (its hook may raise): then the detail is returned, and setup says the
+    tools may still fail rather than "connected".
     """
-    if _authenticated and _auth.active_generation == cred.generation:
-        return None
     try:
-        _auth.activate(cred)
+        with collect_lock(_auth.store.dir, RECOVERY_WAIT_S) as held:
+            if not held:
+                return _BUSY_TEXT
+            current = _auth.store.load_active()
+            if current is None or current.refresh_token != cred.refresh_token:
+                return _SIGN_IN_CHANGED
+            in_service = (_authenticated
+                          and _auth.active_generation == current.generation
+                          and _auth.active_refresh_token == current.refresh_token)
+            if live and not in_service:
+                _auth.activate(current)
     except Exception as exc:
         return str(exc)
     return None
@@ -519,47 +566,73 @@ def setup_gmail() -> str:
     # asks for (a grant from before gmail.compose was requested): the REST
     # tools keep working on it, and one re-consent link is issued below.
     missing_permissions = None
+    # Set when Google refused the refresh (invalid_scope): the same one
+    # re-consent link, but nothing may say the grant keeps working. A warm
+    # session can still read until its access token expires, so nothing may
+    # say Gmail cannot be used either.
+    refused_scope = None
     failure = None
     stored = _stored_credential()
     if stored is not None:
         failure = _stored_credential_failure(stored)
-        if failure is None:
-            # Live and for the right inbox. If startup left it inactive, put it
-            # into service before saying so — otherwise "already connected"
-            # would be true of the store and false of every Gmail tool.
-            blocked = _bring_into_service(stored)
-            if blocked is not None:
-                return _no_link(**{
-                    "status": "unavailable",
-                    "account": stored.account,
-                    "instructions": (
-                        f"Gmail's stored authorization for {stored.account} is "
-                        f"valid, but I could not bring it into service "
-                        f"({blocked}), so the Gmail tools will still fail. "
-                        "Nothing needs re-authorizing and no authorization "
-                        "link has been created. Run setup_gmail again, or "
-                        "restart the plugin, once that is resolved."
-                    ),
-                })
-            missing = missing_scopes(stored.scopes)
-            if not missing:
-                return _no_link(**{
-                    "status": "already_connected",
-                    "account": stored.account,
-                    "instructions": (
-                        f"Gmail is already connected as {stored.account} — "
-                        "nothing to do. This is not a new authorization; do not "
-                        "report it as one. An update, reload or restart does not "
-                        "change this authorization: the credential is kept in the "
-                        "plugin's data directory, not in the plugin artifact. If "
-                        "something reported that the integration would not be "
-                        "live until setup ran, this result is the answer to it."
-                    ),
-                })
-            # Live, but granted before the plugin asked for every permission
-            # it now needs. The REST tools keep working on it; fall through
-            # and issue one re-consent link. The credential is not touched.
-            missing_permissions = _permission_names(missing)
+        # Whatever the probe said, it said it about `stored`: act on it only
+        # if that is still the sign-in in the store (see _settle).
+        blocked = _settle(stored, live=failure is None)
+        if blocked == _BUSY_TEXT:
+            # Contention, not a failure: whatever is in service stays so.
+            return _no_link(**{
+                "status": "retry_later",
+                "account": stored.account,
+                "instructions": (
+                    "No authorization link was created: sign-in work is in "
+                    "progress in another Gmail session right now. Nothing new "
+                    "is needed. Run setup_gmail again shortly."
+                ),
+            })
+        if blocked == _SIGN_IN_CHANGED:
+            return _no_link(**{
+                "status": "unavailable",
+                "account": stored.account,
+                "instructions": (
+                    f"Gmail's stored sign-in for {stored.account} changed while "
+                    "I was checking it (it was erased or replaced in another "
+                    "session), so nothing was brought into service and no "
+                    "authorization link has been created. Run setup_gmail "
+                    "again: it checks the sign-in that is there now."
+                ),
+            })
+        if blocked is not None:
+            return _no_link(**{
+                "status": "unavailable",
+                "account": stored.account,
+                "instructions": (
+                    f"I could not finish checking Gmail's stored authorization "
+                    f"for {stored.account} or bring it into service ({blocked}), "
+                    "so the Gmail tools may still fail. "
+                    "No authorization link has been created. Run setup_gmail "
+                    "again, or restart the plugin, once that is resolved."
+                ),
+            })
+    if stored is not None and failure is None:
+        missing = missing_scopes(stored.scopes)
+        if not missing:
+            return _no_link(**{
+                "status": "already_connected",
+                "account": stored.account,
+                "instructions": (
+                    f"Gmail is already connected as {stored.account} — "
+                    "nothing to do. This is not a new authorization; do not "
+                    "report it as one. An update, reload or restart does not "
+                    "change this authorization: the credential is kept in the "
+                    "plugin's data directory, not in the plugin artifact. If "
+                    "something reported that the integration would not be "
+                    "live until setup ran, this result is the answer to it."
+                ),
+            })
+        # Live, but granted before the plugin asked for every permission
+        # it now needs. The REST tools keep working on it; fall through
+        # and issue one re-consent link. The credential is not touched.
+        missing_permissions = _permission_names(missing)
     if failure is not None:
         kind, detail = failure
         if kind == "retryable":
@@ -602,11 +675,11 @@ def setup_gmail() -> str:
                 ),
             })
         if kind == "scope":
-            # Google refused a scope this grant does not carry: a re-consent
-            # fixes that. What it lacks is read from the recorded grant (all
-            # of them if it records every one: Google did not say which).
-            missing_permissions = _permission_names(
-                missing_scopes(stored.scopes) or SCOPES)
+            # Google refused a scope the refresh asked for: a re-consent
+            # fixes that. Only scopes the recorded grant lacks are named as
+            # missing; Google does not say which one it refused.
+            missing_permissions = _permission_names(missing_scopes(stored.scopes))
+            refused_scope = detail
         else:
             # Terminal (revoked / invalid_grant): the connection is genuinely
             # broken, so fall through and mint a recovery link. The credential
@@ -620,13 +693,14 @@ def setup_gmail() -> str:
                 "redirect_uri": _cb.resolve().redirect_uri,
                 "instructions": (
                     "An authorization link for Gmail was already created and "
-                    "handed to Casa, and it is still outstanding — no new link "
-                    "has been created, because a second one would leave two "
-                    "live authorizations. If the user has that link, they "
-                    "should use it. If they never received it or no longer "
-                    "have it, run setup_gmail again once it expires (30 "
-                    "minutes after it was created) and a fresh one will be "
-                    "made. If Google reports redirect_uri_mismatch, register "
+                    "is still outstanding. No new link has been created. "
+                    "If the user has that link and "
+                    "Gmail has not been erased since it was created, they "
+                    "should use it: a link created before Gmail was erased "
+                    "cannot connect. Otherwise run setup_gmail again once that "
+                    "link has been collected or has expired (30 minutes after "
+                    "it was created), and a fresh one will be made. If Google "
+                    "reports redirect_uri_mismatch, register "
                     "the redirect_uri above with the OAuth client."
                 ),
             })
@@ -659,6 +733,11 @@ def setup_gmail() -> str:
                     f" The stored Gmail connection is no longer valid "
                     f"({dead_credential}), so it does need authorizing again."
                     if dead_credential is not None else "") + (
+                    f" Google refused the refresh ({refused_scope}); "
+                    "re-consent is needed to renew access"
+                    + (f", and the new link asks for {', '.join(missing_permissions)}."
+                       if missing_permissions else ".")
+                    if refused_scope is not None else
                     " Gmail still works on the current authorization; the new "
                     "one adds permissions it lacks ("
                     f"{', '.join(missing_permissions)})."
@@ -668,12 +747,17 @@ def setup_gmail() -> str:
     if missing_permissions is not None:
         result["status"] = "permissions_update_needed"
         result["missing_permissions"] = missing_permissions
+        named = f" ({', '.join(missing_permissions)})" if missing_permissions else ""
         result["instructions"] = (
-            "Gmail is connected and keeps working, but it needs a permission "
-            f"this authorization does not include "
-            f"({', '.join(missing_permissions)}). The link handed to Casa asks "
-            "for it once; the user should open it and leave every permission "
-            f"ticked. {result['instructions']}"
+            (f"Google refused the refresh ({refused_scope}); re-consent is "
+             f"needed to renew access{named}. The link handed to Casa asks "
+             "for it once"
+             if refused_scope is not None else
+             "Gmail is connected and keeps working, but it needs a permission "
+             f"this authorization does not include{named}. The link handed to "
+             "Casa asks for it once")
+            + "; the user should open it and leave every permission ticked. "
+            f"{result['instructions']}"
         )
     if dead_credential is not None:
         result["status"] = "reauthorization_needed"
@@ -1596,7 +1680,7 @@ def _erase(keep_sign_in: bool) -> str:
     result = erasure.erase(_auth.store, keep_sign_in=keep_sign_in,
                            before_delete=_log.forget if _log is not None else None)
     if not keep_sign_in and _auth.store.load_active() is None:
-        _auth._credentials = None
+        _auth.deactivate()
         _client = None
         _authenticated = False
     return _ok(result)
@@ -1604,7 +1688,7 @@ def _erase(keep_sign_in: bool) -> str:
 
 @_tool
 def erase_gmail() -> str:
-    """Erase everything this plugin holds: revokes Gmail's access at Google and deletes the stored sign-in, the sent log and saved attachments. Run by Casa at uninstall; takes no arguments."""
+    """Erase everything this plugin holds: deletes the stored sign-in, the sent log and saved attachments. It does not withdraw Gmail's access at Google. Run by Casa at uninstall; takes no arguments."""
     return _erase(keep_sign_in=False)
 
 

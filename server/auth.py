@@ -154,6 +154,11 @@ class GmailAuth:
         self._credentials = None
         self._active_scopes: tuple[str, ...] = ()
         self._active_generation: float | None = None
+        self._active_refresh_token: str | None = None
+        # The sign-in epoch the credential in service was read in (see
+        # activate). 0 before any activation: the epoch of a store no erase
+        # has touched.
+        self._active_epoch: int = 0
         self._user_email = None
         self._client_id = None
         self._client_secret = None
@@ -205,7 +210,14 @@ class GmailAuth:
             file=sys.stderr,
         )
 
-    def load_active(self) -> bool:
+    def load_active(self, reap: bool = True) -> bool:
+        """Bring the stored credential into service; True when it is.
+
+        `reap=False` never removes it, also when its refresh is refused: the
+        server's per-call adoption runs in sessions that may hold another
+        OAuth client (a rotated one), and a refusal to that client says
+        nothing about the grant for the client that obtained it.
+        """
         cred = self.store.load_active()
         if cred is None:
             return False
@@ -235,6 +247,10 @@ class GmailAuth:
             else:
                 refreshed = self._refresh(cred.refresh_token, cred.scopes)
         except RefreshTerminal as exc:
+            if not reap:
+                print(f"Gmail plugin: the stored sign-in was refused to this "
+                      f"session ({exc}); it is kept.", file=sys.stderr)
+                return False
             print(f"Gmail plugin: stored token is dead — re-auth needed ({exc}).",
                   file=sys.stderr)
             self.store.remove_active()
@@ -343,23 +359,34 @@ class GmailAuth:
             return
         if cred.account and cred.account.lower() != (self._user_email or "").lower():
             return
-        self.activate(cred)
+        # Read without the collect lock, so the epoch read now may be newer
+        # than `cred`. Keeping the one in service errs safe: if it is stale,
+        # the next call recovers afresh.
+        self.activate(cred, epoch=self._active_epoch)
 
-    def activate(self, cred: Credential, credentials=None) -> None:
+    def activate(self, cred: Credential, credentials=None, epoch: int | None = None) -> None:
         """Idempotent: make `cred` the live credential, then run `on_activate`.
 
         `credentials` lets a caller that has just refreshed hand the live object
         through instead of discarding its access token. Callers that hold only a
         stored Credential omit it; google-auth then refreshes on first use.
 
+        The credential is bound to `epoch`, the sign-in epoch it was read in;
+        `in_current_epoch` compares it on every call. Omitted, it is read here,
+        which is right only for a caller that read `cred` under the collect
+        lock and still holds it: a full erase raises the epoch and deletes the
+        sign-in under that lock, so the two reads cannot straddle an erase.
+
         The hook runs here, and is allowed to raise: everything derived from the
         credential must be in service before a caller treats the activation as
         successful and acks the flow that produced it.
         """
+        self._active_epoch = self.store.epoch() if epoch is None else epoch
         self._credentials = credentials or self.credentials_for(
             cred.refresh_token, cred.scopes)
         self._active_scopes = cred.scopes
         self._active_generation = cred.generation
+        self._active_refresh_token = cred.refresh_token
         if self.on_activate is not None:
             self.on_activate()
 
@@ -515,6 +542,11 @@ class GmailAuth:
         return self._active_generation
 
     @property
+    def active_refresh_token(self) -> str | None:
+        """The refresh token of the credential in service; None before activation."""
+        return self._active_refresh_token
+
+    @property
     def active_scopes(self) -> tuple[str, ...]:
         """The scopes recorded on the active credential; () before activation
         and for a legacy record."""
@@ -527,3 +559,19 @@ class GmailAuth:
     @property
     def is_authenticated(self) -> bool:
         return self._credentials is not None
+
+    def in_current_epoch(self) -> bool:
+        """Whether the credential in service was read in the current sign-in
+        epoch. False after a full erase in any process, also once a fresh
+        sign-in has filled the slot again, and when the epoch cannot be read."""
+        try:
+            return self._active_epoch == self.store.epoch()
+        except (OSError, ValueError):
+            return False
+
+    def deactivate(self) -> None:
+        """Leave service. Changes nothing on disk."""
+        self._credentials = None
+        self._active_scopes = ()
+        self._active_generation = None
+        self._active_refresh_token = None

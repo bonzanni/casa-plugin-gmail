@@ -3,6 +3,7 @@ import os
 import json
 import re
 import time
+import tempfile
 import typing
 from pathlib import Path
 
@@ -328,7 +329,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.18.0"
+    assert manifest["version"] == "0.18.1"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -525,7 +526,9 @@ def test_the_link_text_never_claims_the_link_arrived(monkeypatch, scenario):
             "redirect_uri": "https://casa.example.com/callback/plg-gmail--oauth",
             "instructions": _REAL_START_INSTRUCTIONS()})
     text = json.loads(server.setup_gmail())["instructions"].lower()
-    assert "handed to casa" in text
+    # A pending link may never have reached Casa (the hand-off can fail after
+    # minting), so only a link handed over in this call says so.
+    assert ("handed to casa" in text) == (scenario != "already_pending"), scenario
     for claim in ("was sent", "been sent", "sent to", "was delivered",
                   "been delivered", "in your chat", "posted", "below",
                   "earlier message", "here is"):
@@ -753,7 +756,7 @@ def test_setup_gmail_reports_an_outstanding_attempt_instead_of_minting(monkeypat
 
     assert result["status"] == "already_pending"
     assert result["auth_url"] is None
-    assert "handed to Casa" in result["instructions"]
+    assert "still outstanding" in result["instructions"]
     assert "sent" not in result["instructions"]
 
 
@@ -818,8 +821,10 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -846,12 +851,20 @@ def test_setup_gmail_is_idempotent_when_already_connected(monkeypatch):
 
 # ── Fix 3: "already connected" must mean the credential still works ────────
 
+# A real directory for the collect lock of a mocked GmailAuth's store; removed
+# when the test run ends.
+_MOCK_STORE_TMP = tempfile.TemporaryDirectory(prefix="gmail-mock-store-")
+_MOCK_STORE_DIR = Path(_MOCK_STORE_TMP.name)
+
+
 def _connected_auth(monkeypatch, probe_error=None):
     import server
     from token_store import Credential
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
@@ -900,8 +913,10 @@ def test_setup_with_live_legacy_grant_issues_link(monkeypatch):
     legacy = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
                         account="user@example.com")
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = legacy
     monkeypatch.setattr(server, "_auth", mock_auth)
     monkeypatch.setattr(server, "_authenticated", True)
@@ -931,8 +946,10 @@ def test_setup_with_live_partial_grant_names_only_what_is_missing(monkeypatch):
 
     partial = tuple(s for s in FULL_GRANT if not s.endswith("gmail.compose"))
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=partial)
@@ -972,8 +989,10 @@ def test_setup_with_legacy_grant_does_not_mint_twice(monkeypatch):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1009,9 +1028,35 @@ def test_refresh_invalid_scope_issues_link(monkeypatch):
     assert result["status"] == "permissions_update_needed"
     assert len(calls) == 1
     _assert_handed_over(result)
-    assert result["missing_permissions"]
     assert "redirect_uri" in result
     mock_auth.store.remove_active.assert_not_called()
+    # The refresh failed: nothing says Gmail works, and the refusal is named.
+    assert "keeps working" not in result["instructions"]
+    assert "Google refused the refresh" in result["instructions"]
+    assert "re-consent is needed to renew access" in result["instructions"]
+    assert "cannot be used" not in result["instructions"]   # a warm session still reads
+    # The grant records every scope, and Google did not say which it
+    # refused: nothing is named as missing.
+    assert result["missing_permissions"] == []
+    assert "()" not in result["instructions"]
+
+
+def test_refused_scope_link_not_handed_over_does_not_say_gmail_works(monkeypatch, broker):
+    import server
+    from auth import RefreshScopeError
+    _connected_auth(monkeypatch, RefreshScopeError("invalid_scope: Bad Request"))
+    _spool(monkeypatch)
+    monkeypatch.setattr(server, "_flow_start", _minting_start([]))
+    broker.refuse = "deposit_refused"
+
+    result = json.loads(server.setup_gmail())
+
+    assert result["status"] == "link_not_handed_over"
+    assert "still works" not in result["instructions"]
+    assert "Google refused the refresh" in result["instructions"]
+    assert "re-consent is needed to renew access" in result["instructions"]
+    assert "cannot be used" not in result["instructions"]
+    assert "gmail.compose" not in result["instructions"]       # not known to be missing
 
 
 def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
@@ -1019,8 +1064,10 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com")
@@ -1035,6 +1082,7 @@ def test_permissions_update_link_refused_by_casa_says_so(monkeypatch, broker):
     assert result["status"] == "link_not_handed_over"
     assert result["auth_url"] is None
     assert "gmail.compose" in result["instructions"]
+    assert "still works" in result["instructions"]      # the probe succeeded
 
 
 def test_rest_tools_work_on_old_grant(monkeypatch, tmp_path):
@@ -1219,8 +1267,10 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="someone.else@example.com")
@@ -1252,7 +1302,7 @@ def test_setup_gmail_mints_when_the_active_credential_is_another_account(monkeyp
 # RETAIN the credential and return False (auth.py). The tests below are that
 # state — credential on disk, runtime inactive — one per probe verdict.
 
-def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
+def _restart_auth(monkeypatch, tmp_path, probe_error=None, activate_error=None):
     """A retained credential, an INACTIVE runtime.
 
     Nothing here is exotic — it is exactly what a restart leaves behind after
@@ -1264,9 +1314,12 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     cred = Credential(refresh_token="rt", flow="a" * 64, generation=1.0,
                       account="user@example.com", scopes=FULL_GRANT)
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = cred
+    mock_auth.store.dir = tmp_path          # setup activates under the collect lock there
     if probe_error is not None:
         mock_auth.probe_refresh.side_effect = probe_error
     if activate_error is not None:
@@ -1276,7 +1329,7 @@ def _restart_auth(monkeypatch, probe_error=None, activate_error=None):
     return mock_auth, cred
 
 
-def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
+def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch, tmp_path):
     """THE reproduction. A rotated `GMAIL_CLIENT_SECRET` makes `load_active`
     raise RefreshConfigError, retain the token and return False — so on the next
     restart `_authenticated` is false. The classification was gated on it, so
@@ -1286,7 +1339,7 @@ def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
     from auth import RefreshConfigError
 
     mock_auth, _ = _restart_auth(
-        monkeypatch, probe_error=RefreshConfigError("invalid_client: Unauthorized"))
+        monkeypatch, tmp_path, probe_error=RefreshConfigError("invalid_client: Unauthorized"))
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1304,7 +1357,7 @@ def test_setup_gmail_reports_configuration_error_after_a_restart(monkeypatch):
     mock_auth.store.remove_active.assert_not_called()
 
 
-def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypatch):
+def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypatch, tmp_path):
     """The same on-disk state with the opposite verdict: deciding from the store
     must still mint when the grant really is dead. `load_active` removes such a
     token, but not if the revocation happened after it ran."""
@@ -1312,7 +1365,7 @@ def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypa
     from auth import RefreshTerminal
 
     mock_auth, _ = _restart_auth(
-        monkeypatch,
+        monkeypatch, tmp_path,
         probe_error=RefreshTerminal("invalid_grant: Token has been expired or revoked."))
     _spool(monkeypatch)
     calls = []
@@ -1328,14 +1381,14 @@ def test_setup_gmail_mints_a_recovery_link_after_a_restart_when_revoked(monkeypa
     mock_auth.store.remove_active.assert_not_called()
 
 
-def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkeypatch):
+def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkeypatch, tmp_path):
     """A Google 5xx during startup leaves exactly this state too. Ambiguity must
     not mint: the credential is presumed good and is untouched."""
     import server
     from auth import RefreshRetryable
 
     mock_auth, _ = _restart_auth(
-        monkeypatch, probe_error=RefreshRetryable("temporarily_unavailable"))
+        monkeypatch, tmp_path, probe_error=RefreshRetryable("temporarily_unavailable"))
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1351,7 +1404,7 @@ def test_setup_gmail_does_not_mint_after_a_restart_on_a_transient_failure(monkey
 
 
 def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
-        monkeypatch):
+        monkeypatch, tmp_path):
     """The design question, answered: REPAIR, then report.
 
     The credential probes live and matches — the operator has fixed the
@@ -1362,7 +1415,7 @@ def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
     `on_activate` hook rebuilds the runtime; both are idempotent."""
     import server
 
-    mock_auth, cred = _restart_auth(monkeypatch)          # probe succeeds
+    mock_auth, cred = _restart_auth(monkeypatch, tmp_path)          # probe succeeds
     _spool(monkeypatch)
     calls = []
     monkeypatch.setattr(server, "_flow_start", _minting_start(calls))
@@ -1378,7 +1431,7 @@ def test_setup_gmail_puts_a_live_credential_back_into_service_after_a_restart(
     mock_auth.activate.assert_called_once_with(cred)
 
 
-def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch):
+def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch, tmp_path):
     """`activate()` runs the runtime rebuild and is allowed to raise. Then the
     honest answer is not "connected" — and not `retry_later` either, since
     nothing about Google is at fault. It is the same shape as a closed callback
@@ -1386,7 +1439,7 @@ def test_setup_gmail_does_not_claim_connected_when_activation_fails(monkeypatch)
     the local cause is fixed."""
     import server
 
-    mock_auth, _ = _restart_auth(monkeypatch,
+    mock_auth, _ = _restart_auth(monkeypatch, tmp_path,
                                  activate_error=OSError("no space left on device"))
     _spool(monkeypatch)
     calls = []
@@ -1439,8 +1492,10 @@ def test_already_connected_says_an_update_does_not_change_the_authorization(monk
     from token_store import Credential
 
     mock_auth = MagicMock()
+    mock_auth.store.dir = _MOCK_STORE_DIR       # setup takes the collect lock there
     mock_auth.subject_email = "user@example.com"
     mock_auth.active_generation = 1.0       # the credential below is the one in service
+    mock_auth.active_refresh_token = "rt"
     mock_auth.store.load_active.return_value = Credential(
         refresh_token="rt", flow="a" * 64, generation=1.0,
         account="user@example.com", scopes=FULL_GRANT)
