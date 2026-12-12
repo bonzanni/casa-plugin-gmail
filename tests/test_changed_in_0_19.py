@@ -93,11 +93,11 @@ def _the_user_signs_in(world, token: str, link: int = -1, account: str = OP) -> 
 
 def test_a_link_another_client_made_is_left_for_its_session(server_world, world):
     """A session on a new OAuth client hands over a link, and the user
-    finishes it. A session still on the old client collects. 0.18.2
-    exchanged the code with the old client, which Google refuses, and
-    settled the link as failed: the user's sign-in was lost. Now the code
-    is not exchanged and the link is not settled, and the collect says
-    whose it is."""
+    finishes it. A session still on the old client collects. 0.18.2 told
+    links apart by their address only, so it exchanged the code itself,
+    with the old client, which is not the client the code was made for. Now
+    the code is not exchanged and the link is not settled, and the collect
+    says whose it is."""
     server_world.other_process(client=NEW_CLIENT)
     world.attempt("rt-theirs")
 
@@ -175,12 +175,12 @@ def test_every_gmail_tool_names_a_sign_in_made_for_another_address(server_world,
 
 @pytest.mark.parametrize("differs", ["address", "client"])
 def test_setup_names_another_sessions_sign_in_before_its_link(server_world, world, differs):
-    """0.18.2's setup said the stored connection "is in place, but I could
-    not confirm it" or "is no longer valid" for a sign-in another session
-    made (it asked Google with its own client), or handed over a plain link
-    as if nothing were stored. Now the answer is `reauthorization_needed`,
-    with the sentence that names the other session's sign-in first, and
-    Google is not asked about it."""
+    """For a sign-in made with another client, 0.18.2's setup asked Google
+    about it with its own client and reported the refusal as a connection
+    that "is no longer valid". For one made for another address it went on
+    to a link as if nothing were stored. Now the answer is
+    `reauthorization_needed` for both, with the sentence that names the
+    other session's sign-in first, and Google is not asked about it."""
     theirs = {"address": Owner(OTHER, world.client), "client": Owner(OP, NEW_CLIENT)}[differs]
     said = {"address": T.other_session_address.format(address=OTHER, configured=OP),
             "client": T.other_session_client}[differs]
@@ -518,10 +518,9 @@ def test_setup_makes_no_link_over_a_sign_in_another_session_completed_meanwhile(
 
 def test_setup_answers_retry_later_while_another_session_holds_the_lock_before_the_link(
         server_world, world, short_wait):
-    """The stored sign-in is dead, so a link is due, and another session
-    holds the sign-in lock for the whole wait (20 seconds). 0.18.2 made the
-    link without the lock; now nothing is made and the answer says to try
-    again."""
+    """The other side of the test above. A link is made under the sign-in
+    lock, so when another session holds that lock for the whole wait (20
+    seconds) no link is made, and the answer says to try again."""
     assert LOCK_WAIT_S == 20.0
     server_world.warm()
     world.google.kill("rt-1")
@@ -535,8 +534,8 @@ def test_setup_answers_retry_later_while_another_session_holds_the_lock_before_t
 # ── The configured address ───────────────────────────────────────────────────
 
 def test_an_address_configured_with_spaces_and_capitals_signs_in(server_world, world):
-    """`GMAIL_USER_EMAIL` is set with a space before it and in capitals.
-    0.18.2 compared it as it was written with the address Google verified,
+    """`GMAIL_USER_EMAIL` is set with spaces around it and in capitals.
+    0.18.2 compared it, spaces and all, with the address Google verified,
     so the sign-in was refused as made by the wrong account. Now the
     configured address is stripped and lower-cased before anything is
     compared, and that is the address stored and reported."""
