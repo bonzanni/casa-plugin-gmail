@@ -186,3 +186,29 @@ def test_two_processes_with_different_request_ids_do_not_wait(tmp_path):
     assert _posts(tmp_path) == ["first send_message", "second send_message"]
     assert outs == [{"message_id": "sent-by-first", "already_sent": False},
                     {"message_id": "sent-by-second", "already_sent": False}]
+
+
+def test_a_request_lock_deleted_by_the_cleanup_is_made_again_and_still_holds(tmp_path):
+    """The daily cleanup deletes the lock file an earlier send left. The
+    next two sends with that request_id make it again and meet on it."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "data" / "sent_log.json")
+    lock_files = tmp_path / "data" / sent_log.SEND_IDS_DIR
+
+    async def an_earlier_send():
+        async with sent_log.sending(path), sent_log.request_lock(path, "r-1"):
+            pass
+
+    anyio.run(an_earlier_send)
+    [name] = os.listdir(lock_files)
+    log = sent_log.SentLog.__new__(sent_log.SentLog)       # no cleanup timer thread
+    log._path, log._data = path, {}
+    log.cleanup()
+    assert os.listdir(lock_files) == []
+    outs, waited = _one_request_id_from_two_processes(tmp_path, SEND | {"request_id": "r-1"})
+    assert os.listdir(lock_files) == [name]
+    assert _posts(tmp_path) == ["first send_message"]
+    assert outs == [{"message_id": "sent-by-first", "already_sent": False},
+                    {"message_id": "sent-by-first", "already_sent": True}]
+    assert waited

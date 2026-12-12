@@ -38,7 +38,8 @@ def _lock_path(path: str) -> str:
 
 
 # Every send holds this file shared, from before it waits its turn for its
-# request_id until its receipt is written; an erase must hold it exclusively,
+# request_id until its receipt is written, and so does a tool while it writes
+# a file under the data folder (`writing`); an erase must hold it exclusively,
 # and only tries (see erasure.py). Never deleted: a new file would be a second,
 # separate lock.
 SENDS_LOCK_NAME = "sends.lock"
@@ -71,10 +72,33 @@ async def sending(path: str):
 
 
 @contextmanager
+def writing(path: str):
+    """Held by a tool while it writes a file under the data folder of the
+    log at `path`, from before its first look at the destination until the
+    file is written: the sends lock, shared, as a send holds it. An erase in
+    any server process then either ran before the write or erases nothing
+    and reports incomplete; it never reports complete with the file on its
+    way back.
+
+    Waits, on the calling thread, while an erase's walk or the daily cleanup
+    holds the lock exclusively. Both are file operations only. The tools run
+    on the event-loop thread (server._tool), so the loop stands still for
+    that wait; an erase in this same process runs on that thread too, and so
+    is never what this waits for."""
+    fd = _sends_lock_fd(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
+
+
+@contextmanager
 def no_send_running(path: str):
     """Yield True holding the sends lock exclusively, so no send over the log
-    at `path` starts, waits or records until this ends; False at once if any
-    send in any process holds it."""
+    at `path` starts, waits or records, and no tool writes a file under its
+    data folder (`writing`), until this ends; False at once if any of them,
+    in any process, holds it."""
     fd = _sends_lock_fd(path)
     try:
         try:

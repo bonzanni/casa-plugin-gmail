@@ -657,7 +657,7 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path
         return json.loads(erased.content[0].text), json.loads((await send).content[0].text)
 
     erased, sent = asyncio.run(scenario())
-    assert erased["erasure"] == "incomplete" and "being sent" in erased["report"]
+    assert erased["erasure"] == "incomplete" and "sending an email or saving an attachment" in erased["report"]
     assert sent == {"message_id": "sent-1", "already_sent": False}
     assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": True}
     assert google.sent == ["send_message"]
@@ -774,6 +774,23 @@ def test_a_send_holds_the_sends_lock_before_it_waits_its_turn(served, google, mo
             seen.append(free)
         return real(request_id)
     monkeypatch.setattr(served, "_one_send_at_a_time", observed)
+    call("send_message", SEND | {"request_id": "r-1"})
+    assert seen == [False]
+
+
+def test_a_request_lock_is_only_taken_under_the_sends_lock(served, google, monkeypatch):
+    """An erase and the daily cleanup delete the request lock files while
+    they hold the sends lock exclusively. That is safe only because a send
+    never has one of those files open without holding the sends lock."""
+    import sent_log
+    seen = []
+    real = sent_log.request_lock
+
+    def observed(path, request_id):
+        with sent_log.no_send_running(path) as free:
+            seen.append(free)
+        return real(path, request_id)
+    monkeypatch.setattr(sent_log, "request_lock", observed)
     call("send_message", SEND | {"request_id": "r-1"})
     assert seen == [False]
 

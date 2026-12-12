@@ -26,7 +26,9 @@ Two kinds, one walk over the data directory:
 Both kinds leave the three lock files (the collect lock, the sent log's and
 the sends lock): they are empty, and other server processes may be holding
 or waiting on them. Both leave the epoch: back at 0 it would let every link
-from before an erase connect again.
+from before an erase connect again. The lock files of the request_ids
+(``send-ids/``) are deleted with the rest: a send has one open only while it
+holds the sends lock, which the erase holds exclusively for the walk.
 
 Neither runs while an email is being sent, in any server process: every
 send holds the sends lock (shared) from before its duplicate check, its
@@ -35,6 +37,11 @@ receipt is written. An erase only tries the lock exclusively; while a send
 holds it the erase does nothing and reports ``incomplete``. Erasing under a
 send instead would either lose the receipt that stops its retry from
 sending twice, or let the receipt come back after "complete".
+
+Neither runs while an attachment is being saved, for the same reason:
+``save_attachment`` holds the sends lock (shared) from before it looks at
+its destination until the file is written, or the file would come back
+after "complete".
 
 Deletion is by an allowlist of what to keep, never a list of what to delete: a
 file a future version adds is erased by default.
@@ -109,8 +116,8 @@ def erase(store, *, keep_sign_in: bool, before_delete=None) -> dict:
     with sent_log.no_send_running(str(data_dir / _SENT_LOG_NAME)) as free:
         if not free:
             return _result(False, (
-                "Nothing was erased: an email is being sent right now. Run the "
-                "erase again in a moment."))
+                "Nothing was erased: Gmail is sending an email or saving an "
+                "attachment right now. Run the erase again in a moment."))
         return _erase(store, data_dir, keep_sign_in, before_delete)
 
 

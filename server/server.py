@@ -1306,7 +1306,10 @@ def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10
 def save_attachment(cached_path: str, destination: str, overwrite: bool = False) -> str:
     """Permanently save a downloaded attachment: cached_path is the path download_attachment returned. destination is a relative path under saved/."""
     _require_auth()
-    path = _att.save_attachment(cached_path, destination, overwrite)
+    # Under the sends lock, as a send is: an erase in another session then
+    # either ran before this write or reports incomplete (erasure.py).
+    with sent_log.writing(_log.path):
+        path = _att.save_attachment(cached_path, destination, overwrite)
     return _ok({"path": path})
 
 
