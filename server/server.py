@@ -1465,11 +1465,15 @@ def list_send_as() -> str:
 #
 # request_id: one send per id. The check -> send -> record sequence awaits
 # Google in the middle, and other calls run on the loop meanwhile, so each
-# non-empty request_id has an asyncio.Lock held across the three steps: a
-# second call with the same id waits, then finds the first in the log. The
-# sent log's own lock (log_lock) guards its file only and is never held
-# across an await. Two plugin processes sending one id at the same moment
-# are not covered (accepted gap, as in 0.15.0).
+# non-empty request_id has two locks held across the three steps: an
+# asyncio.Lock in this process, then the id's lock file
+# (sent_log.request_lock), which every server process on the data folder
+# takes. A second call with the same id, here or in another process, waits,
+# then finds the first in the log. The asyncio lock comes first, so a process
+# has at most one call per id waiting on the file. The sent log's own lock
+# (log_lock) guards its file only and is never held across an await. A
+# server older than 0.18.2 running beside this one takes no lock file, which
+# is why the README says to restart every session after updating.
 
 _send_locks: dict[str, list] = {}       # request_id -> [asyncio.Lock, users]
 
@@ -1536,9 +1540,14 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
 
     The whole of it, the wait behind an earlier send with this request_id
     included, holds the sends lock: an erase meanwhile, here or in another
-    process, does nothing and reports incomplete (erasure.py)."""
+    process, does nothing and reports incomplete (erasure.py).
+
+    The locks are always taken in this order: the sends lock, this process's
+    lock for the request_id, then the request_id's lock file, which makes it
+    one send per request_id across every server process on the data folder."""
     with anyio.CancelScope(shield=True):
-        async with sent_log.sending(_log.path), _one_send_at_a_time(request_id):
+        async with (sent_log.sending(_log.path), _one_send_at_a_time(request_id),
+                    sent_log.request_lock(_log.path, request_id)):
             if request_id:
                 existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
                 if existing is not None:

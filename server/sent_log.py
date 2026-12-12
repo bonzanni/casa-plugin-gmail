@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 import threading
@@ -84,6 +85,55 @@ def no_send_running(path: str):
         yield True
     finally:
         os.close(fd)
+
+
+# One lock file per request_id, in this folder beside the log. A send holds
+# its request_id's file exclusively across check -> send -> record, so two
+# server processes given one request_id send once. The files are deleted only
+# by a holder of the sends lock EXCLUSIVE (an erase's walk, the daily
+# cleanup): every process with one of them open holds the sends lock shared
+# from before it opens the file until after it closes it, so under the
+# exclusive lock none is open and none can be opened, and unlinking one
+# cannot split a lock in two.
+SEND_IDS_DIR = "send-ids"
+REQUEST_LOCK_RETRY_SECONDS = 0.05
+
+
+def _send_ids_dir(path: str) -> str:
+    return os.path.join(os.path.dirname(_lock_path(path)), SEND_IDS_DIR)
+
+
+@asynccontextmanager
+async def request_lock(path: str, request_id: str):
+    """Held by a send with `request_id` over the log at `path`, from before
+    its duplicate check until its receipt is written: a second send with the
+    same request_id, in any server process, waits here and then finds that
+    receipt. An empty request_id takes no lock.
+
+    The caller already holds `sending(path)` (see above). The wait is a
+    retry every `REQUEST_LOCK_RETRY_SECONDS` on the event loop, never a
+    blocked worker thread: a send can stay at Google for a long time, and the
+    retries waiting behind it would otherwise use up the thread pool.
+    Different request_ids never share a file, so a slow send delays only
+    retries of its own. A process that dies while holding the lock frees it.
+    """
+    if not request_id:
+        yield
+        return
+    directory = _send_ids_dir(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    name = hashlib.sha256(request_id.encode("utf-8", "surrogatepass")).hexdigest()
+    fd = os.open(os.path.join(directory, name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await anyio.sleep(REQUEST_LOCK_RETRY_SECONDS)
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
 
 
 @contextmanager
