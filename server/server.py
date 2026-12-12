@@ -1549,7 +1549,15 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
         async with (sent_log.sending(_log.path), _one_send_at_a_time(request_id),
                     sent_log.request_lock(_log.path, request_id)):
             if request_id:
-                existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc, reply=reply)
+                try:
+                    existing = _log.check(request_id, to, subject, cc=cc, bcc=bcc,
+                                          reply=reply)
+                except OSError as exc:
+                    # Not knowing whether it was sent is no ground for sending.
+                    raise ValueError(
+                        f"The sent log could not be read ({exc}), so I cannot tell "
+                        "whether this request_id was already sent. Nothing was sent. "
+                        "Try again in a moment.") from None
                 if existing is not None:
                     return _ok({"message_id": existing, "already_sent": True})
             try:

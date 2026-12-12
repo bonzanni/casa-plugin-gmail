@@ -789,6 +789,38 @@ def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeyp
     assert google.sent == ["send_message"]
 
 
+@pytest.mark.parametrize("from_address", ["", "alias@example.com"])
+def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatch, tmp_path,
+                                                       from_address):
+    """A log that could not be opened (no descriptor left, an I/O error) used
+    to be renamed to .corrupt and read as empty, so a retry was sent again.
+    The call now fails before anything is sent, and the log stays."""
+    import sent_log
+    arguments = SEND | {"request_id": "r-1"} | (
+        {"from_address": from_address} if from_address else {})
+    served._client.send_email.return_value = "rest-1"
+    first = call("send_message", arguments)
+    assert first["already_sent"] is False
+    log = tmp_path / "sent_log.json"
+    on_disk = log.read_bytes()
+
+    def refuse(file, *args, **kwargs):
+        if str(file) == str(log):
+            raise OSError(5, "Input/output error")
+        return open(file, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sent_log, "open", refuse, raising=False)
+        text = call_error("send_message", arguments)
+    assert "sent log could not be read" in text and "Nothing was sent" in text
+    assert len(google.sent) + served._client.send_email.call_count == 1
+    assert log.read_bytes() == on_disk
+    assert [p.name for p in tmp_path.iterdir() if ".corrupt." in p.name] == []
+    assert call("send_message", arguments) == {"message_id": first["message_id"],
+                                               "already_sent": True}
+    assert len(google.sent) + served._client.send_email.call_count == 1
+
+
 # ── setup_gmail on the credential the Google tools use (final review A6, A7) ─
 
 class _Endpoint(TokenEndpoint):

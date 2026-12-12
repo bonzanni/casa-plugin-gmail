@@ -582,3 +582,170 @@ def test_a_request_lock_held_by_a_dead_process_is_free(tmp_path):
                 return True
 
     assert anyio.run(take)
+
+
+# --- the daily cleanup removes the request lock files, never under a send ---
+
+def _request_lock_files(tmp_path):
+    import sent_log
+    return sorted(os.listdir(tmp_path / sent_log.SEND_IDS_DIR))
+
+
+def test_cleanup_removes_the_request_lock_files_when_no_send_runs(tmp_path):
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(log.path), sent_log.request_lock(log.path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    assert len(_request_lock_files(tmp_path)) == 2
+    log.cleanup()
+    assert _request_lock_files(tmp_path) == []        # the folder itself stays
+
+
+def test_cleanup_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
+    """A send, in this or any other server process, holds the sends lock
+    shared for as long as it has a request lock file open. Deleting that
+    file under it would let the next send with the same request_id lock a
+    new file, and send too. So the cleanup deletes nothing, and the file
+    is still the one the send holds."""
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def a_send_meets_the_cleanup():
+        async with sent_log.sending(log.path), sent_log.request_lock(log.path, "r-1"):
+            before = _request_lock_files(tmp_path)
+            log.cleanup()
+            after = _request_lock_files(tmp_path)
+            fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / after[0], os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            return before, after
+
+    before, after = anyio.run(a_send_meets_the_cleanup)
+    assert len(before) == 1 and after == before
+    log.cleanup()                                    # the next day, no send running
+    assert _request_lock_files(tmp_path) == []
+
+
+# --- only a log that does not parse is corrupt; one that cannot be read is
+# --- left alone, and nothing is sent on the strength of it
+
+def _receipt_on_disk(tmp_path):
+    log = make_log(tmp_path)
+    log.record("req-1", "msg-abc", "a@example.org", "Hello")
+    return log, (tmp_path / "sent_log.json").read_bytes()
+
+
+def _refuse_to_open(monkeypatch, path, error):
+    """Opening the log at `path` fails with `error`, as it does when the
+    process is out of descriptors or the disk answers an I/O error."""
+    import sent_log
+
+    def refuse(file, *args, **kwargs):
+        if str(file) == str(path):
+            raise error
+        return open(file, *args, **kwargs)
+
+    monkeypatch.setattr(sent_log, "open", refuse, raising=False)
+
+
+def _corrupt_files(tmp_path):
+    return [name for name in os.listdir(tmp_path) if ".corrupt." in name]
+
+
+_READ_ERRORS = [OSError(5, "Input/output error"), OSError(24, "Too many open files"),
+                PermissionError(13, "Permission denied")]
+
+
+@pytest.mark.parametrize("error", _READ_ERRORS, ids=["EIO", "EMFILE", "EACCES"])
+def test_a_log_that_cannot_be_read_is_not_corrupt(tmp_path, monkeypatch, error):
+    """It used to be renamed to .corrupt, and the check then answered
+    "never sent": every retry sent again."""
+    log, on_disk = _receipt_on_disk(tmp_path)
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", error)
+        with pytest.raises(OSError) as raised:
+            log.check("req-1", "a@example.org", "Hello")
+        assert raised.value.errno == error.errno
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_a_log_whose_stat_fails_is_not_an_empty_log(tmp_path, monkeypatch):
+    """`os.path.exists` answers False when the stat fails for any reason, and
+    the log was then read as empty. It is opened without asking first."""
+    log, _ = _receipt_on_disk(tmp_path)
+    exists = os.path.exists
+    monkeypatch.setattr(os.path, "exists",
+                        lambda path: str(path) != log.path and exists(path))
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_a_log_that_is_not_there_is_an_empty_log(tmp_path):
+    log = make_log(tmp_path)
+    assert log.check("req-1", "a@example.org", "Hello") is None
+    assert _corrupt_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("content", [b'{"req-1": {"message_id": "msg-a', b"[]", b'"text"',
+                                     b"null", b"\xff\xfe\x00"],
+                         ids=["truncated", "list", "string", "null", "not-utf-8"])
+def test_a_log_that_does_not_parse_is_set_aside(tmp_path, content):
+    (tmp_path / "sent_log.json").write_bytes(content)
+    log = make_log(tmp_path)
+    assert log.check("req-1", "a@example.org", "Hello") is None
+    [corrupt] = _corrupt_files(tmp_path)
+    assert (tmp_path / corrupt).read_bytes() == content
+    log.record("req-1", "msg-abc", "a@example.org", "Hello")
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_record_does_not_replace_a_log_it_cannot_read(tmp_path, monkeypatch):
+    """The receipts already there are worth more than the new one: the
+    caller reports that the log was not written."""
+    log, on_disk = _receipt_on_disk(tmp_path)
+    _refuse_to_open(monkeypatch, tmp_path / "sent_log.json", OSError(5, "Input/output error"))
+    with pytest.raises(OSError):
+        log.record("req-2", "msg-def", "a@example.org", "Later")
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+
+
+def test_a_log_that_cannot_be_read_at_start_up_is_left_alone(tmp_path, monkeypatch):
+    from sent_log import SentLog
+    _, on_disk = _receipt_on_disk(tmp_path)
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", OSError(24, "Too many open files"))
+        log = SentLog(str(tmp_path / "sent_log.json"))
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_cleanup_skips_a_log_it_cannot_read(tmp_path, monkeypatch):
+    """The cleanup runs on a timer thread that reschedules itself after each
+    run: an error out of it would end the cleanups for good."""
+    from datetime import datetime, timezone, timedelta
+    log = make_log(tmp_path)
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+    (tmp_path / "sent_log.json").write_text(json.dumps({
+        "req-old": {"message_id": "old-id", "timestamp": old, "to": "a@example.org",
+                    "subject": "Old"}}))
+    on_disk = (tmp_path / "sent_log.json").read_bytes()
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", OSError(5, "Input/output error"))
+        log.cleanup()
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    log.cleanup()
+    assert json.loads((tmp_path / "sent_log.json").read_text()) == {}

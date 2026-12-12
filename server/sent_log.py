@@ -259,16 +259,34 @@ class SentLog:
     def __init__(self, path: str):
         self._path = path
         with log_lock(path):
-            self._data = self._load()
+            try:
+                self._data = self._load()
+            except OSError as exc:
+                # Every check and record reads the file again, so this copy
+                # only has to exist.
+                print(f"WARNING: sent_log.json could not be read ({exc}).", flush=True)
+                self._data = {}
         self._schedule_cleanup()
 
     def _load(self) -> dict:
-        if not os.path.exists(self._path):
-            return {}
+        """The log as it is on disk; {} when there is none.
+
+        Only a file that does not parse (not JSON, or not an object) is
+        corrupt, and is renamed aside. A file that cannot be opened or read
+        (no descriptor left, an I/O error, no permission) raises the OSError
+        and stays where it is: read as empty, or renamed, it would make every
+        send in it look unsent. The file is opened without asking first
+        whether it exists, because a stat that fails also reads as "no file".
+        """
         try:
             with open(self._path) as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError) as exc:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"a JSON {type(data).__name__}, not an object")
+            return data
+        except FileNotFoundError:
+            return {}
+        except ValueError as exc:       # JSONDecodeError, UnicodeDecodeError, not an object
             corrupt_path = f"{self._path}.corrupt.{int(time.time())}"
             print(f"WARNING: sent_log.json corrupt ({exc}). Renaming to {os.path.basename(corrupt_path)}", flush=True)
             try:
@@ -291,7 +309,10 @@ class SentLog:
         says: it cannot be compared, and a new reply needs a new request_id.
 
         One request_id can hold several receipts, one per recipients and
-        subject it was sent with; any of them answers."""
+        subject it was sent with; any of them answers.
+
+        Raises OSError when the log cannot be read: the caller then does not
+        know whether this was sent, and must not send."""
         key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
@@ -345,19 +366,45 @@ class SentLog:
                 pass
 
     def cleanup(self):
+        """Drop the receipts older than `RETENTION_DAYS`, then the request
+        lock files no send is using. A log that cannot be read just now is
+        left for the next run."""
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
-        with log_lock(self._path):
-            self._data = self._load()
-            before = sum(len(_receipts(v)) for v in self._data.values())
-            kept = {}
-            for k, v in self._data.items():
-                fresh = [r for r in _receipts(v)
-                         if datetime.fromisoformat(r["timestamp"]) > cutoff]
-                if fresh:
-                    kept[k] = _entry(fresh) if "receipts" in v else v
-            if sum(len(_receipts(v)) for v in kept.values()) < before:
-                self._data = kept
-                self._save()
+        try:
+            with log_lock(self._path):
+                self._data = self._load()
+                before = sum(len(_receipts(v)) for v in self._data.values())
+                kept = {}
+                for k, v in self._data.items():
+                    fresh = [r for r in _receipts(v)
+                             if datetime.fromisoformat(r["timestamp"]) > cutoff]
+                    if fresh:
+                        kept[k] = _entry(fresh) if "receipts" in v else v
+                if sum(len(_receipts(v)) for v in kept.values()) < before:
+                    self._data = kept
+                    self._save()
+        except OSError as exc:
+            print(f"WARNING: sent_log.json was not cleaned up ({exc}).", flush=True)
+        self._remove_request_locks()
+
+    def _remove_request_locks(self):
+        """Delete every request lock file, if no send is running in any
+        server process; otherwise none, until the next run. Only the holder
+        of the sends lock exclusive may delete them (see `SEND_IDS_DIR`); the
+        folder stays. What is left between two runs is one empty file per
+        request_id sent since the last run that found no send running."""
+        directory = _send_ids_dir(self._path)
+        try:
+            with no_send_running(self._path) as free:
+                if not free:
+                    return
+                for name in os.listdir(directory):
+                    try:
+                        os.unlink(os.path.join(directory, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _cleanup_loop(self):
         self.cleanup()
