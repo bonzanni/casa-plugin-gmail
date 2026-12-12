@@ -796,7 +796,9 @@ def test_a_request_lock_is_only_taken_under_the_sends_lock(served, google, monke
 
 
 def _request_lock_fails(patched, step, tmp_path):
-    """The request_id's lock file cannot be made, opened or locked."""
+    """The request_id's lock file cannot be made, opened or locked. Returns
+    what each descriptor refused its lock was open on, by descriptor."""
+    refused = {}
     import fcntl
     import os
     import sent_log
@@ -824,9 +826,20 @@ def _request_lock_fails(patched, step, tmp_path):
 
             def flock(self, fd, operation):
                 if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                    refused[fd] = os.fstat(fd)
                     raise OSError(37, "No locks available")
                 return fcntl.flock(fd, operation)
         patched.setattr(sent_log, "fcntl", Fcntl())
+    return refused
+
+
+def _still_open_on(fd, file) -> bool:
+    """Whether descriptor `fd` is still open on `file` (an os.stat_result)."""
+    import os
+    try:
+        return os.path.samestat(os.fstat(fd), file)
+    except OSError:
+        return False
 
 
 @pytest.mark.parametrize("from_address", ["", "alias@example.com"])
@@ -845,8 +858,12 @@ def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monke
         {"from_address": from_address} if from_address else {})
     served._client.send_email.return_value = "rest-1"
     with monkeypatch.context() as patched:
-        _request_lock_fails(patched, step, tmp_path)
+        refused = _request_lock_fails(patched, step, tmp_path)
         text = call_error("send_message", arguments)
+    # The descriptor refused its lock is closed, not left open on the lock
+    # file: each failure would otherwise cost the process one descriptor.
+    assert len(refused) == (1 if step == "flock" else 0)
+    assert [fd for fd, file in refused.items() if _still_open_on(fd, file)] == []
     assert "lock for this request_id could not be taken" in text
     assert reason in text and "Nothing was sent" in text
     assert google.calls() == [] and served._client.send_email.call_count == 0
@@ -872,12 +889,31 @@ def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeyp
     assert google.sent == ["send_message"]
 
 
+class _OpensButDoesNotRead:
+    """A file that opened and then fails every read with an I/O error."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def __enter__(self):
+        self._file.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._file.__exit__(*exc)
+
+    def read(self, *args):
+        raise OSError(5, "Input/output error")
+
+
+@pytest.mark.parametrize("fault", ["open", "read"])
 @pytest.mark.parametrize("from_address", ["", "alias@example.com"])
 def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatch, tmp_path,
-                                                       from_address):
+                                                       from_address, fault):
     """A log that could not be opened (no descriptor left, an I/O error) used
     to be renamed to .corrupt and read as empty, so a retry was sent again.
-    The call now fails before anything is sent, and the log stays."""
+    The call now fails before anything is sent, and the log stays. The same
+    holds when the log opens and the read then fails."""
     import sent_log
     arguments = SEND | {"request_id": "r-1"} | (
         {"from_address": from_address} if from_address else {})
@@ -887,14 +923,20 @@ def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatc
     log = tmp_path / "sent_log.json"
     on_disk = log.read_bytes()
 
+    faults = []
+
     def refuse(file, *args, **kwargs):
-        if str(file) == str(log):
+        if str(file) != str(log):
+            return open(file, *args, **kwargs)
+        faults.append(fault)
+        if fault == "open":
             raise OSError(5, "Input/output error")
-        return open(file, *args, **kwargs)
+        return _OpensButDoesNotRead(open(file, *args, **kwargs))
 
     with monkeypatch.context() as patched:
         patched.setattr(sent_log, "open", refuse, raising=False)
         text = call_error("send_message", arguments)
+    assert faults == [fault]
     assert "sent log could not be read" in text and "Nothing was sent" in text
     assert len(google.sent) + served._client.send_email.call_count == 1
     assert log.read_bytes() == on_disk

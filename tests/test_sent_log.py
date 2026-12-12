@@ -646,6 +646,42 @@ def test_cleanup_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
     assert _request_lock_files(tmp_path) == []
 
 
+def test_the_sweep_still_holds_the_sends_lock_at_each_delete(tmp_path, monkeypatch):
+    """Finding the sends lock free is not enough: a send that starts after
+    that look and before a delete would have its lock file deleted under it.
+    So the exclusive lock is still held at every unlink: a send asking for
+    the sends lock just then, as here on a descriptor of its own, is refused."""
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(log.path), sent_log.request_lock(log.path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    a_send_was_refused = []
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if os.path.dirname(str(path)) == str(tmp_path / sent_log.SEND_IDS_DIR):
+            fd = os.open(tmp_path / sent_log.SENDS_LOCK_NAME, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                a_send_was_refused.append(False)
+            except BlockingIOError:
+                a_send_was_refused.append(True)
+            finally:
+                os.close(fd)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    log.cleanup()
+    assert a_send_was_refused == [True, True]
+    assert _request_lock_files(tmp_path) == []
+
+
 def test_start_up_removes_the_request_lock_files_when_no_send_runs(tmp_path):
     """A server process rarely lives the day the cleanup timer waits, so each
     one also sweeps once as it builds its log."""

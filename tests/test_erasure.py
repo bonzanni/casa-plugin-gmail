@@ -577,6 +577,94 @@ def test_an_erase_during_an_attachment_save_is_incomplete(saving, monkeypatch, e
     assert not (data / "saved").exists()
 
 
+def test_an_erase_just_before_a_save_writes_its_file_is_incomplete(saving, monkeypatch):
+    """The save's hold on the sends lock lasts until the file is written,
+    not only while it checks the destination: an erase that arrives as the
+    save is about to make the destination's folder, or to open the file,
+    erases nothing."""
+    import attachments
+    server, data, source = saving
+    destination = data / "saved" / "tax" / "invoice.pdf"
+    erased = []
+    real_makedirs = os.makedirs
+
+    def erase(at):
+        erased.append((at, json.loads(server.erase_gmail_data())["erasure"]))
+
+    def makedirs_after_an_erase(name, *args, **kwargs):
+        if str(name) == str(destination.parent):
+            erase("before the folder is made")
+        return real_makedirs(name, *args, **kwargs)
+
+    def open_after_an_erase(file, mode="r", *args, **kwargs):
+        if str(file) == str(destination) and "w" in mode:
+            erase("before the file is opened")
+        return open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "makedirs", makedirs_after_an_erase)
+        patched.setattr(attachments, "open", open_after_an_erase, raising=False)
+        try:
+            server.save_attachment(source, "tax/invoice.pdf")
+        finally:
+            assert erased == [("before the folder is made", "incomplete"),
+                              ("before the file is opened", "incomplete")][:len(erased)]
+    assert len(erased) == 2
+    assert destination.read_bytes() == b"%PDF"
+
+
+def test_an_attachment_save_holds_the_sends_lock_shared(saving, monkeypatch):
+    """Shared, as a send holds it, never exclusive: a send in this process
+    that is waiting for Google holds the lock shared and needs the event
+    loop to finish, and the save runs on that loop. A save that asked for
+    the lock exclusively would wait for that send for ever."""
+    import fcntl
+    server, data, source = saving
+    seen = {}
+    validate = server._att.validate_save_destination
+
+    def probe(name, operation):
+        fd = os.open(data / sent_log.SENDS_LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            seen[name] = "granted"
+        except BlockingIOError:
+            seen[name] = "refused"
+        finally:
+            os.close(fd)
+
+    def validate_while_others_ask(destination):
+        probe("an erase (exclusive)", fcntl.LOCK_EX)
+        probe("a send (shared)", fcntl.LOCK_SH)
+        return validate(destination)
+
+    monkeypatch.setattr(server._att, "validate_save_destination", validate_while_others_ask)
+    server.save_attachment(source, "tax/invoice.pdf")
+    assert seen == {"an erase (exclusive)": "refused", "a send (shared)": "granted"}
+
+
+@pytest.mark.parametrize("refused", ["a destination outside saved/",
+                                     "a destination that exists",
+                                     "a source that is not a download"])
+def test_a_save_that_is_refused_lets_go_of_the_sends_lock(saving, refused):
+    """The server lives on after a save it refused. Still holding the sends
+    lock, it would stop every erase from then on."""
+    server, data, source = saving
+    if refused == "a destination outside saved/":
+        arguments, error = (source, "../../elsewhere.pdf"), ValueError
+    elif refused == "a destination that exists":
+        server.save_attachment(source, "tax/invoice.pdf")
+        arguments, error = (source, "tax/invoice.pdf"), FileExistsError
+    else:
+        arguments, error = (str(data / "sent_log.json"), "tax/invoice.pdf"), ValueError
+    with pytest.raises(error):
+        server.save_attachment(*arguments)
+    with sent_log.no_send_running(str(data / "sent_log.json")) as free:
+        assert free
+    erased = json.loads(server.erase_gmail_data())
+    assert erased["erasure"] == "complete", erased["report"]
+
+
 def test_an_attachment_save_waits_for_an_erase_and_writes_after_its_report(saving,
                                                                            monkeypatch):
     """The other way round: a save that starts while an erase walks the
