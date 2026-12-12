@@ -116,10 +116,10 @@ def no_send_running(path: str):
 # its request_id's file exclusively across check -> send -> record, so two
 # server processes given one request_id send once. The files are deleted only
 # by a holder of the sends lock EXCLUSIVE (an erase's walk, the sweep at a
-# server's start-up and in the daily cleanup): every process with one of them open holds the sends lock shared
-# from before it opens the file until after it closes it, so under the
-# exclusive lock none is open and none can be opened, and unlinking one
-# cannot split a lock in two.
+# server's start-up and in the daily cleanup): every process with one of them
+# open holds the sends lock shared from before it opens the file until after
+# it closes it, so under the exclusive lock none is open and none can be
+# opened, and unlinking one cannot split a lock in two.
 SEND_IDS_DIR = "send-ids"
 REQUEST_LOCK_RETRY_SECONDS = 0.05
 
