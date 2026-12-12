@@ -193,7 +193,7 @@ Casa removes the plugin only when the eraser reports the erasure complete. An er
 → A transient failure — network, or a Google 5xx / `temporarily_unavailable`. The token is deliberately **retained**; nothing needs re-authorizing. The next tool call that needs Gmail retries.
 
 **`No authorization result was waiting …`** (from `gmail_auth_collect`)
-→ The pass found nothing to collect. This is not a success: a stale or already-handled link produces it. If you were expecting a result, open the link you were already given and complete it, but only if Gmail has not been erased since it was created; otherwise run `setup_gmail`. If that link is gone, run `setup_gmail` too — it reports `already_pending` until the outstanding link expires, and mints a fresh one after that.
+→ The pass found nothing to collect. This is not a success: a stale or already-handled link produces it. If you were expecting a result, open the link you were already given and complete it, but only if Gmail has not been erased since it was created; otherwise run `setup_gmail`. If the link is gone, run `setup_gmail` to check whether another link is needed.
 
 **An authorization result never seems to arrive**
 → Check the reason-code table above. The most common cause is `callback_no_target` (plugin has no reachable assigned role) or `callback_pending_ack` (the consent DM hasn't been approved) — both leave the flow silently stuck rather than producing a visible error.

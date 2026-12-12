@@ -926,3 +926,5 @@ def test_readme_empty_collect_entry_carries_the_erase_condition():
     text = " ".join(_read(README).split())
     entry = text.split("**`No authorization result was waiting …`**")[1].split("**`")[0]
     assert "only if Gmail has not been erased since it was created" in entry
+    assert "If the link is gone, run `setup_gmail` to check whether another link is needed." in entry
+    assert "already_pending" not in entry and "fresh one" not in entry

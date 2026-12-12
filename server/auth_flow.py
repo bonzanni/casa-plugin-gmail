@@ -421,9 +421,8 @@ def collect_pass(auth, cb) -> dict:
             "does NOT confirm that Gmail authorization succeeded. If you were "
             "expecting a result, open the link you were already given and "
             "complete it, but only if Gmail has not been erased since it was "
-            "created; otherwise run setup_gmail. If that link is gone, run "
-            "setup_gmail too — it reports already_pending until the "
-            "outstanding link expires, and mints a fresh one after that."
+            "created; otherwise run setup_gmail. If the link is gone, run "
+            "setup_gmail to check whether another link is needed."
         )
     return out
 

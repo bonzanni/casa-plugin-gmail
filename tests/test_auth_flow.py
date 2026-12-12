@@ -945,6 +945,9 @@ def test_an_empty_pass_says_plainly_that_nothing_was_waiting(tmp_path):
     text = " ".join(out["messages"])
     assert "only if Gmail has not been erased since it was created" in text
     assert "otherwise run setup_gmail" in text
+    # An empty pass can follow a collect that succeeded elsewhere: predict nothing.
+    assert "If the link is gone, run setup_gmail to check whether another link is needed." in text
+    assert "already_pending" not in text and "fresh one" not in text
 
 
 def test_contended_lock_is_a_noop(tmp_path):
