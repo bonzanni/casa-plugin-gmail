@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 import threading
@@ -37,7 +38,8 @@ def _lock_path(path: str) -> str:
 
 
 # Every send holds this file shared, from before it waits its turn for its
-# request_id until its receipt is written; an erase must hold it exclusively,
+# request_id until its receipt is written, and so does a tool while it writes
+# a file under the data folder (`writing`); an erase must hold it exclusively,
 # and only tries (see erasure.py). Never deleted: a new file would be a second,
 # separate lock.
 SENDS_LOCK_NAME = "sends.lock"
@@ -70,10 +72,34 @@ async def sending(path: str):
 
 
 @contextmanager
+def writing(path: str):
+    """Held by a tool while it writes a file under the data folder of the
+    log at `path`, from before its first look at the destination until the
+    file is written: the sends lock, shared, as a send holds it. An erase in
+    any server process then either ran before the write or erases nothing
+    and reports incomplete; it never reports complete with the file on its
+    way back.
+
+    Waits, on the calling thread, while an erase's walk or a sweep of the
+    request lock files (at a server's start-up, and daily) holds the lock
+    exclusively. Both are file operations only. The tools run
+    on the event-loop thread (server._tool), so the loop stands still for
+    that wait; an erase in this same process runs on that thread too, and so
+    is never what this waits for."""
+    fd = _sends_lock_fd(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
+
+
+@contextmanager
 def no_send_running(path: str):
     """Yield True holding the sends lock exclusively, so no send over the log
-    at `path` starts, waits or records until this ends; False at once if any
-    send in any process holds it."""
+    at `path` starts, waits or records, and no tool writes a file under its
+    data folder (`writing`), until this ends; False at once if any of them,
+    in any process, holds it."""
     fd = _sends_lock_fd(path)
     try:
         try:
@@ -84,6 +110,69 @@ def no_send_running(path: str):
         yield True
     finally:
         os.close(fd)
+
+
+# One lock file per request_id, in this folder beside the log. A send holds
+# its request_id's file exclusively across check -> send -> record, so two
+# server processes given one request_id send once. The files are deleted only
+# by a holder of the sends lock EXCLUSIVE (an erase's walk, the sweep at a
+# server's start-up and in the daily cleanup): every process with one of them
+# open holds the sends lock shared from before it opens the file until after
+# it closes it, so under the exclusive lock none is open and none can be
+# opened, and unlinking one cannot split a lock in two.
+SEND_IDS_DIR = "send-ids"
+REQUEST_LOCK_RETRY_SECONDS = 0.05
+
+
+def _send_ids_dir(path: str) -> str:
+    return os.path.join(os.path.dirname(_lock_path(path)), SEND_IDS_DIR)
+
+
+class RequestLockUnavailable(Exception):
+    """A request_id's lock file could not be made, opened or locked. Raised
+    by `request_lock` before it is held, never from under it."""
+
+
+@asynccontextmanager
+async def request_lock(path: str, request_id: str):
+    """Held by a send with `request_id` over the log at `path`, from before
+    its duplicate check until its receipt is written: a second send with the
+    same request_id, in any server process, waits here and then finds that
+    receipt. An empty request_id takes no lock.
+
+    The caller already holds `sending(path)` (see above). The wait is a
+    retry every `REQUEST_LOCK_RETRY_SECONDS` on the event loop, never a
+    blocked worker thread: a send can stay at Google for a long time, and the
+    retries waiting behind it would otherwise use up the thread pool.
+    Different request_ids never share a file, so a slow send delays only
+    retries of its own. A process that dies while holding the lock frees it.
+
+    Raises `RequestLockUnavailable` when the file cannot be made, opened or
+    locked: the caller then cannot tell whether another process is sending
+    this request_id, and must not send.
+    """
+    if not request_id:
+        yield
+        return
+    directory = _send_ids_dir(path)
+    name = hashlib.sha256(request_id.encode("utf-8", "surrogatepass")).hexdigest()
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(directory, name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise RequestLockUnavailable(str(exc)) from exc
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await anyio.sleep(REQUEST_LOCK_RETRY_SECONDS)
+            except OSError as exc:
+                raise RequestLockUnavailable(str(exc)) from exc
+        yield
+    finally:
+        os.close(fd)        # closing the descriptor releases the lock
 
 
 @contextmanager
@@ -209,16 +298,37 @@ class SentLog:
     def __init__(self, path: str):
         self._path = path
         with log_lock(path):
-            self._data = self._load()
+            try:
+                self._data = self._load()
+            except OSError as exc:
+                # Every check and record reads the file again, so this copy
+                # only has to exist.
+                print(f"WARNING: sent_log.json could not be read ({exc}).", flush=True)
+                self._data = {}
+        # Once per process as well as daily: a server process rarely lives
+        # the day the cleanup timer waits.
+        self._remove_request_locks()
         self._schedule_cleanup()
 
     def _load(self) -> dict:
-        if not os.path.exists(self._path):
-            return {}
+        """The log as it is on disk; {} when there is none.
+
+        Only a file that does not parse (not JSON, or not an object) is
+        corrupt, and is renamed aside. A file that cannot be opened or read
+        (no descriptor left, an I/O error, no permission) raises the OSError
+        and stays where it is: read as empty, or renamed, it would make every
+        send in it look unsent. The file is opened without asking first
+        whether it exists, because a stat that fails also reads as "no file".
+        """
         try:
             with open(self._path) as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError) as exc:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"a JSON {type(data).__name__}, not an object")
+            return data
+        except FileNotFoundError:
+            return {}
+        except ValueError as exc:       # JSONDecodeError, UnicodeDecodeError, not an object
             corrupt_path = f"{self._path}.corrupt.{int(time.time())}"
             print(f"WARNING: sent_log.json corrupt ({exc}). Renaming to {os.path.basename(corrupt_path)}", flush=True)
             try:
@@ -241,7 +351,10 @@ class SentLog:
         says: it cannot be compared, and a new reply needs a new request_id.
 
         One request_id can hold several receipts, one per recipients and
-        subject it was sent with; any of them answers."""
+        subject it was sent with; any of them answers.
+
+        Raises OSError when the log cannot be read: the caller then does not
+        know whether this was sent, and must not send."""
         key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
@@ -295,19 +408,50 @@ class SentLog:
                 pass
 
     def cleanup(self):
+        """Drop the receipts older than `RETENTION_DAYS`, then the request
+        lock files no send is using. A log that cannot be read just now is
+        left for the next run."""
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
-        with log_lock(self._path):
-            self._data = self._load()
-            before = sum(len(_receipts(v)) for v in self._data.values())
-            kept = {}
-            for k, v in self._data.items():
-                fresh = [r for r in _receipts(v)
-                         if datetime.fromisoformat(r["timestamp"]) > cutoff]
-                if fresh:
-                    kept[k] = _entry(fresh) if "receipts" in v else v
-            if sum(len(_receipts(v)) for v in kept.values()) < before:
-                self._data = kept
-                self._save()
+        try:
+            with log_lock(self._path):
+                self._data = self._load()
+                before = sum(len(_receipts(v)) for v in self._data.values())
+                kept = {}
+                for k, v in self._data.items():
+                    fresh = [r for r in _receipts(v)
+                             if datetime.fromisoformat(r["timestamp"]) > cutoff]
+                    if fresh:
+                        kept[k] = _entry(fresh) if "receipts" in v else v
+                if sum(len(_receipts(v)) for v in kept.values()) < before:
+                    self._data = kept
+                    self._save()
+        except OSError as exc:
+            print(f"WARNING: sent_log.json was not cleaned up ({exc}).", flush=True)
+        self._remove_request_locks()
+
+    def _remove_request_locks(self):
+        """Delete every request lock file, if no send or save is running in
+        any server process; otherwise none, until the next run. Only the
+        holder of the sends lock exclusive may delete them (see
+        `SEND_IDS_DIR`), and the lock is only tried, never waited for; the
+        folder stays. Run as each server process builds its log, and by the
+        daily cleanup: what is left is one empty file per request_id sent
+        since the last of those runs, in any process, that found nothing
+        running."""
+        directory = _send_ids_dir(self._path)
+        if not os.path.isdir(directory):
+            return          # nothing to delete: do not make the sends lock for it
+        try:
+            with no_send_running(self._path) as free:
+                if not free:
+                    return
+                for name in os.listdir(directory):
+                    try:
+                        os.unlink(os.path.join(directory, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _cleanup_loop(self):
         self.cleanup()

@@ -1,8 +1,10 @@
 import fcntl
+import hashlib
 import json
 import multiprocessing
 import os
 import signal
+import stat
 import threading
 import time
 import pytest
@@ -468,3 +470,377 @@ def test_one_folder_spelled_two_ways_is_one_lock(tmp_path):
                     pass
 
     assert _finishes_within(1.0, nested)
+
+
+# --- one lock file per request_id, for every server process (#29) ---
+
+def _hold_a_request_lock(path, request_id, held, release):
+    import anyio
+    from sent_log import request_lock
+
+    async def hold():
+        async with request_lock(path, request_id):
+            held.set()
+            while not release.is_set():
+                await anyio.sleep(0.01)
+
+    anyio.run(hold)
+
+
+def test_a_request_lock_is_a_private_file_named_by_the_hash_of_its_request_id(tmp_path):
+    import anyio
+    import sent_log
+    directory = tmp_path / sent_log.SEND_IDS_DIR
+
+    async def take():
+        async with sent_log.request_lock(str(tmp_path / "sent_log.json"), "r-1"):
+            return os.listdir(directory)
+
+    name = hashlib.sha256(b"r-1").hexdigest() + ".lock"
+    assert anyio.run(take) == [name]
+    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(directory / name).st_mode) == 0o600
+
+
+def test_a_send_without_a_request_id_takes_no_request_lock(tmp_path):
+    import anyio
+    import sent_log
+
+    async def take():
+        async with sent_log.request_lock(str(tmp_path / "sent_log.json"), ""):
+            return os.listdir(tmp_path)
+
+    assert anyio.run(take) == []
+
+
+def test_a_request_lock_is_waited_for_on_the_event_loop(tmp_path, monkeypatch):
+    """The second taker of one request_id waits for the first; meanwhile the
+    loop runs on, and another request_id is locked at once. The wait uses no
+    worker thread: a send can stay at Google for long, and the retries
+    waiting behind it would use up the pool every other call needs."""
+    import anyio
+    import anyio.to_thread
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+    order = []
+
+    async def no_thread(*args, **kwargs):
+        order.append("a worker thread")
+        raise AssertionError("a request lock is not waited for on a worker thread")
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", no_thread)
+
+    async def until(step):
+        with anyio.fail_after(_WAIT):
+            while step not in order:
+                await anyio.sleep(0.01)
+
+    async def scenario():
+        release = anyio.Event()
+
+        async def first():
+            async with sent_log.request_lock(path, "r-1"):
+                order.append("first in")
+                await release.wait()
+                order.append("first out")
+
+        async def take(name, request_id):
+            async with sent_log.request_lock(path, request_id):
+                order.append(name)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(first)
+            await until("first in")
+            group.start_soon(take, "second", "r-1")
+            await anyio.sleep(0.3)          # several tries of the lock
+            assert order == ["first in"]
+            group.start_soon(take, "other", "r-2")
+            await until("other")
+            release.set()
+
+    # Run aside: a wait that held the loop would never end.
+    assert _finishes_within(_WAIT, lambda: anyio.run(scenario)), order
+    assert order == ["first in", "other", "first out", "second"]
+
+
+def test_a_request_lock_held_by_a_dead_process_is_free(tmp_path):
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+    held, release = _SPAWN.Event(), _SPAWN.Event()
+    holder = _SPAWN.Process(target=_hold_a_request_lock, args=(path, "r-1", held, release))
+    try:
+        holder.start()
+        _wait_for(held, holder)
+        # The child really holds it: another open of the lock file is refused.
+        name = hashlib.sha256(b"r-1").hexdigest() + ".lock"
+        fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / name, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.join(_WAIT)
+        assert holder.exitcode == -signal.SIGKILL
+    finally:
+        _end(holder)
+
+    async def take():
+        with anyio.fail_after(1.0):
+            async with sent_log.request_lock(path, "r-1"):
+                return True
+
+    assert anyio.run(take)
+
+
+# --- the daily cleanup removes the request lock files, never under a send ---
+
+def _request_lock_files(tmp_path):
+    import sent_log
+    return sorted(os.listdir(tmp_path / sent_log.SEND_IDS_DIR))
+
+
+def test_cleanup_removes_the_request_lock_files_when_no_send_runs(tmp_path):
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(log.path), sent_log.request_lock(log.path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    assert len(_request_lock_files(tmp_path)) == 2
+    log.cleanup()
+    assert _request_lock_files(tmp_path) == []        # the folder itself stays
+
+
+def test_cleanup_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
+    """A send, in this or any other server process, holds the sends lock
+    shared for as long as it has a request lock file open. Deleting that
+    file under it would let the next send with the same request_id lock a
+    new file, and send too. So the cleanup deletes nothing, and the file
+    is still the one the send holds."""
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def a_send_meets_the_cleanup():
+        async with sent_log.sending(log.path), sent_log.request_lock(log.path, "r-1"):
+            before = _request_lock_files(tmp_path)
+            log.cleanup()
+            after = _request_lock_files(tmp_path)
+            fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / after[0], os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            return before, after
+
+    before, after = anyio.run(a_send_meets_the_cleanup)
+    assert len(before) == 1 and after == before
+    log.cleanup()                                    # the next day, no send running
+    assert _request_lock_files(tmp_path) == []
+
+
+def test_the_sweep_still_holds_the_sends_lock_at_each_delete(tmp_path, monkeypatch):
+    """Finding the sends lock free is not enough: a send that starts after
+    that look and before a delete would have its lock file deleted under it.
+    So the exclusive lock is still held at every unlink: a send asking for
+    the sends lock just then, as here on a descriptor of its own, is refused."""
+    import anyio
+    import sent_log
+    log = make_log(tmp_path)
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(log.path), sent_log.request_lock(log.path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    a_send_was_refused = []
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if os.path.dirname(str(path)) == str(tmp_path / sent_log.SEND_IDS_DIR):
+            fd = os.open(tmp_path / sent_log.SENDS_LOCK_NAME, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                a_send_was_refused.append(False)
+            except BlockingIOError:
+                a_send_was_refused.append(True)
+            finally:
+                os.close(fd)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    log.cleanup()
+    assert a_send_was_refused == [True, True]
+    assert _request_lock_files(tmp_path) == []
+
+
+def test_start_up_removes_the_request_lock_files_when_no_send_runs(tmp_path):
+    """A server process rarely lives the day the cleanup timer waits, so each
+    one also sweeps once as it builds its log."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(path), sent_log.request_lock(path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    assert len(_request_lock_files(tmp_path)) == 2
+    sent_log.SentLog(path)
+    assert _request_lock_files(tmp_path) == []        # the folder itself stays
+
+
+def test_start_up_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
+    """Another server process starts while this one sends: it deletes
+    nothing, and the lock file is still the one the send holds."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+
+    async def a_send_meets_a_start_up():
+        async with sent_log.sending(path), sent_log.request_lock(path, "r-1"):
+            before = _request_lock_files(tmp_path)
+            sent_log.SentLog(path)
+            after = _request_lock_files(tmp_path)
+            fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / after[0], os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            return before, after
+
+    before, after = anyio.run(a_send_meets_a_start_up)
+    assert len(before) == 1 and after == before
+
+
+def test_start_up_with_no_request_lock_files_makes_no_sends_lock(tmp_path):
+    """Nothing to sweep, nothing to lock: a log built in a folder no send has
+    used leaves only its own lock there."""
+    make_log(tmp_path)
+    assert sorted(os.listdir(tmp_path)) == ["sent_log.lock"]
+
+
+# --- only a log that does not parse is corrupt; one that cannot be read is
+# --- left alone, and nothing is sent on the strength of it
+
+def _receipt_on_disk(tmp_path):
+    log = make_log(tmp_path)
+    log.record("req-1", "msg-abc", "a@example.org", "Hello")
+    return log, (tmp_path / "sent_log.json").read_bytes()
+
+
+def _refuse_to_open(monkeypatch, path, error):
+    """Opening the log at `path` fails with `error`, as it does when the
+    process is out of descriptors or the disk answers an I/O error."""
+    import sent_log
+
+    def refuse(file, *args, **kwargs):
+        if str(file) == str(path):
+            raise error
+        return open(file, *args, **kwargs)
+
+    monkeypatch.setattr(sent_log, "open", refuse, raising=False)
+
+
+def _corrupt_files(tmp_path):
+    return [name for name in os.listdir(tmp_path) if ".corrupt." in name]
+
+
+_READ_ERRORS = [OSError(5, "Input/output error"), OSError(24, "Too many open files"),
+                PermissionError(13, "Permission denied")]
+
+
+@pytest.mark.parametrize("error", _READ_ERRORS, ids=["EIO", "EMFILE", "EACCES"])
+def test_a_log_that_cannot_be_read_is_not_corrupt(tmp_path, monkeypatch, error):
+    """It used to be renamed to .corrupt, and the check then answered
+    "never sent": every retry sent again."""
+    log, on_disk = _receipt_on_disk(tmp_path)
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", error)
+        with pytest.raises(OSError) as raised:
+            log.check("req-1", "a@example.org", "Hello")
+        assert raised.value.errno == error.errno
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_a_log_whose_stat_fails_is_not_an_empty_log(tmp_path, monkeypatch):
+    """`os.path.exists` answers False when the stat fails for any reason, and
+    the log was then read as empty. It is opened without asking first."""
+    log, _ = _receipt_on_disk(tmp_path)
+    exists = os.path.exists
+    monkeypatch.setattr(os.path, "exists",
+                        lambda path: str(path) != log.path and exists(path))
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_a_log_that_is_not_there_is_an_empty_log(tmp_path):
+    log = make_log(tmp_path)
+    assert log.check("req-1", "a@example.org", "Hello") is None
+    assert _corrupt_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("content", [b'{"req-1": {"message_id": "msg-a', b"[]", b'"text"',
+                                     b"null", b"\xff\xfe\x00"],
+                         ids=["truncated", "list", "string", "null", "not-utf-8"])
+def test_a_log_that_does_not_parse_is_set_aside(tmp_path, content):
+    (tmp_path / "sent_log.json").write_bytes(content)
+    log = make_log(tmp_path)
+    assert log.check("req-1", "a@example.org", "Hello") is None
+    [corrupt] = _corrupt_files(tmp_path)
+    assert (tmp_path / corrupt).read_bytes() == content
+    log.record("req-1", "msg-abc", "a@example.org", "Hello")
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_record_does_not_replace_a_log_it_cannot_read(tmp_path, monkeypatch):
+    """The receipts already there are worth more than the new one: the
+    caller reports that the log was not written."""
+    log, on_disk = _receipt_on_disk(tmp_path)
+    _refuse_to_open(monkeypatch, tmp_path / "sent_log.json", OSError(5, "Input/output error"))
+    with pytest.raises(OSError):
+        log.record("req-2", "msg-def", "a@example.org", "Later")
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+
+
+def test_a_log_that_cannot_be_read_at_start_up_is_left_alone(tmp_path, monkeypatch):
+    from sent_log import SentLog
+    _, on_disk = _receipt_on_disk(tmp_path)
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", OSError(24, "Too many open files"))
+        log = SentLog(str(tmp_path / "sent_log.json"))
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    assert log.check("req-1", "a@example.org", "Hello") == "msg-abc"
+
+
+def test_cleanup_skips_a_log_it_cannot_read(tmp_path, monkeypatch):
+    """The cleanup runs on a timer thread that reschedules itself after each
+    run: an error out of it would end the cleanups for good."""
+    from datetime import datetime, timezone, timedelta
+    log = make_log(tmp_path)
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+    (tmp_path / "sent_log.json").write_text(json.dumps({
+        "req-old": {"message_id": "old-id", "timestamp": old, "to": "a@example.org",
+                    "subject": "Old"}}))
+    on_disk = (tmp_path / "sent_log.json").read_bytes()
+    with monkeypatch.context() as patched:
+        _refuse_to_open(patched, tmp_path / "sent_log.json", OSError(5, "Input/output error"))
+        log.cleanup()
+    assert _corrupt_files(tmp_path) == []
+    assert (tmp_path / "sent_log.json").read_bytes() == on_disk
+    log.cleanup()
+    assert json.loads((tmp_path / "sent_log.json").read_text()) == {}

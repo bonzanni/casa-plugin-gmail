@@ -657,7 +657,7 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path
         return json.loads(erased.content[0].text), json.loads((await send).content[0].text)
 
     erased, sent = asyncio.run(scenario())
-    assert erased["erasure"] == "incomplete" and "being sent" in erased["report"]
+    assert erased["erasure"] == "incomplete" and "sending an email or saving an attachment" in erased["report"]
     assert sent == {"message_id": "sent-1", "already_sent": False}
     assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": True}
     assert google.sent == ["send_message"]
@@ -778,6 +778,106 @@ def test_a_send_holds_the_sends_lock_before_it_waits_its_turn(served, google, mo
     assert seen == [False]
 
 
+def test_a_request_lock_is_only_taken_under_the_sends_lock(served, google, monkeypatch):
+    """An erase and the daily cleanup delete the request lock files while
+    they hold the sends lock exclusively. That is safe only because a send
+    never has one of those files open without holding the sends lock."""
+    import sent_log
+    seen = []
+    real = sent_log.request_lock
+
+    def observed(path, request_id):
+        with sent_log.no_send_running(path) as free:
+            seen.append(free)
+        return real(path, request_id)
+    monkeypatch.setattr(sent_log, "request_lock", observed)
+    call("send_message", SEND | {"request_id": "r-1"})
+    assert seen == [False]
+
+
+def _request_lock_fails(patched, step, tmp_path):
+    """The request_id's lock file cannot be made, opened or locked. Returns
+    what each descriptor refused its lock was open on, by descriptor."""
+    refused = {}
+    import fcntl
+    import os
+    import sent_log
+    folder = str(tmp_path / sent_log.SEND_IDS_DIR)
+    if step == "makedirs":
+        real_makedirs = os.makedirs
+
+        def makedirs(name, *args, **kwargs):
+            if str(name) == folder:
+                raise OSError(28, "No space left on device")
+            return real_makedirs(name, *args, **kwargs)
+        patched.setattr(os, "makedirs", makedirs)
+    elif step == "open":
+        real_open = os.open
+
+        def os_open(path, *args, **kwargs):
+            if str(path).startswith(folder + os.sep):
+                raise OSError(24, "Too many open files")
+            return real_open(path, *args, **kwargs)
+        patched.setattr(os, "open", os_open)
+    else:
+        class Fcntl:
+            def __getattr__(self, attribute):
+                return getattr(fcntl, attribute)
+
+            def flock(self, fd, operation):
+                if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                    refused[fd] = os.fstat(fd)
+                    raise OSError(37, "No locks available")
+                return fcntl.flock(fd, operation)
+        patched.setattr(sent_log, "fcntl", Fcntl())
+    return refused
+
+
+def _still_open_on(fd, file) -> bool:
+    """Whether descriptor `fd` is still open on `file` (an os.stat_result)."""
+    import os
+    try:
+        return os.path.samestat(os.fstat(fd), file)
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("from_address", ["", "alias@example.com"])
+@pytest.mark.parametrize("step,reason", [("makedirs", "No space left on device"),
+                                         ("open", "Too many open files"),
+                                         ("flock", "No locks available")])
+def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monkeypatch,
+                                                            tmp_path, step, reason,
+                                                            from_address):
+    """Without the lock, another session may be sending this request_id
+    right now. The call fails before anything is sent and says why, and it
+    lets go of the sends lock and of this process's lock for the request_id:
+    an erase can run, and the same request_id is sent by the next call."""
+    import sent_log
+    arguments = SEND | {"request_id": "r-1"} | (
+        {"from_address": from_address} if from_address else {})
+    served._client.send_email.return_value = "rest-1"
+    with monkeypatch.context() as patched:
+        refused = _request_lock_fails(patched, step, tmp_path)
+        text = call_error("send_message", arguments)
+    # The descriptor refused its lock is closed, not left open on the lock
+    # file: each failure would otherwise cost the process one descriptor.
+    assert len(refused) == (1 if step == "flock" else 0)
+    assert [fd for fd, file in refused.items() if _still_open_on(fd, file)] == []
+    assert "lock for this request_id could not be taken" in text
+    assert reason in text and "Nothing was sent" in text
+    assert google.calls() == [] and served._client.send_email.call_count == 0
+    assert not (tmp_path / "sent_log.json").exists()
+    assert served._send_locks == {}
+    with sent_log.no_send_running(served._log.path) as free:
+        assert free
+    first = call("send_message", arguments)
+    assert first["already_sent"] is False
+    assert call("send_message", arguments) == {"message_id": first["message_id"],
+                                               "already_sent": True}
+    assert len(google.sent) + served._client.send_email.call_count == 1
+
+
 def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeypatch):
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
@@ -787,6 +887,63 @@ def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeyp
     assert "sent log could not be written" in out["note"]
     assert "send it again" in out["note"]
     assert google.sent == ["send_message"]
+
+
+class _OpensButDoesNotRead:
+    """A file that opened and then fails every read with an I/O error."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def __enter__(self):
+        self._file.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._file.__exit__(*exc)
+
+    def read(self, *args):
+        raise OSError(5, "Input/output error")
+
+
+@pytest.mark.parametrize("fault", ["open", "read"])
+@pytest.mark.parametrize("from_address", ["", "alias@example.com"])
+def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatch, tmp_path,
+                                                       from_address, fault):
+    """A log that could not be opened (no descriptor left, an I/O error) used
+    to be renamed to .corrupt and read as empty, so a retry was sent again.
+    The call now fails before anything is sent, and the log stays. The same
+    holds when the log opens and the read then fails."""
+    import sent_log
+    arguments = SEND | {"request_id": "r-1"} | (
+        {"from_address": from_address} if from_address else {})
+    served._client.send_email.return_value = "rest-1"
+    first = call("send_message", arguments)
+    assert first["already_sent"] is False
+    log = tmp_path / "sent_log.json"
+    on_disk = log.read_bytes()
+
+    faults = []
+
+    def refuse(file, *args, **kwargs):
+        if str(file) != str(log):
+            return open(file, *args, **kwargs)
+        faults.append(fault)
+        if fault == "open":
+            raise OSError(5, "Input/output error")
+        return _OpensButDoesNotRead(open(file, *args, **kwargs))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sent_log, "open", refuse, raising=False)
+        text = call_error("send_message", arguments)
+    assert faults == [fault]
+    assert "sent log could not be read" in text and "Nothing was sent" in text
+    assert len(google.sent) + served._client.send_email.call_count == 1
+    assert log.read_bytes() == on_disk
+    assert [p.name for p in tmp_path.iterdir() if ".corrupt." in p.name] == []
+    assert call("send_message", arguments) == {"message_id": first["message_id"],
+                                               "already_sent": True}
+    assert len(google.sent) + served._client.send_email.call_count == 1
 
 
 # ── setup_gmail on the credential the Google tools use (final review A6, A7) ─

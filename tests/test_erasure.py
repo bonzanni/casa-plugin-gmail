@@ -145,7 +145,7 @@ def test_a_send_holding_the_sends_lock_stops_the_erase(tmp_path, keep_sign_in):
         before = _names(tmp_path)
         result = erasure.erase(store, keep_sign_in=keep_sign_in)
         assert result["erasure"] == "incomplete"
-        assert "being sent" in result["report"]
+        assert "sending an email or saving an attachment" in result["report"]
         assert _names(tmp_path) == before
     finally:
         os.close(send)
@@ -153,6 +153,111 @@ def test_a_send_holding_the_sends_lock_stops_the_erase(tmp_path, keep_sign_in):
     assert result["erasure"] == "complete", result["report"]
     assert not (tmp_path / "sent_log.json").exists()
     assert (tmp_path / sent_log.SENDS_LOCK_NAME).exists()
+
+
+def _a_send(path, request_id, during=lambda: None):
+    """What a send holds over the log at `path`: the sends lock, then its
+    request_id's lock file. `during` runs while it holds both."""
+    import anyio
+
+    async def send():
+        async with sent_log.sending(path), sent_log.request_lock(path, request_id):
+            return during()
+
+    return anyio.run(send)
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_both_erases_delete_the_request_lock_files(tmp_path, keep_sign_in):
+    """send-ids/ is not one of the lock files an erase keeps: the erase holds
+    the sends lock exclusively, so no send has a file in it open."""
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    assert len(_names(tmp_path / sent_log.SEND_IDS_DIR)) == 1
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / sent_log.SEND_IDS_DIR).exists()
+    kept = ["oauth_token.json", "pending_notices.json"] if keep_sign_in else [EPOCH_NAME]
+    assert _names(tmp_path) == sorted(_LOCKS + kept)
+    # A later send makes the folder again.
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    assert len(_names(tmp_path / sent_log.SEND_IDS_DIR)) == 1
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_the_report_names_the_data_deleted_and_not_the_request_lock_folder(tmp_path,
+                                                                           keep_sign_in):
+    """send-ids/ is the plugin's own lock folder, not something the user
+    stored: the report's list is of their data."""
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / sent_log.SEND_IDS_DIR).exists()
+    assert sent_log.SEND_IDS_DIR not in result["report"]
+    assert "Deleted attachments, " in result["report"] and "sent_log.json" in result["report"]
+
+
+def test_an_erase_that_deleted_only_the_request_lock_folder_says_there_was_no_data(tmp_path):
+    store = TokenStore(str(tmp_path))
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    assert _names(tmp_path) == sorted([sent_log.SEND_IDS_DIR, sent_log.SENDS_LOCK_NAME])
+    result = erasure.erase(store, keep_sign_in=True)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / sent_log.SEND_IDS_DIR).exists()
+    assert "There was no stored Gmail data to delete." in result["report"]
+    assert "Deleted" not in result["report"] and sent_log.SEND_IDS_DIR not in result["report"]
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_a_request_lock_folder_that_cannot_be_deleted_is_incomplete_and_named(
+        tmp_path, monkeypatch, keep_sign_in):
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    real_remove = erasure._remove
+
+    def remove(path):
+        if path.name == sent_log.SEND_IDS_DIR:
+            raise PermissionError(13, "Permission denied")
+        real_remove(path)
+
+    monkeypatch.setattr(erasure, "_remove", remove)
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "incomplete"
+    assert f"Could not delete: {sent_log.SEND_IDS_DIR} (Permission denied)." in result["report"]
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_a_request_lock_folder_still_there_after_the_walk_is_incomplete_and_named(
+        tmp_path, monkeypatch, keep_sign_in):
+    """Left out of the "Deleted" list, never out of the final look at what
+    is left: "complete" still means nothing but the kept files remains."""
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    real_remove = erasure._remove
+
+    def remove(path):
+        if path.name != sent_log.SEND_IDS_DIR:        # reports no error, deletes nothing
+            real_remove(path)
+
+    monkeypatch.setattr(erasure, "_remove", remove)
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "incomplete"
+    assert f"Could not delete: {sent_log.SEND_IDS_DIR}." in result["report"]
+    assert (tmp_path / sent_log.SEND_IDS_DIR).is_dir()
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_an_erase_under_a_send_leaves_its_request_lock_file(tmp_path, keep_sign_in):
+    store = _populated(tmp_path)
+
+    def erase():
+        before = _names(tmp_path / sent_log.SEND_IDS_DIR)
+        return before, erasure.erase(store, keep_sign_in=keep_sign_in)
+
+    before, result = _a_send(str(tmp_path / "sent_log.json"), "r-1", erase)
+    assert result["erasure"] == "incomplete"
+    assert len(before) == 1 and _names(tmp_path / sent_log.SEND_IDS_DIR) == before
 
 
 def test_a_send_waits_while_an_erase_holds_the_sends_lock(tmp_path):
@@ -419,3 +524,184 @@ def test_a_second_server_process_cannot_write_erased_history_back(tmp_path):
     a.forget()
     b.record("r2", "m2", "b@example.com", "after")
     assert set(json.loads((tmp_path / "sent_log.json").read_text())) == {"r2"}
+
+
+# ── an attachment save and an erase (#31) ──────────────────────────────────
+#
+# save_attachment writes under the data folder, so it holds the sends lock
+# (shared) from before it looks at its destination until the file is
+# written. An erase meanwhile, in any server process, erases nothing and
+# reports incomplete; a save that starts during an erase waits for it.
+
+@pytest.fixture
+def saving(monkeypatch, tmp_path):
+    """The server in service on tmp_path/data, with a downloaded attachment
+    in Casa's handoff folder (outside the data folder) ready to save."""
+    import casa_handoff
+    from attachments import AttachmentManager
+    data, handoff = tmp_path / "data", tmp_path / "handoff"
+    data.mkdir()
+    handoff.mkdir(mode=0o770)
+    monkeypatch.setenv(casa_handoff.HANDOFF_ENV, str(handoff))
+    server, auth, log = _server_on(monkeypatch, data)
+    monkeypatch.setattr(server, "_require_auth", lambda: None)   # in service
+    monkeypatch.setattr(server, "_att", AttachmentManager(str(data)))
+    source = casa_handoff.publish("gmail", "invoice.pdf", data=b"%PDF")["path"]
+    return server, data, source
+
+
+@pytest.mark.parametrize("eraser", ["erase_gmail_data", "erase_gmail"])
+def test_an_erase_during_an_attachment_save_is_incomplete(saving, monkeypatch, eraser):
+    """An erase used to run between a save's checks and its write, as one in
+    another session could: it deleted saved/, reported complete, and the
+    save then wrote its file back."""
+    server, data, source = saving
+    erased = []
+    validate = server._att.validate_save_destination
+
+    def validate_then_erase(destination):
+        resolved = validate(destination)
+        erased.append(json.loads(getattr(server, eraser)()))
+        return resolved
+
+    with monkeypatch.context() as patched:
+        patched.setattr(server._att, "validate_save_destination", validate_then_erase)
+        out = json.loads(server.save_attachment(source, "tax/invoice.pdf"))
+    assert [e["erasure"] for e in erased] == ["incomplete"]
+    assert "sending an email or saving an attachment" in erased[0]["report"]
+    assert out == {"path": str(data / "saved" / "tax" / "invoice.pdf")}
+    assert (data / "saved" / "tax" / "invoice.pdf").read_bytes() == b"%PDF"
+    # Run again once the save is done, the same erase completes.
+    again = json.loads(getattr(server, eraser)())
+    assert again["erasure"] == "complete", again["report"]
+    assert not (data / "saved").exists()
+
+
+def test_an_erase_just_before_a_save_writes_its_file_is_incomplete(saving, monkeypatch):
+    """The save's hold on the sends lock lasts until the file is written,
+    not only while it checks the destination: an erase that arrives as the
+    save is about to make the destination's folder, or to open the file,
+    erases nothing."""
+    import attachments
+    server, data, source = saving
+    destination = data / "saved" / "tax" / "invoice.pdf"
+    erased = []
+    real_makedirs = os.makedirs
+
+    def erase(at):
+        erased.append((at, json.loads(server.erase_gmail_data())["erasure"]))
+
+    def makedirs_after_an_erase(name, *args, **kwargs):
+        if str(name) == str(destination.parent):
+            erase("before the folder is made")
+        return real_makedirs(name, *args, **kwargs)
+
+    def open_after_an_erase(file, mode="r", *args, **kwargs):
+        if str(file) == str(destination) and "w" in mode:
+            erase("before the file is opened")
+        return open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "makedirs", makedirs_after_an_erase)
+        patched.setattr(attachments, "open", open_after_an_erase, raising=False)
+        try:
+            server.save_attachment(source, "tax/invoice.pdf")
+        finally:
+            assert erased == [("before the folder is made", "incomplete"),
+                              ("before the file is opened", "incomplete")][:len(erased)]
+    assert len(erased) == 2
+    assert destination.read_bytes() == b"%PDF"
+
+
+def test_an_attachment_save_holds_the_sends_lock_shared(saving, monkeypatch):
+    """Shared, as a send holds it, never exclusive: a send in this process
+    that is waiting for Google holds the lock shared and needs the event
+    loop to finish, and the save runs on that loop. A save that asked for
+    the lock exclusively would wait for that send for ever."""
+    import fcntl
+    server, data, source = saving
+    seen = {}
+    validate = server._att.validate_save_destination
+
+    def probe(name, operation):
+        fd = os.open(data / sent_log.SENDS_LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            seen[name] = "granted"
+        except BlockingIOError:
+            seen[name] = "refused"
+        finally:
+            os.close(fd)
+
+    def validate_while_others_ask(destination):
+        probe("an erase (exclusive)", fcntl.LOCK_EX)
+        probe("a send (shared)", fcntl.LOCK_SH)
+        return validate(destination)
+
+    monkeypatch.setattr(server._att, "validate_save_destination", validate_while_others_ask)
+    server.save_attachment(source, "tax/invoice.pdf")
+    assert seen == {"an erase (exclusive)": "refused", "a send (shared)": "granted"}
+
+
+@pytest.mark.parametrize("refused", ["a destination outside saved/",
+                                     "a destination that exists",
+                                     "a source that is not a download"])
+def test_a_save_that_is_refused_lets_go_of_the_sends_lock(saving, refused):
+    """The server lives on after a save it refused. Still holding the sends
+    lock, it would stop every erase from then on."""
+    server, data, source = saving
+    if refused == "a destination outside saved/":
+        arguments, error = (source, "../../elsewhere.pdf"), ValueError
+    elif refused == "a destination that exists":
+        server.save_attachment(source, "tax/invoice.pdf")
+        arguments, error = (source, "tax/invoice.pdf"), FileExistsError
+    else:
+        arguments, error = (str(data / "sent_log.json"), "tax/invoice.pdf"), ValueError
+    with pytest.raises(error):
+        server.save_attachment(*arguments)
+    with sent_log.no_send_running(str(data / "sent_log.json")) as free:
+        assert free
+    erased = json.loads(server.erase_gmail_data())
+    assert erased["erasure"] == "complete", erased["report"]
+
+
+def test_an_attachment_save_waits_for_an_erase_and_writes_after_its_report(saving,
+                                                                           monkeypatch):
+    """The other way round: a save that starts while an erase walks the
+    folder waits for it. The erase's report was true when it was given, and
+    the file is written afterwards, into the erased folder."""
+    server, data, source = saving
+    destination = data / "saved" / "tax" / "invoice.pdf"
+    walking, go_on = threading.Event(), threading.Event()
+    seen, erased, saved = {}, {}, {}
+    real_erase = erasure._erase
+
+    def walk_held_open(*args):
+        walking.set()
+        go_on.wait(_WAIT)
+        result = real_erase(*args)
+        # Still under the erase's hold on the sends lock.
+        seen["the file was there when the erase reported"] = destination.exists()
+        return result
+
+    monkeypatch.setattr(erasure, "_erase", walk_held_open)
+    eraser = threading.Thread(
+        target=lambda: erased.update(json.loads(server.erase_gmail_data())), daemon=True)
+    saver = threading.Thread(
+        target=lambda: saved.update(json.loads(
+            server.save_attachment(source, "tax/invoice.pdf"))), daemon=True)
+    try:
+        eraser.start()
+        assert walking.wait(_WAIT)
+        saver.start()
+        saver.join(0.3)
+        assert saver.is_alive() and not destination.exists(), "the save did not wait"
+    finally:
+        go_on.set()
+        eraser.join(_WAIT)
+        saver.join(_WAIT)
+    assert not eraser.is_alive() and not saver.is_alive()
+    assert erased["erasure"] == "complete", erased["report"]
+    assert seen == {"the file was there when the erase reported": False}
+    assert saved == {"path": str(destination)}
+    assert destination.read_bytes() == b"%PDF"
