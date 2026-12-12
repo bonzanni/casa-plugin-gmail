@@ -104,8 +104,8 @@ def test_a_symlink_is_removed_not_followed(world, tmp_path):
 def test_a_sign_in_step_that_outlasts_the_erases_wait_erases_nothing(world, monkeypatch):
     """A sign-in step in another session holds the sign-in lock for longer
     than the erase waits for it. Nothing is erased, the sent log in memory
-    is not forgotten, and the sends lock the erase took on the way is let
-    go: a send can start."""
+    is not forgotten, and the erase never asked for the sends lock: a send
+    can start."""
     data = _populated(world)
     monkeypatch.setattr(erasure, "ERASE_LOCK_WAIT_S", 0.2)
     ran = []
@@ -115,7 +115,7 @@ def test_a_sign_in_step_that_outlasts_the_erases_wait_erases_nothing(world, monk
         result = world.erase(keep_sign_in=False, before_delete=lambda: ran.append(1))
     assert result == {"erasure": "incomplete", "report": T.erase_busy}
     assert ran == []
-    assert _names(data) == sorted(set(before) | {sent_log.SENDS_LOCK_NAME})
+    assert _names(data) == before
     assert world.store.epoch() == 0
     with sent_log.no_send_running(str(data / "sent_log.json")) as free:
         assert free

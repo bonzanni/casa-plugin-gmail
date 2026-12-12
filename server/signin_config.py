@@ -38,11 +38,13 @@ def _account(credentials) -> str:
 
 
 def _no_send_running(data_dir: Path):
-    """Entered first by every erase and tried once: the sends lock,
-    exclusively. A send holds that lock shared from before it waits its turn
-    for its request_id until its receipt is written, and a tool holds it
-    while it writes a file under the data directory. So an erase never runs
-    under either, in any session: it changes nothing and says so."""
+    """Tried once by every erase, under the sign-in lock and before it
+    changes anything: the sends lock, exclusively. Never waited for, and
+    never asked for while the erase waits for a sign-in step, so that wait
+    holds up no send. A send holds that lock shared from before it waits its
+    turn for its request_id until its receipt is written, and a tool holds
+    it while it writes a file under the data directory. So an erase never
+    runs under either, in any session: it changes nothing and says so."""
     return sent_log.no_send_running(str(data_dir / SENT_LOG_NAME))
 
 

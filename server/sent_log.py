@@ -58,9 +58,10 @@ async def sending(path: str):
     """Held by a send over the log at `path` while it may still write a
     receipt, in any process. Taken before the send first yields to the event
     loop, so an erase scheduled after it on the same loop cannot overtake it.
-    Waits (off the event loop) only while an erase holds it: the erase's wait
-    of a few seconds at most for a sign-in step in another session, then a
-    file walk."""
+    Waits (off the event loop) only while an erase or a sweep of the request
+    lock files holds it exclusively, for file operations only: an erase tries
+    the sends lock once, under the sign-in lock, and holds it for its file
+    walk; it never holds it while it waits for a sign-in step."""
     fd = _sends_lock_fd(path)
     try:
         try:
@@ -83,12 +84,12 @@ def writing(path: str):
 
     Waits, on the calling thread, while an erase or a sweep of the request
     lock files (at a server's start-up, and daily) holds the lock
-    exclusively. The sweep is file operations only; an erase holds it for a
-    file walk, and before that for the few seconds at most it waits for a
-    sign-in step in another session. The tools run on the event-loop thread
-    (server._tool), so the loop stands still for that wait; an erase in this
-    same process runs on that thread too, and so is never what this waits
-    for."""
+    exclusively. Both are file operations only: an erase tries the sends
+    lock once, under the sign-in lock, and holds it for its file walk; it
+    never holds it while it waits for a sign-in step. The tools run on the
+    event-loop thread (server._tool), so the loop stands still for that
+    wait; an erase in this same process runs on that thread too, and so is
+    never what this waits for."""
     fd = _sends_lock_fd(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
