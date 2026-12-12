@@ -921,3 +921,8 @@ def test_readme_says_to_restart_every_session_after_changing_the_oauth_client():
             "still running with the old client can neither use nor safely handle the "
             "new client's sign-in") in text
 
+
+def test_readme_empty_collect_entry_carries_the_erase_condition():
+    text = " ".join(_read(README).split())
+    entry = text.split("**`No authorization result was waiting …`**")[1].split("**`")[0]
+    assert "only if Gmail has not been erased since it was created" in entry

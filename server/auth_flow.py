@@ -420,9 +420,10 @@ def collect_pass(auth, cb) -> dict:
             "No authorization result was waiting — nothing was collected. This "
             "does NOT confirm that Gmail authorization succeeded. If you were "
             "expecting a result, open the link you were already given and "
-            "complete it; if that link is gone, run setup_gmail — it reports "
-            "already_pending until the outstanding link expires, and mints a "
-            "fresh one after that."
+            "complete it, but only if Gmail has not been erased since it was "
+            "created; otherwise run setup_gmail. If that link is gone, run "
+            "setup_gmail too — it reports already_pending until the "
+            "outstanding link expires, and mints a fresh one after that."
         )
     return out
 

@@ -940,6 +940,11 @@ def test_an_empty_pass_says_plainly_that_nothing_was_waiting(tmp_path):
     assert out["promoted"] is False
     assert out["messages"], "an empty pass must not be silent"
     assert any("does NOT confirm" in m for m in out["messages"])
+    # A link from before an erase cannot connect: it is used only if Gmail
+    # was not erased since it was created, as setup_gmail says.
+    text = " ".join(out["messages"])
+    assert "only if Gmail has not been erased since it was created" in text
+    assert "otherwise run setup_gmail" in text
 
 
 def test_contended_lock_is_a_noop(tmp_path):
