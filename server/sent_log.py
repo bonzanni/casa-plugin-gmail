@@ -38,10 +38,11 @@ def _lock_path(path: str) -> str:
 
 
 # Every send holds this file shared, from before it waits its turn for its
-# request_id until its receipt is written, and so does a tool while it writes
-# a file under the data folder (`writing`); an erase must hold it exclusively,
-# and only tries (see signin_config.py). Never deleted: a new file would be a
-# second, separate lock.
+# request_id until its receipt is written, and so does a tool while it takes
+# an attachment out some other way (`writing`): into a file under the data
+# folder, or to Casa. Each checks the sign-in again once it holds the lock.
+# An erase must hold it exclusively, and only tries (see signin_config.py).
+# Never deleted: a new file would be a second, separate lock.
 SENDS_LOCK_NAME = "sends.lock"
 
 
@@ -61,7 +62,13 @@ async def sending(path: str):
     Waits (off the event loop) only while an erase or a sweep of the request
     lock files holds it exclusively, for file operations only: an erase tries
     the sends lock once, under the sign-in lock, and holds it for its file
-    walk; it never holds it while it waits for a sign-in step."""
+    walk; it never holds it while it waits for a sign-in step.
+
+    The send passed its sign-in check before it asked for this lock, and an
+    erase in another process may have been served the lock first. So the
+    send checks the sign-in again as its first step under the lock
+    (server._send_once): a full erase raises the erase count only once it
+    holds this lock, and that check reads the count at every call."""
     fd = _sends_lock_fd(path)
     try:
         try:
@@ -75,12 +82,22 @@ async def sending(path: str):
 
 @contextmanager
 def writing(path: str):
-    """Held by a tool while it writes a file under the data folder of the
-    log at `path`, from before its first look at the destination until the
-    file is written: the sends lock, shared, as a send holds it. An erase in
-    any server process then either ran before the write or erases nothing
-    and reports incomplete; it never reports complete with the file on its
-    way back.
+    """Held by a tool while it takes an attachment out of Gmail: the sends
+    lock beside the log at `path`, shared, as a send holds it. save_attachment
+    holds it from before its first look at the destination until the file is
+    written under the data folder; download_attachment and
+    send_attachment_to_chat from before they ask Gmail for the attachment
+    until it is published in Casa's hand-off folder, or handed to Casa. An
+    erase in any server process then either ran before the tool had the lock,
+    or erases nothing and reports incomplete; it never reports complete with
+    the tool in the middle of its work.
+
+    The tool passed its sign-in check before it asked for this lock, so it
+    checks the sign-in again as its first step under it. An erase that ran
+    before has finished by then. After a full one that check refuses the
+    tool: nothing is fetched, written or handed over. A data-only erase
+    keeps the sign-in, and the tool goes on; a file it saves is then written
+    after the erase's report, into the erased folder.
 
     Waits, on the calling thread, while an erase or a sweep of the request
     lock files (at a server's start-up, and daily) holds the lock
@@ -101,9 +118,13 @@ def writing(path: str):
 @contextmanager
 def no_send_running(path: str):
     """Yield True holding the sends lock exclusively, so no send over the log
-    at `path` starts, waits or records, and no tool writes a file under its
-    data folder (`writing`), until this ends; False at once if any of them,
-    in any process, holds it."""
+    at `path` waits its turn, sends or records, and no tool saves an
+    attachment or hands one to Casa (`writing`), until this ends; False at
+    once if any of them, in any process, holds it.
+
+    Work that asks for the lock meanwhile waits for it, having passed its
+    sign-in check already; it checks the sign-in again when it gets the
+    lock."""
     fd = _sends_lock_fd(path)
     try:
         try:
@@ -434,7 +455,8 @@ class SentLog:
         self._remove_request_locks()
 
     def _remove_request_locks(self):
-        """Delete every request lock file, if no send or save is running in
+        """Delete every request lock file, if nothing holds the sends lock
+        (no send, and no save or hand-over of an attachment, is running) in
         any server process; otherwise none, until the next run. Only the
         holder of the sends lock exclusive may delete them (see
         `SEND_IDS_DIR`), and the lock is only tried, never waited for; the

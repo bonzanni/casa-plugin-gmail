@@ -128,12 +128,13 @@ def test_an_erase_first_takes_the_sends_lock_exclusively_and_only_tries(tmp_path
         assert _locked(sends, fcntl.LOCK_SH), "a send could start under the erase"
     assert not _locked(sends, fcntl.LOCK_EX)
 
-    # While a send or an attachment save holds it, the erase is told at once.
+    # While a send, an attachment save or a hand-over of one holds it, the
+    # erase is told at once.
     with sent_log.writing(str(tmp_path / SENT_LOG_NAME)):
         with CONFIG.erase.outer_context(tmp_path) as free:
             assert free is False
     assert CONFIG.erase.outer_busy_text == (
-        "Gmail is sending an email or saving an attachment right now")
+        "Gmail is sending an email, or saving or handing over an attachment, right now")
 
 
 def test_an_erase_walks_under_the_sent_logs_own_lock(tmp_path):
