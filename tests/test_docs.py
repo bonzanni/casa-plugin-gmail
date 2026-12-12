@@ -913,3 +913,11 @@ def test_skill_covers_an_empty_missing_permissions_list():
     skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
     item = skill.split("`status` of `permissions_update_needed`")[1].split("`status` of")[0]
     assert "If `missing_permissions` is empty, Google did not say which permission it refused" in item
+
+
+def test_readme_says_to_restart_every_session_after_changing_the_oauth_client():
+    text = " ".join(_read(README).split())
+    assert ("restart every casa session that uses Gmail before using Gmail: a session "
+            "still running with the old client can neither use nor safely handle the "
+            "new client's sign-in") in text
+
