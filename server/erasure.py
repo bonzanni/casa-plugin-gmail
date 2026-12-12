@@ -146,7 +146,11 @@ def _erase(store, data_dir: Path, keep_sign_in: bool, before_delete) -> dict:
                     continue
                 try:
                     _remove(entry)
-                    removed.append(entry.name)
+                    # The report lists the data deleted; the request_ids'
+                    # lock folder is the plugin's own, so it is deleted
+                    # without a mention. Left behind, it is named below.
+                    if entry.name != sent_log.SEND_IDS_DIR:
+                        removed.append(entry.name)
                 except OSError as exc:
                     errors.append(f"{entry.name} ({exc.strerror or exc})")
             # The lock files themselves stay: they are empty, and unlinking

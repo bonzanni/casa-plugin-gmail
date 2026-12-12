@@ -185,6 +185,69 @@ def test_both_erases_delete_the_request_lock_files(tmp_path, keep_sign_in):
 
 
 @pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_the_report_names_the_data_deleted_and_not_the_request_lock_folder(tmp_path,
+                                                                           keep_sign_in):
+    """send-ids/ is the plugin's own lock folder, not something the user
+    stored: the report's list is of their data."""
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / sent_log.SEND_IDS_DIR).exists()
+    assert sent_log.SEND_IDS_DIR not in result["report"]
+    assert "Deleted attachments, " in result["report"] and "sent_log.json" in result["report"]
+
+
+def test_an_erase_that_deleted_only_the_request_lock_folder_says_there_was_no_data(tmp_path):
+    store = TokenStore(str(tmp_path))
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    assert _names(tmp_path) == sorted([sent_log.SEND_IDS_DIR, sent_log.SENDS_LOCK_NAME])
+    result = erasure.erase(store, keep_sign_in=True)
+    assert result["erasure"] == "complete", result["report"]
+    assert not (tmp_path / sent_log.SEND_IDS_DIR).exists()
+    assert "There was no stored Gmail data to delete." in result["report"]
+    assert "Deleted" not in result["report"] and sent_log.SEND_IDS_DIR not in result["report"]
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_a_request_lock_folder_that_cannot_be_deleted_is_incomplete_and_named(
+        tmp_path, monkeypatch, keep_sign_in):
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    real_remove = erasure._remove
+
+    def remove(path):
+        if path.name == sent_log.SEND_IDS_DIR:
+            raise PermissionError(13, "Permission denied")
+        real_remove(path)
+
+    monkeypatch.setattr(erasure, "_remove", remove)
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "incomplete"
+    assert f"Could not delete: {sent_log.SEND_IDS_DIR} (Permission denied)." in result["report"]
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
+def test_a_request_lock_folder_still_there_after_the_walk_is_incomplete_and_named(
+        tmp_path, monkeypatch, keep_sign_in):
+    """Left out of the "Deleted" list, never out of the final look at what
+    is left: "complete" still means nothing but the kept files remains."""
+    store = _populated(tmp_path)
+    _a_send(str(tmp_path / "sent_log.json"), "r-1")
+    real_remove = erasure._remove
+
+    def remove(path):
+        if path.name != sent_log.SEND_IDS_DIR:        # reports no error, deletes nothing
+            real_remove(path)
+
+    monkeypatch.setattr(erasure, "_remove", remove)
+    result = erasure.erase(store, keep_sign_in=keep_sign_in)
+    assert result["erasure"] == "incomplete"
+    assert f"Could not delete: {sent_log.SEND_IDS_DIR}." in result["report"]
+    assert (tmp_path / sent_log.SEND_IDS_DIR).is_dir()
+
+
+@pytest.mark.parametrize("keep_sign_in", [True, False])
 def test_an_erase_under_a_send_leaves_its_request_lock_file(tmp_path, keep_sign_in):
     store = _populated(tmp_path)
 
