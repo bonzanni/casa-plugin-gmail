@@ -22,6 +22,11 @@ jobs:
         with:
           python-version: "3.11" # server/vendor is built for CPython 3.11
       - run: pip install -r server/requirements-dev.txt
+      - name: The vendored sign-in library is the released one
+        run: |
+          v=$(cat server/casa_google_signin/VERSION)
+          git clone --quiet --depth 1 --branch "v$v" https://github.com/bonzanni/casa-google-signin "$RUNNER_TEMP/signin"
+          python "$RUNNER_TEMP/signin/tools/vendor.py" check .
       - run: python -m pytest tests -q
 
   release:

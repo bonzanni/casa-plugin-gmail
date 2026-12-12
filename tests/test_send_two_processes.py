@@ -6,14 +6,32 @@ nothing but the data folder) and calls the served `send_message` in each.
 Google is stubbed inside each process: a send is one call of the Google
 client, counted in a file both processes append to, and its answer can be
 held, so two sends overlap for real.
+
+These processes are outside the network guard the tests run under, so they
+are given nothing to sign in with: the data folder holds no sign-in, the
+gate before the tool is replaced, and the Google client is the stub. Each
+test's folder is checked for that when its processes have ended.
 """
 import json
 import os
 import time
 
+import pytest
+
+from casa_google_signin.testing import EPOCH_NAME, SIGN_IN_FILES
 from test_sent_log import _SPAWN, _WAIT, _end, _wait_for
 
 SEND = {"to": ["a@example.org"], "subject": "Invoice 7", "body": "hello"}
+
+
+@pytest.fixture(autouse=True)
+def no_sign_in_in_the_folder(tmp_path):
+    """When a test's processes have ended, its data folder holds no sign-in
+    file: no process here had one to read, and none made one."""
+    yield
+    data = tmp_path / "data"
+    names = set(os.listdir(data)) if data.exists() else set()
+    assert names & (SIGN_IN_FILES | {EPOCH_NAME}) == set()
 
 
 def _server_process(data_dir, posts, name, arguments, hold, start, at_google, waiting,
@@ -73,7 +91,7 @@ def _server_process(data_dir, posts, name, arguments, hold, start, at_google, wa
                 raise
 
     sent_log.fcntl = Fcntl()
-    server._require_auth = lambda: None        # in service; the sign-in is not the subject
+    server._signin.require = lambda: None      # in service; the sign-in is not the subject
     server._log = sent_log.SentLog(os.path.join(data_dir, "sent_log.json"))
     server._google = Google()
     if not start.wait(_WAIT):

@@ -3,8 +3,8 @@ REST when a SendAs alias (from_address) is given.
 
 The served tools (`server.mcp.call_tool`, the async `_tool` wrapper) run over
 the real GoogleMcp client against a fake Google on a real local
-streamable-HTTP server at 2026-07-28 (the helpers of test_google_mcp.py),
-with the three sending tools taking Google's argument shapes and asking
+streamable-HTTP server at 2026-07-28 (the stand-in of helpers.py), with
+the three sending tools taking Google's argument shapes and asking
 ALLOW_ONCE / DENY_ONCE as Google does. The fake can hold an answered send
 mid-call, so two calls can be made to overlap for real. The sent log is the
 real one on disk. Fixtures are synthetic.
@@ -14,7 +14,6 @@ import base64
 import json
 import threading
 import time
-import urllib.parse
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
 from unittest.mock import MagicMock, patch
@@ -26,9 +25,9 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import InputRequiredResult
 
-from google_mcp import GoogleMcp
-from test_google_mcp import (FakeGoogle, TokenEndpoint, Wire, _answers, _auth,
-                             _choice, _env, _full, _legacy, _prompt, _serve)
+from helpers import (FakeGoogleMcp, Wire, answers as _answers, call, call_error,
+                     choice as _choice, prompt as _prompt, serve as _serve)
+from signin_config import CONFIG
 
 SEND_CHOICES = ["ALLOW_ONCE", "DENY_ONCE"]
 
@@ -82,7 +81,7 @@ def build_send_server(fake):
 
 @pytest.fixture(scope="module")
 def _send_server():
-    fake = FakeGoogle()
+    fake = FakeGoogleMcp()
     app = build_send_server(fake).streamable_http_app(
         json_response=True, stateless_http=True)
     server, thread, url = _serve(Wire(app, fake))
@@ -104,38 +103,20 @@ def google(_send_server):
 
 
 @pytest.fixture
-def served(google, monkeypatch, tmp_path):
-    """The server in service: Google client on the fake, the real sent log,
-    a REST client that records (and must stay unused unless from_address)."""
-    import server
-    from attachments import AttachmentManager
-    from sent_log import SentLog
-    endpoint = TokenEndpoint(google)
-    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
-    _env(monkeypatch)
-    auth = _auth(tmp_path, _full())
-    monkeypatch.setattr(server, "_auth", auth)
-    monkeypatch.setattr(server, "_authenticated", True)
-    monkeypatch.setattr(server, "_google", GoogleMcp(auth.google_grant, url=google.url,
-                                                     timeout=5.0))
-    monkeypatch.setattr(server, "_log", SentLog(str(tmp_path / "sent_log.json")))
-    monkeypatch.setattr(server, "_att", AttachmentManager(str(tmp_path / "data")))
-    monkeypatch.setattr(server, "_client", MagicMock(name="rest"))
-    return server
+def served(google, server_world):
+    """The server in service: the real sign-in, the Google client on the
+    stand-in, the real sent log and attachment store on the data directory,
+    and a Gmail API client that records (and must stay unused unless
+    from_address)."""
+    server_world.use(google)
+    server_world.warm()
+    return server_world.server
 
 
-def call(name, arguments):
-    import server
-    result = asyncio.run(server.mcp.call_tool(name, arguments))
-    assert not result.is_error, result
-    return json.loads(result.content[0].text)
-
-
-def call_error(name, arguments):
-    import server
-    with pytest.raises(ToolError) as info:
-        asyncio.run(server.mcp.call_tool(name, arguments))
-    return str(info.value)
+@pytest.fixture
+def data(served, server_world):
+    """The data directory the server in service keeps its sent log in."""
+    return server_world.world.dir
 
 
 def _rounds(google, tool):
@@ -483,8 +464,8 @@ def test_a_reply_to_another_message_is_a_new_send(served, google):
     assert out["already_sent"] is False and google.sent == ["reply", "reply"]
 
 
-def _seed(tmp_path, records):
-    (tmp_path / "sent_log.json").write_text(json.dumps(records))
+def _seed(data, records):
+    (data / "sent_log.json").write_text(json.dumps(records))
 
 
 _NOW = datetime.now(timezone.utc).isoformat()
@@ -496,18 +477,18 @@ _NOW = datetime.now(timezone.utc).isoformat()
     {"to": "18c2f3a4b5c6d7e8", "subject": "Re: Hello", "cc": ["c@example.org"], "bcc": []},
 ], ids=["0.16.0", "0.15.0", "with-cc"])
 @pytest.mark.parametrize("from_address", ["", "alias@example.com"])
-def test_legacy_reply_record_counts_as_sent(served, google, tmp_path, record, from_address):
+def test_legacy_reply_record_counts_as_sent(served, google, data, record, from_address):
     """A reply_to_thread record keeps the thread ID in `to`; with the same
     request_id, a reply counts as already sent whatever it says now."""
-    _seed(tmp_path, {"r-old": {"message_id": "old-reply", "timestamp": _NOW, **record}})
+    _seed(data, {"r-old": {"message_id": "old-reply", "timestamp": _NOW, **record}})
     out = call("reply", REPLY | {"request_id": "r-old", "from_address": from_address})
     assert out == {"message_id": "old-reply", "already_sent": True}
     assert google.calls() == []
     assert served._client.method_calls == []
 
 
-def test_legacy_reply_record_does_not_block_a_send(served, google, tmp_path):
-    _seed(tmp_path, {"r-old": {"message_id": "old-reply", "timestamp": _NOW,
+def test_legacy_reply_record_does_not_block_a_send(served, google, data):
+    _seed(data, {"r-old": {"message_id": "old-reply", "timestamp": _NOW,
                                "to": "18c2f3a4b5c6d7e8", "subject": "Invoice 7"}})
     out = call("send_message", SEND | {"request_id": "r-old"})
     assert out == {"message_id": "sent-1", "already_sent": False}
@@ -517,7 +498,7 @@ def test_legacy_reply_record_does_not_block_a_send(served, google, tmp_path):
                                        "a@EXAMPLE.ORG"])
 @pytest.mark.parametrize("version", ["0.16.0", "0.15.0"])
 @pytest.mark.parametrize("from_address", ["", "alias@example.com"])
-def test_legacy_sent_log_record_blocks_duplicate(served, google, tmp_path, stored_to,
+def test_legacy_sent_log_record_blocks_duplicate(served, google, data, stored_to,
                                                  version, from_address):
     """Review Focus 6: a send_email record (`to` a comma string) stops the
     same request after the upgrade, on either backend."""
@@ -525,7 +506,7 @@ def test_legacy_sent_log_record_blocks_duplicate(served, google, tmp_path, store
               "subject": "Invoice 7"}
     if version == "0.16.0":
         record |= {"cc": [], "bcc": []}
-    _seed(tmp_path, {"r-old": record})
+    _seed(data, {"r-old": record})
     out = call("send_message", SEND | {"request_id": "r-old", "to": ["a@example.org"],
                                        "from_address": from_address})
     assert out == {"message_id": "old-send", "already_sent": True}
@@ -641,11 +622,11 @@ def _erase_and_check_nothing_comes_back(served, google, log, eraser):
 
 
 @pytest.mark.parametrize("eraser", ["erase_gmail_data", "erase_gmail"])
-def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path,
+def test_an_erase_during_a_send_at_google_is_incomplete(served, google, data,
                                                        monkeypatch, eraser):
     """Round 2, Terra S1: the erase used to complete under a held send and
     drop its receipt, so the retry delivered twice."""
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     arguments = SEND | {"request_id": "r-1"}
     google.hold = threading.Event()
 
@@ -666,11 +647,11 @@ def test_an_erase_during_a_send_at_google_is_incomplete(served, google, tmp_path
     _erase_and_check_nothing_comes_back(served, google, log, eraser)
 
 
-def test_a_retry_queued_behind_a_send_also_stops_the_erase(served, google, tmp_path):
+def test_a_retry_queued_behind_a_send_also_stops_the_erase(served, google, data):
     """Round 2, Astra S1: the same request_id waiting on the first send's
     per-request lock is a send too; it must neither deliver again nor let
     the erase complete."""
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     arguments = SEND | {"request_id": "r-1"}
     google.hold = threading.Event()
 
@@ -698,12 +679,12 @@ def test_a_retry_queued_behind_a_send_also_stops_the_erase(served, google, tmp_p
     assert "r-2" in json.loads(log.read_text())
 
 
-def test_an_erase_between_the_check_and_the_send_is_incomplete(served, google, tmp_path,
+def test_an_erase_between_the_check_and_the_send_is_incomplete(served, google, data,
                                                               monkeypatch):
     """Round 2, Terra S2: an erase run right after the duplicate check (as
     another process could) used to complete, and the send then wrote the
     erased log back."""
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     erased = []
     check = served._log.check
 
@@ -721,9 +702,9 @@ def test_an_erase_between_the_check_and_the_send_is_incomplete(served, google, t
     _erase_and_check_nothing_comes_back(served, google, log, "erase_gmail_data")
 
 
-def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, tmp_path):
+def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, data):
     """The from_address send (REST) takes the same lock."""
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     erased = []
 
     def send_email(*args, **kwargs):
@@ -739,12 +720,12 @@ def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, t
 
 
 def test_a_retry_scheduled_before_an_erase_is_answered_from_its_receipt(served, google,
-                                                                        tmp_path):
+                                                                        data):
     """Round 3, Astra S1: the retry is scheduled first and the erase second on
     one event loop. The retry used to yield to a worker thread for its lock
     before checking its receipt; the erase then completed, deleted the
     receipt, and the retry delivered again. It takes the lock before it yields."""
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     arguments = SEND | {"request_id": "r-1"}
     assert call("send_message", arguments) == {"message_id": "sent-1", "already_sent": False}
 
@@ -795,14 +776,14 @@ def test_a_request_lock_is_only_taken_under_the_sends_lock(served, google, monke
     assert seen == [False]
 
 
-def _request_lock_fails(patched, step, tmp_path):
+def _request_lock_fails(patched, step, data):
     """The request_id's lock file cannot be made, opened or locked. Returns
     what each descriptor refused its lock was open on, by descriptor."""
     refused = {}
     import fcntl
     import os
     import sent_log
-    folder = str(tmp_path / sent_log.SEND_IDS_DIR)
+    folder = str(data / sent_log.SEND_IDS_DIR)
     if step == "makedirs":
         real_makedirs = os.makedirs
 
@@ -847,7 +828,7 @@ def _still_open_on(fd, file) -> bool:
                                          ("open", "Too many open files"),
                                          ("flock", "No locks available")])
 def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monkeypatch,
-                                                            tmp_path, step, reason,
+                                                            data, step, reason,
                                                             from_address):
     """Without the lock, another session may be sending this request_id
     right now. The call fails before anything is sent and says why, and it
@@ -858,7 +839,7 @@ def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monke
         {"from_address": from_address} if from_address else {})
     served._client.send_email.return_value = "rest-1"
     with monkeypatch.context() as patched:
-        refused = _request_lock_fails(patched, step, tmp_path)
+        refused = _request_lock_fails(patched, step, data)
         text = call_error("send_message", arguments)
     # The descriptor refused its lock is closed, not left open on the lock
     # file: each failure would otherwise cost the process one descriptor.
@@ -867,7 +848,7 @@ def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monke
     assert "lock for this request_id could not be taken" in text
     assert reason in text and "Nothing was sent" in text
     assert google.calls() == [] and served._client.send_email.call_count == 0
-    assert not (tmp_path / "sent_log.json").exists()
+    assert not (data / "sent_log.json").exists()
     assert served._send_locks == {}
     with sent_log.no_send_running(served._log.path) as free:
         assert free
@@ -908,7 +889,7 @@ class _OpensButDoesNotRead:
 
 @pytest.mark.parametrize("fault", ["open", "read"])
 @pytest.mark.parametrize("from_address", ["", "alias@example.com"])
-def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatch, tmp_path,
+def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatch, data,
                                                        from_address, fault):
     """A log that could not be opened (no descriptor left, an I/O error) used
     to be renamed to .corrupt and read as empty, so a retry was sent again.
@@ -920,7 +901,7 @@ def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatc
     served._client.send_email.return_value = "rest-1"
     first = call("send_message", arguments)
     assert first["already_sent"] is False
-    log = tmp_path / "sent_log.json"
+    log = data / "sent_log.json"
     on_disk = log.read_bytes()
 
     faults = []
@@ -940,90 +921,41 @@ def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatc
     assert "sent log could not be read" in text and "Nothing was sent" in text
     assert len(google.sent) + served._client.send_email.call_count == 1
     assert log.read_bytes() == on_disk
-    assert [p.name for p in tmp_path.iterdir() if ".corrupt." in p.name] == []
+    assert [p.name for p in data.iterdir() if ".corrupt." in p.name] == []
     assert call("send_message", arguments) == {"message_id": first["message_id"],
                                                "already_sent": True}
     assert len(google.sent) + served._client.send_email.call_count == 1
 
 
-# ── setup_gmail on the credential the Google tools use (final review A6, A7) ─
+# ── setup_gmail on the sign-in the Google tools use ─────────────────────────
 
-class _Endpoint(TokenEndpoint):
-    """The token endpoint, refusing by what the refresh asks: `scoped` answers
-    invalid_scope to any refresh that names scopes (the grant lacks one);
-    `dead` answers invalid_grant to those refresh tokens (revoked)."""
-
-    def __init__(self, google, scoped=None, dead=()):
-        super().__init__(google)
-        self.scoped, self.dead = scoped, set(dead)
-
-    def __call__(self, url, method="GET", body=None, headers=None, **kwargs):
-        raw = body.decode() if isinstance(body, bytes) else body
-        asked = dict(urllib.parse.parse_qsl(raw))
-        if asked.get("refresh_token") in self.dead:
-            self.refuse.append("invalid_grant")
-        elif self.scoped and "scope" in asked:
-            self.refuse.append(self.scoped)
-        return super().__call__(url, method, body, headers, **kwargs)
-
-
-@pytest.fixture
-def setup_seams(served, monkeypatch):
-    """Casa's spool and broker, the only fakes: no link outstanding, and a
-    minted link is accepted."""
-    cb = MagicMock()
-    cb.attempts.return_value = []
-    cb.pending_mint_times.return_value = []
-    monkeypatch.setattr(served, "_cb", cb)
-    mints = []
-    monkeypatch.setattr(served, "_flow_start", lambda a, c: mints.append(1) or {
-        "auth_url": "https://accounts.example/x", "redirect_uri": "https://r",
-        "instructions": "open it"})
-    monkeypatch.setattr(served, "_deposit_link", lambda slot, url, **kw: "casa-cap-1")
-    return mints
-
-
-def test_setup_probes_the_grant_the_google_tools_refresh(served, google, monkeypatch,
-                                                        setup_seams):
-    """A6: the grant fails every scoped refresh with invalid_scope but passes
-    an unscoped one. setup_gmail must not call that connected: it probes with
-    the recorded scopes and asks for the permissions once."""
-    endpoint = _Endpoint(google, scoped="invalid_scope")
-    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
+def test_setup_asks_google_about_the_grant_as_the_google_tools_refresh_it(
+        served, google, server_world):
+    """Google refuses every refresh of the grant that names the plugin's
+    scopes (it lacks one). The Google tools refresh it that way, so setup
+    must not call it connected: it asks the same way and hands over one
+    link for the permissions."""
+    world = server_world.world
+    world.google.grants["rt-1"].scopes = CONFIG.scopes[:-1]     # what Google holds for it now
+    server_world.auth.credentials.expiry = datetime(2000, 1, 1)   # the access token has run out
     call_error("send_message", SEND)
     assert google.calls() == []
     out = call("setup_gmail", {})
     assert out["status"] == "permissions_update_needed", out
-    assert out["auth_url"] == "casa-cap-1" and setup_seams == [1]
-    assert [("scope" in b) for b in endpoint.bodies] == [True, True]
-    assert endpoint.minted == []
+    assert out["auth_url"] == "casa-cap-%032x" % 1 and len(world.casa.mints) == 1
+    assert world.raw("active")["refresh_token"] == "rt-1"       # kept
 
 
-def test_setup_puts_a_newer_credential_into_service(served, google, monkeypatch,
-                                                   setup_seams):
-    """A7: another process replaced the revoked credential this one runs on.
-    setup_gmail verifies the replacement; the next send must use it."""
-    endpoint = _Endpoint(google, dead={"rt-full"})
-    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
-    served._auth.store.write_active(_full(rt="rt-new", generation=20.0))
+def test_setup_puts_a_newer_sign_in_into_service(served, google, server_world):
+    """Another session replaced the sign-in this one runs on, which Google
+    has ended. setup_gmail checks the replacement; the next send uses it."""
+    world = server_world.world
+    world.google.kill("rt-1")
+    server_world.other_process()
+    world.active("rt-new")
     out = call("setup_gmail", {})
-    assert out["status"] == "already_connected" and setup_seams == []
+    assert out["status"] == "already_connected" and world.casa.mints == []
     sent = call("send_message", SEND)
     assert sent == {"message_id": "sent-1", "already_sent": False}
-    assert [b["refresh_token"] for b in endpoint.bodies] == ["rt-new", "rt-new"]
-    assert served._auth.active_generation == 20.0
-
-
-def test_setup_probes_a_legacy_grant_without_scopes(served, google, monkeypatch,
-                                                    setup_seams):
-    """A6, the other side: a credential that records no scopes is probed
-    unscoped, as the REST tools refresh it, and gets one re-consent link."""
-    endpoint = _Endpoint(google, scoped="invalid_scope")
-    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
-    served._auth.store.write_active(_legacy())
-    out = call("setup_gmail", {})
-    assert out["status"] == "permissions_update_needed", out
-    # The session first adopts the stored grant (it is not the one in service),
-    # then setup probes it: both refreshes unscoped, both of the legacy grant.
-    assert [("scope" in b) for b in endpoint.bodies] == [False, False]
-    assert {b["refresh_token"] for b in endpoint.bodies} == {"rt-legacy"}
+    assert server_world.auth.active_refresh_token == "rt-new"
+    assert "rt-1" not in [token for token, _client in world.google.refreshes[1:]]
