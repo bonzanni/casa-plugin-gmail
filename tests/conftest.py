@@ -1,70 +1,159 @@
+"""Path setup, and the world the server's tests run in.
+
+The sign-in fixtures are the shared library's (`casa_google_signin.testing`):
+`no_network`, which runs under every test of this directory (no connection
+leaves the machine, and a request to a revoke endpoint fails the test), and
+`make_signin_world`, the real sign-in code on a temporary data directory
+with stand-ins for Google's account side and for Casa. The library's own
+tests are carried in `tests/signin/` and run with the plugin's.
+
+Nothing here replaces anything for every test: a test that does not ask for
+`server_world` runs the server module as it was imported.
+"""
+import dataclasses
 import os
-import socket
 import sys
-import urllib.request
+from unittest.mock import MagicMock
 
 import pytest
 
 _SERVER = os.path.join(os.path.dirname(__file__), "..", "server")
-# `server/` for the plugin's own modules; `server/vendor/` for its vendored
-# dependencies (google-auth, googleapiclient, mcp). Without vendor the suite
-# only imports when PYTHONPATH happens to be set externally.
+# `server/` for the plugin's own modules and the sign-in library it carries;
+# `server/vendor/` for its vendored dependencies (google-auth,
+# googleapiclient, mcp). Without vendor the suite only imports when
+# PYTHONPATH happens to be set externally.
 sys.path.insert(0, _SERVER)
 sys.path.insert(1, os.path.join(_SERVER, "vendor"))
 
-_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+from casa_google_signin import GoogleMcp  # noqa: E402  (needs the two paths above)
+from casa_google_signin.testing.fixtures import *  # noqa: E402,F401,F403
 
 
-class NetworkBlocked(OSError):
-    """A test tried to reach a host that is not this machine."""
+class ServerWorld:
+    """The server module as one process of the library's sign-in world.
 
+    `world` is that world: `world.google` is Google's account side (which
+    sign-ins work, and whose they are), `world.casa` is Casa (the callback
+    spool and the broker that takes a link), `world.dir` the data directory,
+    and `world.interleave(point, run)` states the order of two processes'
+    steps.
 
-@pytest.fixture(autouse=True)
-def no_network(monkeypatch):
-    """No test reaches Google or any other host.
+    The server holds the world's first session, started with the server's
+    own hooks, so a test that calls `server.<tool>` runs the real sign-in
+    code under the real wrappers. `auth` is that session. Any other session
+    of the world (`other_process`) is another server process on the same
+    data directory.
 
-    `urllib.request.urlopen` refuses every request, and so does a socket
-    connection or name lookup for anything but this machine (Unix sockets and
-    loopback stay usable: the broker and Google MCP tests run local servers).
-    A test that patches urlopen itself answers locally and is unaffected.
-    Every refused attempt also fails the test, so one swallowed by a broad
-    `except` cannot pass unnoticed.
+    What the server builds when a sign-in comes into service is real, on
+    the world's data directory (the attachment store and the sent log), with
+    two exceptions. The Gmail API client is `rest`, a mock that records what
+    it is asked; `rest_builds` lists the credentials of each build. The
+    client for Google's Gmail MCP server is the library's real one, pointed
+    at a `FakeGoogleMcp` on this machine once a test calls `use`; until then
+    it points at Google, which the network guard refuses.
+
+    The world's configuration is the plugin's, except for how it learns
+    whose sign-in it holds: Gmail's profile call is answered by the world's
+    Google (see the `server_world` fixture).
     """
-    attempts = []
 
-    def refuse(what):
-        attempts.append(what)
-        raise NetworkBlocked(f"tests may not reach the network ({what})")
+    def __init__(self, world, server, monkeypatch):
+        self.world = world
+        self.server = server
+        self.rest = MagicMock(name="rest")
+        self.rest_builds = []          # the credentials each Gmail API client was built from
+        self.mcp = None                # the FakeGoogleMcp the server's Google client talks to
+        self.mcp_builds = 0            # how often the server built its Google client
+        self._monkeypatch = monkeypatch
+        monkeypatch.setattr(server, "PLUGIN_DATA", str(world.dir))
+        monkeypatch.setattr(server, "GmailClient", self._rest)
+        self._serve(world.auth)
 
-    def urlopen(req, *args, **kwargs):
-        refuse(getattr(req, "full_url", req))
+    def _rest(self, credentials):
+        self.rest_builds.append(credentials)
+        return self.rest
 
-    real_connect = socket.socket.connect
-    real_connect_ex = socket.socket.connect_ex
-    real_getaddrinfo = socket.getaddrinfo
+    def _serve(self, auth) -> None:
+        """A server process starts as the session `auth`: nothing in
+        service, nothing built."""
+        signin = self.world.signin(auth)
+        self._monkeypatch.setattr(signin, "google_mcp", self._build)
+        self._monkeypatch.setattr(self.server, "_signin", signin)
+        for built in ("_client", "_att", "_log", "_google"):
+            self._monkeypatch.setattr(self.server, built, None)
+        self.auth = auth
 
-    def _local(sock, address) -> bool:
-        return sock.family == socket.AF_UNIX or (
-            isinstance(address, tuple) and address[0] in _LOCAL_HOSTS)
+    def _build(self, **kwargs):
+        self.mcp_builds += 1
+        config = self.world.config
+        if self.mcp is not None:
+            config = dataclasses.replace(
+                config, mcp=dataclasses.replace(config.mcp, url=self.mcp.url))
+        return GoogleMcp(self.server._signin.auth.google_grant, config, timeout=5.0)
 
-    def connect(sock, address):
-        if not _local(sock, address):
-            refuse(address)
-        return real_connect(sock, address)
+    def use(self, mcp) -> None:
+        """Google's Gmail MCP server is `mcp`, a FakeGoogleMcp being served
+        at `mcp.url`. It accepts the access tokens the world's Google issued
+        for a grant that still works, as Google accepts its own. Called
+        before the sign-in comes into service."""
+        assert self.server._google is None, "the Google client is built already"
+        google = self.world.google
+        mcp.accepts = lambda token: google.behind(token) is not None and google.works(
+            google.behind(token))
+        self.mcp = mcp
 
-    def connect_ex(sock, address):
-        if not _local(sock, address):
-            refuse(address)
-        return real_connect_ex(sock, address)
+    def restart(self, address: str | None = None, client: str | None = None) -> None:
+        """The server starts again on the same data directory, with
+        `address` or `client` configured when given."""
+        self._serve(self.world.configure(
+            address or self.auth.subject_email, client or self.auth.client_id,
+            on_activate=self.server._rebuild_runtime, on_leave=self.server._drop_runtime))
 
-    def getaddrinfo(host, *args, **kwargs):
-        if host is not None and host not in _LOCAL_HOSTS:
-            refuse(host)
-        return real_getaddrinfo(host, *args, **kwargs)
+    def other_process(self, address: str | None = None, client: str | None = None):
+        """Another server process on the same data directory: another Casa
+        session's, with the same settings unless `address` or `client` say
+        otherwise. From here on `world.connect`, `world.active`,
+        `world.stage` and `world.attempt` are its doing. Returns its
+        session, for `world.erase(auth=...)`."""
+        return self.world.configure(address or self.auth.subject_email,
+                                    client or self.auth.client_id)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    yield attempts
-    assert attempts == [], f"the test tried to reach the network: {attempts}"
+    @property
+    def left(self) -> int:
+        """How often the server's own session was taken out of service."""
+        return sum(1 for auth in self.world.leaves if auth is self.auth)
+
+    def warm(self, token: str = "rt-1") -> None:
+        """In service on a stored sign-in of the server's own session, as
+        after a first call."""
+        self.world.active(token)
+        self.server._signin.require()
+        assert self.auth.in_service and self.auth.active_refresh_token == token
+        assert self.server._client is self.rest
+
+
+@pytest.fixture
+def server_world(make_signin_world, monkeypatch):
+    """The server module over the library's sign-in world, for this
+    plugin's configuration (see `ServerWorld`)."""
+    import server
+    from signin_config import CONFIG
+    made = []
+    # Whose sign-in it is: the plugin asks Gmail's profile call, which needs
+    # Google. Here the world's Google answers for the credentials it issued;
+    # every other value is the plugin's own configuration.
+    config = dataclasses.replace(
+        CONFIG, identity=lambda credentials: made[0].google.identity(credentials))
+    made.append(make_signin_world(config, on_activate=server._rebuild_runtime,
+                                  on_leave=server._drop_runtime))
+    return ServerWorld(made[0], server, monkeypatch)
+
+
+@pytest.fixture
+def in_service(server_world):
+    """The server in service on a stored sign-in; returns the server world.
+    A test that replaces `server._client`, `server._google`, `server._log`
+    or `server._att` does so after this, since coming into service builds
+    them."""
+    server_world.warm()
+    return server_world

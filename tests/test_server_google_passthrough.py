@@ -12,17 +12,16 @@ Fixtures are synthetic.
 import asyncio
 import json
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import InputRequiredResult
 
-from google_mcp import ConfirmationRequired, GoogleMcp
-from test_google_mcp import (FakeGoogle, TokenEndpoint, Wire, _answers, _auth,
-                             _choice, _env, _full, _prompt, _serve)
+from casa_google_signin import ConfirmationRequired
+from helpers import (FakeGoogleMcp, Wire, answers as _answers, call, call_error,
+                     choice as _choice, prompt as _prompt, serve as _serve)
+from signin_config import CONFIG
 
 
 class RecordingGoogle:
@@ -40,28 +39,12 @@ class RecordingGoogle:
 
 
 @pytest.fixture
-def google(monkeypatch):
+def google(in_service, monkeypatch):
+    """The server in service, with a recorder in place of its Google client."""
     import server
     recorder = RecordingGoogle()
     monkeypatch.setattr(server, "_google", recorder)
-    monkeypatch.setattr(server, "_client", MagicMock())
-    monkeypatch.setattr(server, "_authenticated", True)
-    monkeypatch.setattr(server, "_require_auth", lambda: None)
     return recorder
-
-
-def call(name, arguments):
-    import server
-    result = asyncio.run(server.mcp.call_tool(name, arguments))
-    assert not result.is_error, result
-    return json.loads(result.content[0].text)
-
-
-def call_error(name, arguments):
-    import server
-    with pytest.raises(ToolError) as info:
-        asyncio.run(server.mcp.call_tool(name, arguments))
-    return str(info.value)
 
 
 def _tools():
@@ -309,7 +292,8 @@ def test_manage_email_is_gone():
 
 @pytest.mark.parametrize("tool,arguments", GOOGLE_CALLS, ids=GOOGLE_TOOLS)
 def test_every_passthrough_reports_a_prompt(google, tool, arguments):
-    google.raises = ConfirmationRequired(tool, arguments, ["ALLOW_ONCE", "DENY_ONCE"])
+    google.raises = ConfirmationRequired(tool, arguments, ["ALLOW_ONCE", "DENY_ONCE"],
+                                         CONFIG.texts.confirmation)
     text = call_error(tool, arguments)
     assert "does not relay" in text
     assert [c[2] for c in google.calls] == [{"confirm": "none"}]
@@ -340,7 +324,7 @@ def build_prompting_server(fake):
 
 @pytest.fixture(scope="module")
 def _prompting_server():
-    fake = FakeGoogle()
+    fake = FakeGoogleMcp()
     app = build_prompting_server(fake).streamable_http_app(
         json_response=True, stateless_http=True)
     server, thread, url = _serve(Wire(app, fake))
@@ -353,19 +337,14 @@ def _prompting_server():
     ("untrash_message", {"messageId": "msg-1"}),
     ("label_thread", {"threadId": "thr-1", "labelIds": ["STARRED"]}),
 ])
-def test_unexpected_prompt_reported_not_answered(_prompting_server, monkeypatch, tmp_path,
+def test_unexpected_prompt_reported_not_answered(_prompting_server, server_world,
                                                  tool, arguments):
-    import server
     fake, url = _prompting_server
     fake.reset()
+    fake.url = url
     fake.done = []
-    endpoint = TokenEndpoint(fake)
-    monkeypatch.setattr("auth.AuthRequest", lambda: endpoint)
-    _env(monkeypatch)
-    auth = _auth(tmp_path, _full())
-    monkeypatch.setattr(server, "_auth", auth)
-    monkeypatch.setattr(server, "_authenticated", True)
-    monkeypatch.setattr(server, "_google", GoogleMcp(auth.google_grant, url=url, timeout=5.0))
+    server_world.use(fake)
+    server_world.warm()
 
     text = call_error(tool, arguments)
 

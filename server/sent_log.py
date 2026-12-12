@@ -10,7 +10,7 @@ from pathlib import Path
 
 import anyio
 
-from token_store import _durable_write
+from casa_google_signin.durable import durable_write
 
 RETENTION_DAYS = 90
 CLEANUP_INTERVAL_SECONDS = 24 * 3600
@@ -40,8 +40,8 @@ def _lock_path(path: str) -> str:
 # Every send holds this file shared, from before it waits its turn for its
 # request_id until its receipt is written, and so does a tool while it writes
 # a file under the data folder (`writing`); an erase must hold it exclusively,
-# and only tries (see erasure.py). Never deleted: a new file would be a second,
-# separate lock.
+# and only tries (see signin_config.py). Never deleted: a new file would be a
+# second, separate lock.
 SENDS_LOCK_NAME = "sends.lock"
 
 
@@ -58,8 +58,9 @@ async def sending(path: str):
     """Held by a send over the log at `path` while it may still write a
     receipt, in any process. Taken before the send first yields to the event
     loop, so an erase scheduled after it on the same loop cannot overtake it.
-    Waits (off the event loop) only while an erase holds it, which is a file
-    walk plus at most Google's revocation."""
+    Waits (off the event loop) only while an erase holds it: the erase's wait
+    of a few seconds at most for a sign-in step in another session, then a
+    file walk."""
     fd = _sends_lock_fd(path)
     try:
         try:
@@ -80,12 +81,14 @@ def writing(path: str):
     and reports incomplete; it never reports complete with the file on its
     way back.
 
-    Waits, on the calling thread, while an erase's walk or a sweep of the
-    request lock files (at a server's start-up, and daily) holds the lock
-    exclusively. Both are file operations only. The tools run
-    on the event-loop thread (server._tool), so the loop stands still for
-    that wait; an erase in this same process runs on that thread too, and so
-    is never what this waits for."""
+    Waits, on the calling thread, while an erase or a sweep of the request
+    lock files (at a server's start-up, and daily) holds the lock
+    exclusively. The sweep is file operations only; an erase holds it for a
+    file walk, and before that for the few seconds at most it waits for a
+    sign-in step in another session. The tools run on the event-loop thread
+    (server._tool), so the loop stands still for that wait; an erase in this
+    same process runs on that thread too, and so is never what this waits
+    for."""
     fd = _sends_lock_fd(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
@@ -339,7 +342,7 @@ class SentLog:
 
     def _save(self):
         # Never a write in place: a reader, or a crash, would meet half a file.
-        _durable_write(Path(self._path), self._data)
+        durable_write(Path(self._path), self._data)
 
     def check(self, request_id: str, to, subject: str, cc=None, bcc=None, *,
               reply: bool = False) -> str | None:

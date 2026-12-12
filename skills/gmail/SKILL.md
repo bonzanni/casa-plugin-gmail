@@ -12,8 +12,9 @@ the result expires 900 seconds after it lands. `gmail_auth_collect` takes no arg
 and is safe to call repeatedly.
 
 To connect or reconnect Gmail, call `setup_gmail` with **no arguments**. It is the only tool
-that mints a link, and it mints one only when one is needed: while a link it minted is still
-outstanding it reports `already_pending` instead of a second link (see below).
+that makes a link, and it makes a fresh one whenever one is needed, so a lost link is replaced
+by asking again. Tell the user to open the newest link; asking for a new one does not cancel an
+earlier link that has not expired.
 
 **You never hold the link and you never send it.** `setup_gmail` hands it to casa, which posts
 it in the user's chat itself, as a "Sign in with Google" link with a one-line note to open it in
@@ -63,38 +64,39 @@ received" wording above. Its other results have `auth_url` `null` and are not li
   and nothing was changed — including by the update, if that is what prompted the call.
   Say that plainly, and do not offer a link — it is not a new connection, so
   **do not report it as a new authorization**, and do not call it a restored one either.
-- `status` of `already_pending` → a link was already made and is still outstanding, so
-  no second one was created. It may never have reached the user. If they received casa's
-  link message and Gmail has not been erased since, they should use it; do not call the
-  tool again to get one. If it never arrived, it
-  expires 30 minutes after it was made and `setup_gmail` then makes a fresh one. The result
-  still carries `redirect_uri`: give it to them when they ask for it.
-- `status` of `reauthorization_needed` → the stored connection was found revoked, and the
-  link handed to casa reconnects Gmail; treat it as a real link, with the delivery wording
-  above.
-- `status` of `permissions_update_needed` → Gmail is connected and keeps working, but its
-  authorization predates a permission the plugin now needs (named in
-  `missing_permissions`). The link handed to casa adds it, once; treat it as a real link
-  with the delivery wording above, and ask the user to leave every permission ticked. Do
-  not call the connection broken or revoked. If the `instructions` say Google refused the
-  refresh, do not say it keeps working: say re-consent is needed to renew access.
+- `status` of `reauthorization_needed` → the stored connection was found revoked, or it
+  belongs to a session configured for another address or OAuth client (the `instructions`
+  say which), and the link handed to casa reconnects Gmail; treat it as a real link, with
+  the delivery wording above.
+- `status` of `permissions_update_needed` → the stored sign-in is kept, but it lacks a
+  permission the plugin needs (named in `missing_permissions`), and the tools that go
+  through Google's server will not work without it. The link handed to casa adds it, once;
+  treat it as a real link with the delivery wording above, and ask the user to leave every
+  permission ticked. Do not call the connection broken or revoked. If the `instructions`
+  say Google refused the refresh, say re-consent is needed to renew access.
   If `missing_permissions` is empty, Google did not say which permission it refused:
   name none, and follow the `instructions` (re-consent renews access).
 - `status` of `link_not_handed_over` → a link was made but casa did not accept it, so
-  none reached the user. Relay the `instructions` — they name the code and say how long
-  until `setup_gmail` can make a fresh one — and do not describe a link as sent.
+  none reached the user. Relay the `instructions` (they name casa's code) and do not
+  describe a link as sent; running `setup_gmail` again makes a fresh one.
 - `status` of `configuration_error` → Google rejected the plugin's OAuth **client**
   credentials, not the user's authorization. The stored connection is intact and needs
   no re-authorizing — and a new link could not work anyway, which is why none was
   created. Relay the `instructions` verbatim (they name what to check) and do **not**
   offer or request an authorization link.
-- `status` of `retry_later` → the connection could not be checked just now. Nothing
-  changed and nothing needs re-authorizing; say you'll confirm shortly and do **not**
-  start an authorization.
+- `status` of `retry_later` → no link was made this time. Relay the `instructions`: they
+  say what happened and what to do next. Nothing changed; do **not** start an
+  authorization yourself.
 - `status` of `unavailable` → **automatic setup did not complete** and no authorization
   was started. This is actionable and retryable, not a dead end: relay the
   `instructions` verbatim — they carry the reason — and say `setup_gmail` can be run
   again once it is resolved. Do not guess at the cause or attribute one of your own.
+
+When the `instructions`, or a Gmail tool's error, say a sign-in "was left as it is", the
+stored sign-in was made by a session configured for another address or OAuth client. Relay
+the sentence: it names the address or the setting, and says what to do (start a new session
+if the setting changed after this one started; otherwise sign in again, which replaces that
+sign-in).
 
 Reporting rules — the browser page is deliberately identical for success, denial and a
 replayed link, so **chat is the only place the user learns the real outcome**:
@@ -109,8 +111,8 @@ replayed link, so **chat is the only place the user learns the real outcome**:
   untouched.
 - `redirect_uri_mismatch` from Google → give them the `redirect_uri` value that `setup_gmail`
   returned and say it must be registered on the OAuth client exactly.
-- `status: "retry_later"` → a transient problem; tell them you'll finish shortly and do
-  not start a second authorization.
+- `status: "retry_later"` → relay what the result says (`instructions` from setup,
+  `messages` from `gmail_auth_collect`) and do not start a second authorization.
 
 ## Interactive Use
 

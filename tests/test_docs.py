@@ -5,13 +5,22 @@ The README is the only artifact a reader follows before the plugin can run at
 all, so two classes of error in it are as breaking as a code bug: prescribing a
 console option the reader cannot select, and quoting a diagnostic string the
 code no longer emits. Both shipped. These tests are drift guards, not style
-checks: the diagnostics are compared against the source that emits them.
+checks: the diagnostics are compared against the source that emits them. The
+sign-in sentences are the shared sign-in library's, made with this plugin's
+configuration (`signin_config.CONFIG.texts`).
 """
 import ast
+import dataclasses
 import re
 from pathlib import Path
 
 import pytest
+
+from signin_config import CONFIG
+
+T = CONFIG.texts
+# The three settings the server reads once, when it starts.
+_SETTINGS = [CONFIG.client_id_env, CONFIG.client_secret_env, CONFIG.user_email_env]
 
 _ROOT = Path(__file__).parent.parent
 
@@ -80,31 +89,49 @@ def test_readme_no_longer_quotes_the_obsolete_token_diagnostic():
     assert "stored token invalid or expired" not in _read(README)
 
 
-def test_every_quoted_diagnostic_matches_its_source():
-    """Each fragment must appear BOTH in the README and in the module that
-    prints it — so renaming a message without touching the docs fails here."""
-    pairs = [
-        ("server/auth.py", "stored token is dead — re-auth needed"),
-        ("server/auth.py", "the stored credential authorizes "),
-        ("server/auth.py", "could not refresh right now "),
-        ("server/server.py", "Gmail is not authenticated. Call setup_gmail"),
-        ("server/server.py", "Gmail is still starting up: "),
-        ("server/server.py", "a completed Gmail authorization is waiting to be confirmed"),
-        ("server/server.py", "Gmail is not connected yet: "),
-        ("server/server.py", "but I could not confirm it with Google just now"),
-        ("server/server.py", "another Gmail process is finishing its sign-in work"),
-        ("server/auth_flow.py",
-         "Authorization was not granted ({error}). Nothing has changed."),
-        ("server/auth_flow.py", "That authorization was granted by "),
-        ("server/auth_flow.py", "No authorization result was waiting"),
-        ("server/auth_flow.py",
-         "A sign-in result that may date from before Gmail was erased was "),
-    ]
+def test_every_quoted_message_is_one_the_plugin_says():
+    """Each sentence the README quotes whole is the sentence the plugin says,
+    so rewording one without touching the docs fails here."""
     readme = _read(README)
-    for source, fragment in pairs:
-        assert fragment in _read(source), f"{fragment!r} is not emitted by {source}"
-        readme_fragment = fragment.replace("{error}", "access_denied")
-        assert readme_fragment in readme, f"{readme_fragment!r} missing from README"
+    quoted = [T.require_busy, T.dropped, T.read_fault, T.old_sign_in, T.no_mint_time, T.busy,
+              T.confirmation, T.stage_retry, T.other_session_client,
+              T.other_session_address.format(address="b@example.com",
+                                             configured="operator@example.com"),
+              T.wrong_account.format(account="jo@example.org", configured="operator@example.com"),
+              T.not_granted.format(error="access_denied"),
+              T.setup_link_not_handed_over.format(code="…"),
+              T.erase_data_done.split(" Google lists")[0],
+              "Run setup_gmail to check the connection: it says whether another sign-in is needed."]
+    for sentence in quoted:
+        assert sentence in readme, f"{sentence!r} missing from README"
+    # The full erase's report is quoted in two parts: what it did, then what
+    # it left at Google.
+    done, at_google = T.erase_done.split(". ", 1)
+    assert f'"{done}."' in readme and f'"{at_google}"' in readme
+
+
+def test_every_quoted_fragment_is_part_of_what_the_plugin_says():
+    """A message quoted in part (its start, or with `…` where a detail goes)
+    is still a message the plugin has."""
+    readme = _read(README)
+    fragments = [
+        (T.require_not_connected, "Gmail is not authenticated. Run setup_gmail"),
+        (T.require_waiting, "Gmail is not connected yet: a completed Gmail authorization "
+                            "is waiting to be confirmed"),
+        (T.require_kept, "is kept, but Google did not confirm it just now."),
+        (T.empty_pass, "No authorization result was waiting"),
+    ]
+    for text, fragment in fragments:
+        assert fragment in text, f"{fragment!r} is not what the plugin says"
+        assert fragment in readme, f"{fragment!r} missing from README"
+    # The lines the sign-in library writes to the server log.
+    logged = _read("server", "casa_google_signin", "auth.py")
+    for line in ("the stored sign-in is no longer valid (", "); it was removed.",
+                 "the OAuth client configuration was rejected (",
+                 "could not refresh right now (", "the stored sign-in is kept."):
+        assert line in logged, f"{line!r} is not logged"
+        assert line in readme, f"{line!r} missing from README"
+    assert CONFIG.log_prefix == "Gmail plugin" and "`Gmail plugin: " in readme
 
 
 # ── A step cannot depend on configuration a later step performs ────────
@@ -123,13 +150,12 @@ def test_the_env_vars_are_configured_before_the_tool_that_needs_them():
 
 def test_the_env_vars_the_readme_names_are_the_ones_the_server_demands():
     """The claim above is only load-bearing if these are really the variables
-    whose absence exits the process."""
-    required = re.search(r"_REQUIRED_ENV_VARS = \[(.*?)\]",
-                         _read("server", "auth.py"), re.S).group(1)
+    whose absence exits the process (test_busy_startup.py starts the server
+    without each of them)."""
+    assert _SETTINGS == ["GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_USER_EMAIL"]
     step = _casa_steps()[_step_number("GMAIL_CLIENT_SECRET") - 1]
-    for name in re.findall(r'"([^"]+)"', required):
+    for name in _SETTINGS:
         assert f"`{name}`" in step, f"{name} is required but the step omits it"
-    assert "sys.exit(1)" in _read("server", "auth.py")
 
 
 def test_the_host_side_route_is_the_one_that_needs_no_running_server():
@@ -266,13 +292,15 @@ def test_skill_tells_the_agent_already_connected_is_not_a_new_authorization():
     assert "do not report it as a new authorization" in text
 
 
-def test_skill_says_a_permissions_update_keeps_gmail_working():
-    """`permissions_update_needed` is a real link, but nothing is broken: the
-    agent must not report the connection as lost."""
+def test_skill_says_a_permissions_update_is_not_a_broken_connection():
+    """`permissions_update_needed` is a real link, and the stored sign-in is
+    kept: the agent must not report the connection as lost."""
     text = " ".join(_read("skills", "gmail", "SKILL.md").split())
     assert "`permissions_update_needed`" in text
     assert "`missing_permissions`" in text
-    assert "keeps working" in text
+    item = text.split("`status` of `permissions_update_needed`")[1].split("`status` of")[0]
+    assert "the stored sign-in is kept" in item
+    assert "Do not call the connection broken or revoked" in item
 
 
 # ── Google refuses OAuth in an embedded (in-app) browser ──────────────────
@@ -356,44 +384,63 @@ def test_the_skill_no_longer_calls_an_unavailable_setup_a_non_failure():
     assert "Do not guess at the cause" in text
 
 
+# Every status the setup tool answers with. The sign-in library decides them.
+_SETUP_STATUSES = {"already_connected", "permissions_update_needed", "reauthorization_needed",
+                   "retry_later", "configuration_error", "unavailable", "link_not_handed_over"}
+
+
+def _statuses_setup_can_return():
+    source = _read("server", "casa_google_signin", "service.py")
+    return (set(re.findall(r'_no_link\(\s*"(\w+)"', source))
+            | set(re.findall(r'_Link\(\s*"(\w+)"', source))
+            | set(re.findall(r'"status": "(\w+)"', source)))
+
+
 def test_the_skill_covers_every_status_the_setup_tool_can_return():
-    """Drift guard: a status the server emits but the skill never mentions is a
-    result the agent has no instruction for."""
-    source = _read("server", "server.py")
+    """Drift guard: a status the setup tool answers with but the skill never
+    mentions is a result the agent has no instruction for."""
+    assert _statuses_setup_can_return() == _SETUP_STATUSES
     skill = _read("skills", "gmail", "SKILL.md")
-    emitted = set(re.findall(r'"status": "(\w+)"', source))
-    emitted |= set(re.findall(r'status="(\w+)"', source))
-    emitted |= set(re.findall(r'result\["status"\] = "(\w+)"', source))
-    for status in emitted:
-        assert f"`{status}`" in skill, \
-            f"server.py returns {status!r} but SKILL.md never mentions it"
+    for status in _SETUP_STATUSES:
+        assert f"`{status}`" in skill, f"setup returns {status!r} but SKILL.md never mentions it"
+
+
+def test_no_document_names_a_status_setup_no_longer_returns():
+    """`already_pending` went with the rule that one outstanding link blocks
+    the next. The README names it once, where it says the answer is gone."""
+    assert "already_pending" not in _read("skills", "gmail", "SKILL.md")
+    assert "already_pending" not in _read("server", "server.py")
+    readme = _read(README)
+    assert readme.count("already_pending") == 1
+    assert "The `already_pending` answer is gone" in readme
 
 
 # ── The README must not promise what the code cannot keep ──────────────
 
-def test_the_readme_no_longer_calls_re_running_setup_always_safe():
-    """The old sentence promised re-running `setup_gmail` was "always safe"
-    because it would report an outstanding link instead of minting a second
-    one. The check behind it read only `attempts/`, which casa materializes up
-    to five minutes AFTER the mint — so for those minutes it minted twice. The
-    promise now has to name what the check actually consults."""
+def test_the_readme_says_what_re_running_setup_does():
+    """The README once promised that re-running `setup_gmail` was "always
+    safe". What it does is narrower, and said as such: no link over a sign-in
+    that is there, and a fresh link each time one is needed, so two can be
+    out at once."""
     text = _read(README)
     assert "Re-running `setup_gmail` is always safe" not in text
-    assert "`pending/`" in text and "`attempts/`" in text
-    # ...and the code must really consult both.
-    assert "pending_mint_times" in _read("server", "casa_callback.py")
-    assert "_cb.pending_mint_times()" in _read("server", "server.py")
+    assert "Re-running `setup_gmail` will not leave you with two live sign-ins" in text
+    assert "reads the stored sign-in once more" in text
+    assert "two link messages can reach the chat" in text
+    assert "a sign-in made through an older link never replaces one made through a newer link" in text
+    assert "`pending/`" not in text and "force-a-fresh-link" not in text
 
 
-def test_the_redirect_uri_step_says_a_second_ask_does_not_mint_another():
-    """Step 3.5's preferred route asks the agent to call `setup_gmail`, which
-    reports `already_pending` rather than minting while a link is outstanding
-    — so a reader who already has a link in chat must be told to use that one
-    (it carries the same redirect_uri), not to wait for a second."""
+def test_the_redirect_uri_step_says_a_second_ask_makes_a_fresh_link():
+    """Step 3.5's preferred route asks the agent to call `setup_gmail` while
+    the link from the consent step may still be in chat. The reader must know
+    that this makes another link, that it carries the same redirect_uri, and
+    which of the two to open."""
     step = _casa_steps()[_step_number(_DISCOVERY_ROUTE) - 1]
-    assert "already_pending" in step
-    assert "always mints a fresh link" not in step
-    assert "still gives you the `redirect_uri`" in step
+    assert "already_pending" not in step
+    assert "Asking again while a link is out makes a fresh one" in step
+    assert "carries the same `redirect_uri`" in step
+    assert "the newest link is the one to open" in step
 
 
 def test_no_artifact_still_names_the_removed_direct_minter():
@@ -401,15 +448,15 @@ def test_no_artifact_still_names_the_removed_direct_minter():
     README or the server would send the agent or the reader to a tool casa
     would refuse as undeclared."""
     for parts in (("README.md",), ("skills", "gmail", "SKILL.md"),
-                  ("server", "server.py"), ("server", "auth_flow.py"),
+                  ("server", "server.py"), ("server", "signin_config.py"),
                   (".claude-plugin", "plugin.json")):
         assert "gmail_auth_start" not in _read(*parts), "/".join(parts)
 
 
 def test_the_skill_quotes_the_status_the_setup_tool_actually_returns():
     """Same drift guard as the diagnostics above: the status the skill tells the
-    agent to recognise must be the one server.py emits."""
-    assert '"already_connected"' in _read("server", "server.py")
+    agent to recognise must be the one the setup tool answers with."""
+    assert "already_connected" in _statuses_setup_can_return()
     assert "`already_connected`" in _read("skills", "gmail", "SKILL.md")
 
 
@@ -450,13 +497,23 @@ def test_the_configuration_error_recovery_does_not_promise_same_session_fix():
 # that string is operator-facing prose that merely happens to live in code.
 # Every guard above reads only docs, and that is precisely how the last fix
 # went half-done: the README's same-session promise was corrected while the
-# identical promise survived in server.py — the one the operator actually
+# identical promise survived in the server — the one the operator actually
 # hears. So these two guards run over the docs AND over the strings the docs
 # mandate relaying, and they are written as conditions on a SHAPE of claim
 # rather than on any one wording, so a future string making the same promise
 # somewhere else is caught wherever it lives.
+#
+# The relayed strings are the server's own literals and every sentence of the
+# sign-in library as this plugin's configuration makes it.
 
-_RELAYED_SOURCES = ["server/server.py", "server/auth_flow.py"]
+_RELAYED_SOURCES = ["server/server.py", "server/signin_config.py"]
+
+
+def _sign_in_sentences():
+    """(where, sentence) for every sentence the sign-in library says for
+    this plugin."""
+    return [(f"CONFIG.texts.{field.name}", getattr(T, field.name))
+            for field in dataclasses.fields(T)]
 
 
 def _relayed_strings(rel):
@@ -507,7 +564,7 @@ def _operator_texts():
     texts = [(README, e) for e in _troubleshooting_entries()]
     for rel in _RELAYED_SOURCES:
         texts += [(rel, s) for s in _relayed_strings(rel)]
-    return texts
+    return texts + _sign_in_sentences()
 
 
 # "re-run setup_gmail", "run setup_gmail again", "call setup_gmail" — the
@@ -693,21 +750,16 @@ def test_the_detector_leaves_prose_that_denies_the_promise_alone(passage):
 
 
 def test_advice_to_fix_a_startup_cached_env_var_names_the_session_requirement():
-    """`read_env()` copies these variables into process memory once — it is
-    reached at start-up and again by each credential recovery, all in one process —
-    and every later probe uses `self._client_secret`, the cached copy. So
-    correcting them in casa's plugin environment changes nothing for the
-    running server, and any text that tells the operator to fix one AND to
-    re-run `setup_gmail` is a dead end unless it also says a new session (or a
-    restart) has to come first.
+    """The server reads its three settings into process memory once, when it
+    starts, and every later check uses that copy. So correcting them in
+    casa's plugin environment changes nothing for the running server, and
+    any text that tells the operator to fix one AND to re-run `setup_gmail`
+    is a dead end unless it also says a new session (or a restart) has to
+    come first.
 
     Stated as a condition on the pair, not on a wording, so it holds for a
     variable or a string that does not exist yet."""
-    required = re.search(r"_REQUIRED_ENV_VARS = \[(.*?)\]",
-                         _read("server", "auth.py"), re.S).group(1)
-    cached = re.findall(r'"([^"]+)"', required)
-    assert cached, "could not read the startup-cached variables from auth.py"
-    assert "self.read_env()" in _read("server", "auth.py")
+    cached = _SETTINGS
 
     checked = 0
     for where, text in _operator_texts():
@@ -926,11 +978,25 @@ def test_readme_says_a_refused_permission_is_not_a_working_connection():
     assert "Google refused the refresh" in skill and "cannot be used" not in skill
 
 
-def test_skill_says_a_pending_link_may_not_have_reached_the_user():
+def test_skill_says_a_lost_link_is_replaced_by_asking_again():
     skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
-    item = skill.split("`status` of `already_pending`")[1].split("`status` of")[0]
-    assert "handed to casa" not in item
-    assert "outstanding" in item and "erased" in item
+    assert "it makes a fresh one whenever one is needed" in skill
+    assert "does not cancel an earlier link that has not expired" in skill
+    item = skill.split("`status` of `link_not_handed_over`")[1].split("`status` of")[0]
+    assert "running `setup_gmail` again makes a fresh one" in item
+    assert "how long" not in item
+
+
+def test_skill_says_what_a_sign_in_left_as_it_is_means():
+    """The sentence every tool and setup give for another session's sign-in
+    names the setting; the agent relays it instead of asking for a new
+    sign-in at once."""
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert '"was left as it is"' in skill
+    assert "was left as it is" in T.other_session_client
+    assert "was left as it is" in T.other_session_address
+    item = skill.split("`status` of `reauthorization_needed`")[1].split("`status` of")[0]
+    assert "another address or OAuth client" in item
 
 
 def test_skill_covers_an_empty_missing_permissions_list():
@@ -941,9 +1007,10 @@ def test_skill_covers_an_empty_missing_permissions_list():
 
 def test_readme_says_to_restart_every_session_after_changing_the_oauth_client():
     text = " ".join(_read(README).split())
-    assert ("restart every casa session that uses Gmail before using Gmail: a session "
-            "still running with the old client can neither use nor safely handle the "
-            "new client's sign-in") in text
+    assert ("restart every casa session that uses Gmail: a session still running with "
+            "the old client cannot use the new client's sign-in") in text
+    assert ("leaves a sign-in made with the new client as it is: it neither refreshes "
+            "nor deletes it") in text
 
 
 def test_readme_empty_collect_entry_carries_the_erase_condition():
@@ -952,3 +1019,45 @@ def test_readme_empty_collect_entry_carries_the_erase_condition():
     assert "only if Gmail has not been erased since it was created" in entry
     assert "If the link is gone, run `setup_gmail` to check whether another link is needed." in entry
     assert "already_pending" not in entry and "fresh one" not in entry
+
+
+# ── 0.19.0: the sign-in comes from the shared library ──────────────────────
+
+def test_readme_names_the_changes_of_0_19_0():
+    """Each change of behaviour in 0.19.0 has its sentence under "Updating to
+    0.19.0"; tests/test_changed_in_0_19.py holds the test of each."""
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.19.0")
+    section = readme[start:readme.index("#### Earlier updates", start)]
+    for phrase in ("does not read the sign-in files an earlier version wrote", "one new sign-in",
+                   "The sent log and saved attachments are not sign-in files",
+                   "another address or OAuth client", "neither collects, confirms, uses nor deletes",
+                   "`reauthorization_needed` with that sentence first",
+                   "An erased sign-in stays erased", "is never used again",
+                   "waits up to 5 seconds",
+                   "no file was deleted, but the current sign-in may already have stopped working here",
+                   "no longer lists the files it deleted",
+                   "stops serving at its next call", "taken over where it stands",
+                   "cannot be read for a moment", "names `erase_gmail`",
+                   "goes on serving", "that call fails and the next one is served",
+                   "kept for five minutes, then dropped", "dropped at once",
+                   "makes a fresh link every time one is needed", "The `already_pending` answer is gone",
+                   "Two link messages can reach the chat",
+                   "makes no link over a sign-in another session completed meanwhile",
+                   "Run setup_gmail to check the connection: it says whether another sign-in is needed.",
+                   "with spaces around it works", "in lower case",
+                   "Casa 0.397.0 is the minimum",
+                   "Sending is unchanged"):
+        assert phrase in section, phrase
+    assert "**Casa 0.397.0 or later.**" in readme
+    assert "Casa 0.395.0 or later" not in readme
+
+
+def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():
+    text = " ".join(_read(README).split())
+    uninstalling = text.split("### Uninstalling")[1].split(" ## ")[0]
+    for name in ("`sign_in_epoch`", "`collect.lock`", "`sent_log.lock`", "`sends.lock`"):
+        assert name in uninstalling, name
+    assert "waits up to 5 seconds for a sign-in step that is running in another session" in uninstalling
+    assert "A complete report lists no files" in uninstalling
+    assert "Deleted attachments" not in text

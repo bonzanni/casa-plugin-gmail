@@ -130,9 +130,18 @@ _OLD = "sent_log_0_16_1.py"
 _HEADER_LINES = 4
 
 
-def _sent_log_0_16_1():
+def _sent_log_0_16_1(monkeypatch):
+    """The released file, loaded as it is. It imports its durable write from
+    a module of its own release that is no longer here; the write itself is
+    the one the sent log uses today, so that is what it is given."""
     import importlib.util
+    import sys
+    import types
     from pathlib import Path
+    from casa_google_signin.durable import durable_write
+    its_store = types.ModuleType("token_store")
+    its_store._durable_write = durable_write
+    monkeypatch.setitem(sys.modules, "token_store", its_store)
     spec = importlib.util.spec_from_file_location("sent_log_0_16_1",
                                                   Path(__file__).parent / _OLD)
     module = importlib.util.module_from_spec(spec)
@@ -151,7 +160,7 @@ def test_the_0_16_1_copy_is_the_released_file():
     assert copy == shown.stdout
 
 
-def test_a_0_17_0_log_is_read_by_0_16_x(tmp_path):
+def test_a_0_17_0_log_is_read_by_0_16_x(tmp_path, monkeypatch):
     """Two receipts under one request_id, written by 0.17.0: 0.16.x loads,
     checks, records and cleans the log without an exception, and still knows
     the latest send of each request_id. 0.17.0 then still has every receipt."""
@@ -160,7 +169,7 @@ def test_a_0_17_0_log_is_read_by_0_16_x(tmp_path):
     log.record("r", "msg-b", ["Bee <b@x.com>"], "S", cc=["c@X.com"])
     log.record("r2", "msg-2", ["d@x.com", "e@x.com"], "T")
 
-    old = _sent_log_0_16_1().SentLog(str(tmp_path / "sent_log.json"))
+    old = _sent_log_0_16_1(monkeypatch).SentLog(str(tmp_path / "sent_log.json"))
     assert old.check("r", "b@x.com", "S", cc="c@x.com") == "msg-b"
     assert old.check("r2", "d@x.com, e@x.com", "T") == "msg-2"
     assert old.check("r", "a@x.com", "S") is None       # 0.16.x knows the latest only
@@ -418,7 +427,7 @@ def test_a_write_that_raises_leaves_the_lock_free(tmp_path, monkeypatch):
     def disk_full(*_):
         raise OSError("the disk is full")
 
-    monkeypatch.setattr(sent_log, "_durable_write", disk_full)
+    monkeypatch.setattr(sent_log, "durable_write", disk_full)
     with pytest.raises(OSError, match="the disk is full"):
         log.record("req-1", "msg-abc", "a@b.com", "Hello")
 
