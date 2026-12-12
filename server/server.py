@@ -55,7 +55,8 @@ def _tool(fn):
 
     The SDK hands the call's Context to a parameter annotated Context, here
     `ctx` (added to the served signature, never shown in the tool's schema);
-    casa_broker reads the call's id from it while `fn` runs.
+    `fn` runs inside `_signin.serving(ctx)`, so a link or a file handed to
+    Casa while it runs names the call that asked for it.
 
     An `async def` tool (one that calls Google's Gmail MCP server) is awaited
     here; while it waits on Google, other calls may run.
@@ -64,7 +65,7 @@ def _tool(fn):
     """
     @functools.wraps(fn)
     async def call(ctx: Context, **kwargs):
-        with casa_broker.serving(ctx):
+        with _signin.serving(ctx):
             try:
                 result = fn(**kwargs)
                 if inspect.isawaitable(result):

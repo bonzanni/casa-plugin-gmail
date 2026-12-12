@@ -22,7 +22,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import InputRequiredResult
 
 from casa_google_signin import GoogleMcp
-from casa_google_signin.locks import collect_lock
+from casa_google_signin.testing import collect_lock
 from helpers import (FakeGoogleMcp, Wire, answers as _answers, call, call_error,
                      choice as _choice, prompt as _prompt, serve as _serve)
 from signin_config import CONFIG

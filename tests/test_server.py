@@ -244,7 +244,7 @@ def test_manifest_result_contract_entries_are_safe_except_the_two_casa_delivers(
     assert tools["setup_gmail"] == {
         "result": "capability", "provides": ["auth_url"],
         "delivers": {"auth_url": "operator_link"}}
-    from casa_google_signin.service import AUTH_SLOT
+    from casa_google_signin.testing import AUTH_SLOT
     assert AUTH_SLOT == "auth_url"
     assert all(entry == {"result": "safe"} for name, entry in tools.items()
                if name not in ("setup_gmail", "send_attachment_to_chat"))

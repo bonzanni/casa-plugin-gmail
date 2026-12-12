@@ -20,9 +20,7 @@ import server
 from casa_google_signin import NotConnected, SignInUnreadable
 from casa_google_signin import erasure
 from casa_google_signin import service as signin_service
-from casa_google_signin.locks import collect_lock
-from casa_google_signin.records import Owner, notice_key
-from casa_google_signin.testing.fake_casa import state_hash
+from casa_google_signin.testing import Owner, collect_lock, notice_key, state_hash
 from helpers import OP, call, call_error
 from signin_config import CONFIG
 from test_server_signin import GMAIL_CALLS
@@ -540,7 +538,7 @@ def test_an_address_configured_with_spaces_and_capitals_signs_in(server_world, w
     configured address is stripped and lower-cased before anything is
     compared, and that is the address stored and reported."""
     server_world.restart(address="  Operator@Example.COM ")
-    assert server_world.auth.subject_email == OP
+    assert server._signin.account == OP
 
     assert _setup()["auth_url"] == "casa-cap-%032x" % 1
     _the_user_signs_in(world, "rt-new")

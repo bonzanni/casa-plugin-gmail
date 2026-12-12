@@ -104,7 +104,7 @@ def test_start_up_reads_the_settings_and_does_no_sign_in_work(server_world, stor
 
     assert _refreshed(stored) == [] and stored.files() == files
     assert not server_world.auth.in_service and server._client is None
-    assert server_world.auth.subject_email == OP
+    assert server._signin.account == OP
 
 
 def test_start_up_makes_the_data_directory_and_nothing_in_it(server_world):

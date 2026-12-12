@@ -18,8 +18,7 @@ import time
 
 import pytest
 
-from casa_google_signin.erasure import SIGN_IN_FILES
-from casa_google_signin.token_store import EPOCH_NAME
+from casa_google_signin.testing import EPOCH_NAME, SIGN_IN_FILES
 from test_sent_log import _SPAWN, _WAIT, _end, _wait_for
 
 SEND = {"to": ["a@example.org"], "subject": "Invoice 7", "body": "hello"}

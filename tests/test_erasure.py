@@ -21,9 +21,7 @@ import pytest
 
 import sent_log
 from casa_google_signin import erasure
-from casa_google_signin.locks import LOCK_NAME, collect_lock
-from casa_google_signin.records import notice_key
-from casa_google_signin.token_store import EPOCH_NAME
+from casa_google_signin.testing import EPOCH_NAME, LOCK_NAME, collect_lock, notice_key
 from signin_config import CONFIG
 from test_sent_log import _SPAWN, _WAIT, _end, _record_until_stopped, _wait_for
 

@@ -22,9 +22,8 @@ from mcp import Client
 
 import sent_log
 import server
-from casa_google_signin import GoogleMcp, NotConnected, SignIn, casa_broker
-from casa_google_signin.records import Owner
-from casa_google_signin.testing.fake_casa import state_hash
+from casa_google_signin import GoogleMcp, NotConnected, SignIn
+from casa_google_signin.testing import Owner
 from helpers import OP, call, call_error
 from signin_config import CONFIG, SENT_LOG_NAME
 
@@ -107,14 +106,6 @@ def _nothing_was_asked(server_world, google) -> bool:
     return google.calls == [] and server_world.rest.method_calls == []
 
 
-def _the_user_signs_in(world, token: str) -> None:
-    """The user opens the newest link handed to Casa and grants access:
-    Google gives Casa's callback a code for `token`."""
-    state, _meta = world.casa.mints[-1]
-    world.google.code(f"code-{token}", token, OP, CONFIG.scopes)
-    world.casa.redirect(state_hash(state), [["code", f"code-{token}"]])
-
-
 # ── One SignIn, built from the plugin's configuration ────────────────────────
 
 def test_the_server_holds_one_sign_in_wired_to_its_two_hooks():
@@ -122,7 +113,7 @@ def test_the_server_holds_one_sign_in_wired_to_its_two_hooks():
     assert isinstance(signin, SignIn) and signin.config is CONFIG
     assert signin.auth.on_activate is server._rebuild_runtime
     assert signin.service.on_leave is server._drop_runtime
-    assert str(signin.store.dir) == server.PLUGIN_DATA
+    assert signin.data_dir == server.PLUGIN_DATA and signin.plugin_root == server.PLUGIN_ROOT
 
 
 # The server module, imported by a new process, says where its own sign-in
@@ -257,22 +248,14 @@ def test_another_sessions_sign_in_is_named_in_the_librarys_words_by_the_gate_and
 
 # ── The served call's id reaches the library ─────────────────────────────────
 
-def test_the_link_is_handed_to_casa_under_the_id_of_the_setup_call_being_served(server_world,
-                                                                                monkeypatch):
+def test_the_link_is_handed_to_casa_under_the_id_of_the_setup_call_being_served(server_world):
     """Casa puts the link under the tool call that asked for it. The library
-    names that call in what it hands to Casa (`casa_broker.call_id()`), and
-    it knows the call only while the tool runs inside the library's
-    `casa_broker.serving`. So the setup tool is called here as Claude Code
-    calls it, through the server and with the call's id in the request, and
-    the id is read at the moment the link is handed over."""
-    seen = []
-    hand_over = casa_broker.deposit_link           # the world's stand-in for Casa's broker
-
-    def deposit(*args, **kwargs):
-        seen.append(casa_broker.call_id())
-        return hand_over(*args, **kwargs)
-
-    monkeypatch.setattr(casa_broker, "deposit_link", deposit)
+    names that call in what it hands to Casa, and it knows the call only
+    while the tool runs inside `SignIn.serving`. So the setup tool is called
+    here as Claude Code calls it, through the server and with the call's id
+    in the request, and the broker's stand-in records the id it was handed
+    with the link."""
+    world = server_world.world
 
     async def served_call():
         async with Client(server.mcp, mode="legacy") as client:
@@ -283,8 +266,7 @@ def test_the_link_is_handed_to_casa_under_the_id_of_the_setup_call_being_served(
     assert not result.is_error, result.content
     [content] = result.content
     assert json.loads(content.text)["auth_url"] == "casa-cap-%032x" % 1
-    assert seen == ["toolu_test"]
-    assert casa_broker.call_id() is None           # and no call is being served once it has returned
+    assert world.casa.broker.call_ids == ["toolu_test"]
 
 
 # ── The gate in front of every Gmail tool ────────────────────────────────────
@@ -461,7 +443,7 @@ def test_a_sign_in_from_setup_to_erase(server_world):
     (_state, meta), = world.casa.mints
     assert meta["kind"] == "gmail-oauth"
 
-    _the_user_signs_in(world, "rt-new")
+    world.user_signs_in("rt-new")
     collected = json.loads(server.gmail_auth_collect())
     assert collected == {"status": "ok", "messages": [T.connected.format(account=OP)],
                          "promoted": True}

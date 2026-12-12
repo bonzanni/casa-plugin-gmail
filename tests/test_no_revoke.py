@@ -15,9 +15,6 @@ import re
 from pathlib import Path
 
 import server
-from casa_google_signin.testing.fake_casa import state_hash
-from helpers import OP
-from signin_config import CONFIG
 
 SERVER = Path(__file__).resolve().parent.parent / "server"
 # A revoke URL or path, not the word: prose that says a token is never
@@ -55,9 +52,7 @@ def test_no_tool_asks_google_to_revoke_from_the_first_setup_to_the_full_erase(se
     world = server_world.world
     server_world.rest.list_send_as.return_value = []
     json.loads(server.setup_gmail())                         # a link, used: the first sign-in
-    state, _meta = world.casa.mints[-1]
-    world.google.code("code-A", "rt-A", OP, CONFIG.scopes)
-    world.casa.redirect(state_hash(state), [["code", "code-A"]])
+    world.user_signs_in("rt-A")
     assert json.loads(server.gmail_auth_collect())["promoted"]
     assert json.loads(server.list_send_as()) == []
     world.attempt("rt-B")                                    # a second sign-in, which replaces the first
