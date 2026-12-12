@@ -1,0 +1,4 @@
+# What an install of the plugin holds. Casa installs the tree of a commit as
+# `git archive` writes it, which leaves out every path marked export-ignore.
+# The tests are for a checkout: they are no part of a running plugin.
+/tests export-ignore
