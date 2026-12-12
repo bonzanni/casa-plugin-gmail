@@ -892,6 +892,30 @@ def test_readme_binds_a_link_to_its_address_only_with_both_ends_on_0_18_1():
     assert "collected by a session still running 0.18.0" in text
 
 
+def test_readme_says_one_send_per_request_id_needs_every_session_on_0_18_2():
+    """A session still running 0.18.1 takes no request lock, so beside it two
+    sessions can still send one request_id twice (#29)."""
+    text = " ".join(_read(README).split())
+    section = text.split(_README_UPDATE_HEADING)[1].split(" ### ")[0]
+    assert ("restart every casa session that uses Gmail, or let it finish: one send "
+            "per `request_id` across sessions holds only once every session runs "
+            "0.18.2 or later") in section
+    assert "does not take the lock the others wait on" in section
+    row = text.split("| `send_message` ⚠️ |")[1].split(" | `reply`")[0]
+    assert "`request_id` stops a retry from sending twice, in this session or another" in row
+
+
+def test_readme_says_an_erase_waits_out_an_attachment_save():
+    """#31: the README used to say a save in another session could write its
+    file after an erase."""
+    text = " ".join(_read(README).split())
+    assert "can still write its file after an erase" not in text
+    uninstalling = text.split("### Uninstalling")[1].split(" ## ")[0]
+    assert ("An erase does not run while an email is being sent or an attachment is "
+            "being saved, in any casa session") in uninstalling
+    assert "A session still running a version before 0.18.2" in uninstalling
+
+
 def test_readme_says_a_refused_permission_is_not_a_working_connection():
     text = " ".join(_read(README).split())
     row = text.split("`permissions_update_needed` (")[1].split("), or `unavailable`")[0]
