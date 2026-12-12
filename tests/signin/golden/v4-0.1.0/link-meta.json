@@ -1,0 +1,20 @@
+[
+  {
+    "kind": "example-oauth",
+    "v": 2,
+    "epoch": 0,
+    "owner": {
+      "address": "a@example.com",
+      "client": "client-example"
+    }
+  },
+  {
+    "kind": "example-oauth",
+    "v": 2,
+    "epoch": 12,
+    "owner": {
+      "address": "a@example.com",
+      "client": "client-example"
+    }
+  }
+]

@@ -1,0 +1,1 @@
+{"v": 4, "notices": [{"key": "d1fca7ab53753562c3cb053dd9942126dd1fab1bdb6cb752d00c78db66d8eb37:connected", "message": "Example connected as a@example.com.", "offered": 0, "epoch": 0, "owner": {"address": "a@example.com", "client": "client-example"}}]}
