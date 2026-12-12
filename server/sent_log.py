@@ -80,8 +80,9 @@ def writing(path: str):
     and reports incomplete; it never reports complete with the file on its
     way back.
 
-    Waits, on the calling thread, while an erase's walk or the daily cleanup
-    holds the lock exclusively. Both are file operations only. The tools run
+    Waits, on the calling thread, while an erase's walk or a sweep of the
+    request lock files (at a server's start-up, and daily) holds the lock
+    exclusively. Both are file operations only. The tools run
     on the event-loop thread (server._tool), so the loop stands still for
     that wait; an erase in this same process runs on that thread too, and so
     is never what this waits for."""
@@ -114,8 +115,8 @@ def no_send_running(path: str):
 # One lock file per request_id, in this folder beside the log. A send holds
 # its request_id's file exclusively across check -> send -> record, so two
 # server processes given one request_id send once. The files are deleted only
-# by a holder of the sends lock EXCLUSIVE (an erase's walk, the daily
-# cleanup): every process with one of them open holds the sends lock shared
+# by a holder of the sends lock EXCLUSIVE (an erase's walk, the sweep at a
+# server's start-up and in the daily cleanup): every process with one of them open holds the sends lock shared
 # from before it opens the file until after it closes it, so under the
 # exclusive lock none is open and none can be opened, and unlinking one
 # cannot split a lock in two.
@@ -290,6 +291,9 @@ class SentLog:
                 # only has to exist.
                 print(f"WARNING: sent_log.json could not be read ({exc}).", flush=True)
                 self._data = {}
+        # Once per process as well as daily: a server process rarely lives
+        # the day the cleanup timer waits.
+        self._remove_request_locks()
         self._schedule_cleanup()
 
     def _load(self) -> dict:
@@ -412,12 +416,17 @@ class SentLog:
         self._remove_request_locks()
 
     def _remove_request_locks(self):
-        """Delete every request lock file, if no send is running in any
-        server process; otherwise none, until the next run. Only the holder
-        of the sends lock exclusive may delete them (see `SEND_IDS_DIR`); the
-        folder stays. What is left between two runs is one empty file per
-        request_id sent since the last run that found no send running."""
+        """Delete every request lock file, if no send or save is running in
+        any server process; otherwise none, until the next run. Only the
+        holder of the sends lock exclusive may delete them (see
+        `SEND_IDS_DIR`), and the lock is only tried, never waited for; the
+        folder stays. Run as each server process builds its log, and by the
+        daily cleanup: what is left is one empty file per request_id sent
+        since the last of those runs, in any process, that found nothing
+        running."""
         directory = _send_ids_dir(self._path)
+        if not os.path.isdir(directory):
+            return          # nothing to delete: do not make the sends lock for it
         try:
             with no_send_running(self._path) as free:
                 if not free:

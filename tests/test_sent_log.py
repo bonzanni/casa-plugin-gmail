@@ -646,6 +646,55 @@ def test_cleanup_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
     assert _request_lock_files(tmp_path) == []
 
 
+def test_start_up_removes_the_request_lock_files_when_no_send_runs(tmp_path):
+    """A server process rarely lives the day the cleanup timer waits, so each
+    one also sweeps once as it builds its log."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+
+    async def two_sends():
+        for request_id in ("r-1", "r-2"):
+            async with sent_log.sending(path), sent_log.request_lock(path, request_id):
+                pass
+
+    anyio.run(two_sends)
+    assert len(_request_lock_files(tmp_path)) == 2
+    sent_log.SentLog(path)
+    assert _request_lock_files(tmp_path) == []        # the folder itself stays
+
+
+def test_start_up_leaves_the_request_lock_files_while_a_send_runs(tmp_path):
+    """Another server process starts while this one sends: it deletes
+    nothing, and the lock file is still the one the send holds."""
+    import anyio
+    import sent_log
+    path = str(tmp_path / "sent_log.json")
+
+    async def a_send_meets_a_start_up():
+        async with sent_log.sending(path), sent_log.request_lock(path, "r-1"):
+            before = _request_lock_files(tmp_path)
+            sent_log.SentLog(path)
+            after = _request_lock_files(tmp_path)
+            fd = os.open(tmp_path / sent_log.SEND_IDS_DIR / after[0], os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            return before, after
+
+    before, after = anyio.run(a_send_meets_a_start_up)
+    assert len(before) == 1 and after == before
+
+
+def test_start_up_with_no_request_lock_files_makes_no_sends_lock(tmp_path):
+    """Nothing to sweep, nothing to lock: a log built in a folder no send has
+    used leaves only its own lock there."""
+    make_log(tmp_path)
+    assert sorted(os.listdir(tmp_path)) == ["sent_log.lock"]
+
+
 # --- only a log that does not parse is corrupt; one that cannot be read is
 # --- left alone, and nothing is sent on the strength of it
 
