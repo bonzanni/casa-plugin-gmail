@@ -649,6 +649,109 @@ def test_attachment_on_the_root_part_gets_a_usable_id():
     assert client.find_attachment("msg1", att["attachment_id"])["gmail_attachment_id"] == "ANGjdJ-root2"
 
 
+# --- #7: attachments whose content Gmail sends inline ---
+# Gmail's MessagePartBody: when attachmentId is absent, the entire content of
+# the part is in body.data. A part with a filename is an attachment either way.
+
+RECEIPT = b"%PDF-1.4 receipt"
+SCAN = b"%PDF-1.4 scan"
+
+
+def _b64_bytes(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _related_payload() -> dict:
+    """An HTML mail whose multipart/related carries receipt.pdf inline."""
+    return {
+        "partId": "", "mimeType": "multipart/mixed", "headers": [],
+        "parts": [
+            {"partId": "0", "mimeType": "multipart/related", "filename": "", "parts": [
+                {"partId": "0.0", "mimeType": "text/html", "filename": "",
+                 "body": {"data": _b64("<p>Your receipt</p>"), "size": 19}},
+                {"partId": "0.1", "mimeType": "application/pdf", "filename": "receipt.pdf",
+                 "body": {"data": _b64_bytes(RECEIPT), "size": len(RECEIPT)}},
+            ]},
+        ],
+    }
+
+
+def _root_inline_payload(size: int = len(SCAN)) -> dict:
+    """A single-part message whose root part is the attachment, sent inline."""
+    return {"partId": "", "mimeType": "application/pdf", "filename": "scan.pdf",
+            "headers": [], "body": {"data": _b64_bytes(SCAN), "size": size}}
+
+
+def _mixed_payload(n: int = 0) -> dict:
+    """One attachment Gmail must be asked for, and one sent inline."""
+    return {
+        "partId": "", "mimeType": "multipart/mixed", "headers": [],
+        "parts": [
+            {"partId": "0", "mimeType": "text/plain", "filename": "",
+             "body": {"data": _b64("See attached."), "size": 13}},
+            {"partId": "1", "mimeType": "application/pdf", "filename": "invoice.pdf",
+             "body": {"attachmentId": f"ANGjdJ-fetch{n}-inv", "size": 1234}},
+            {"partId": "2", "mimeType": "multipart/related", "filename": "", "parts": [
+                {"partId": "2.0", "mimeType": "text/html", "filename": "",
+                 "body": {"data": _b64("<p>Receipt below</p>"), "size": 20}},
+                {"partId": "2.1", "mimeType": "application/pdf", "filename": "receipt.pdf",
+                 "body": {"data": _b64_bytes(RECEIPT), "size": len(RECEIPT)}},
+            ]},
+        ],
+    }
+
+
+def _message_service(client, payload):
+    """messages.get answers with ``payload(n)`` on its n-th call; the calls are
+    recorded. Gmail's attachments.get answers b"PDF" for any id."""
+    fetches = []
+
+    def _get(**kwargs):
+        n = len(fetches)
+        fetches.append(kwargs)
+        resp = MagicMock()
+        resp.execute.return_value = {"id": "msg1", "threadId": "thr1", "payload": payload(n)}
+        return resp
+
+    messages = client._service.users.return_value.messages.return_value
+    messages.get.side_effect = _get
+    messages.attachments.return_value.get.return_value.execute.return_value = {
+        "data": "UERG", "size": 3}
+    return fetches
+
+
+def test_an_inline_attachment_in_a_nested_related_part_is_listed():
+    client = make_client()
+    _message_service(client, lambda n: _related_payload())
+    email = client.get_email("msg1")
+    assert email["attachments"] == [{"attachment_id": "0.1", "filename": "receipt.pdf",
+                                     "mime_type": "application/pdf",
+                                     "size_bytes": len(RECEIPT)}]
+    assert email["body"] == "<p>Your receipt</p>"   # the body is never an attachment
+    assert client.find_attachment("msg1", "0.1")["filename"] == "receipt.pdf"
+
+
+def test_an_inline_attachment_on_the_root_part_is_listed():
+    client = make_client()
+    _message_service(client, lambda n: _root_inline_payload())
+    [att] = client.get_email("msg1")["attachments"]
+    assert (att["attachment_id"], att["filename"], att["size_bytes"]) == (
+        "root", "scan.pdf", len(SCAN))
+    assert client.find_attachment("msg1", "root")["filename"] == "scan.pdf"
+
+
+def test_inline_and_fetched_attachments_are_listed_together():
+    client = make_client()
+    _message_service(client, _mixed_payload)
+    listed = client.get_email("msg1")["attachments"]
+    assert [(a["attachment_id"], a["filename"]) for a in listed] == [
+        ("1", "invoice.pdf"), ("2.1", "receipt.pdf")]
+    # The fetched one is unchanged: found with the id from its own fetch.
+    assert client.find_attachment("msg1", "1")["gmail_attachment_id"] == "ANGjdJ-fetch1-inv"
+    assert client.find_attachment("msg1", "2.1")["filename"] == "receipt.pdf"
+
+
 # --- The HTML part goes to the agent as it is ---
 
 def _html_part(html: str) -> dict:
