@@ -19,7 +19,7 @@ import gmail_client
 import sent_log
 import server
 import signin_config
-from signin_config import CONFIG, SCOPES, SENDING_TOOLS, SENT_LOG_NAME
+from signin_config import CHANGING_TOOLS, CONFIG, SCOPES, SENDING_TOOLS, SENT_LOG_NAME
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
@@ -45,30 +45,39 @@ def test_the_sign_in_tools_are_the_ones_the_manifest_names_and_the_server_serves
     assert len(set(dataclasses.astuple(tools))) == 4
 
 
-def test_googles_gmail_mcp_server_and_the_tools_that_send_through_it():
+def test_googles_gmail_mcp_server_and_the_tools_that_change_something_through_it():
+    """The sends, and every other tool that changes the mailbox (until
+    0.20.0 the sends only: an unsettled answer to a change read as a
+    refusal)."""
     assert CONFIG.mcp.url == "https://gmailmcp.googleapis.com/mcp/v1"
     assert CONFIG.mcp.server_name == "Gmail"
-    assert CONFIG.mcp.maybe_done_tools == SENDING_TOOLS == frozenset(
-        {"send_message", "reply", "forward"})
-    # Each is a tool this server sends through.
+    assert SENDING_TOOLS == frozenset({"send_message", "reply", "forward"})
+    assert CONFIG.mcp.maybe_done_tools == SENDING_TOOLS | CHANGING_TOOLS
+    assert CHANGING_TOOLS == frozenset({
+        "create_label", "update_label", "label_message", "unlabel_message",
+        "update_message_labels", "label_thread", "unlabel_thread", "create_draft",
+        "update_draft", "untrash_message", "untrash_thread", "create_filter"})
+    # Each is a tool this server serves.
     served = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
-    assert SENDING_TOOLS <= served
+    assert CONFIG.mcp.maybe_done_tools <= served
 
 
-def test_a_send_whose_outcome_is_unknown_says_to_check_sent():
+def test_the_librarys_two_sentences_for_a_change_hedge():
+    """Until 0.20.0 both spoke of a send only, and the first said the answer
+    "could not be read" where it was read and settled nothing."""
     assert CONFIG.mcp.check_suffix == (
-        "Nothing confirms whether it went out: check Sent before trying again.")
+        "The request was not run, so most likely nothing was sent or changed; "
+        "check before trying again.")
     assert CONFIG.mcp.unconfirmed_text == (
-        "Google may have sent it, but its answer could not be read; "
-        "check Sent before trying again.")
+        "Google did not confirm whether it did this; check before trying again.")
 
 
-def test_a_send_google_did_not_answer_stays_unavailable_and_both_confirm_modes_stay():
-    """The two options library 0.2.0 added are left as they come. A send
-    that got no answer, or a 5xx, is "unavailable" with the sentence saying
-    to check Sent, not "sent_unconfirmed". A send answers Google's
+def test_a_send_google_did_not_answer_is_unconfirmed_and_both_confirm_modes_stay():
+    """A send that got no answer after the request may have left, or a 5xx
+    that does not say it was not run, is "sent_unconfirmed" (until 0.20.0
+    it was "unavailable", with nothing recorded). A send answers Google's
     confirmation once, an allowed read once or always."""
-    assert CONFIG.mcp.unanswered_write_is_unconfirmed is False
+    assert CONFIG.mcp.unanswered_write_is_unconfirmed is True
     assert CONFIG.mcp.confirm_modes == frozenset({"once", "always"})
 
 

@@ -20,7 +20,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from casa_google_signin import (ConfirmationRequired, GoogleMcp, GoogleToolError,
                                 GoogleWriteUnconfirmed, SignIn, casa_broker)
-from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
+from gmail_client import (BULK_CEILING, GmailClient, _decode_bytes, _refuse_system_label,
+                          criteria_to_query)
 from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
@@ -415,6 +416,35 @@ _MessageListVisibility = Literal["MESSAGE_LIST_VISIBILITY_UNSPECIFIED", "SHOW", 
 _DraftView = Literal["DRAFT_VIEW_UNSPECIFIED", "DRAFT_VIEW_METADATA_ONLY", "DRAFT_VIEW_FULL"]
 
 
+# What a change says when Google may have made it and did not confirm it:
+# where to look before making it again. A repeat is never called harmless:
+# a label or trash change repeated after another change undoes that one,
+# and a draft or label update overwrites a later edit.
+_CHANGE_UNCONFIRMED = ("Google did not confirm whether it made this change; check "
+                       "the current state before making it again.")
+_UNCONFIRMED_CHANGES = {
+    "create_label": ("Google did not confirm whether it created the label; check "
+                     "list_labels before trying again."),
+    "create_draft": ("Google did not confirm whether it created the draft; check "
+                     "list_drafts before trying again."),
+    "update_label": ("Google did not confirm whether it updated the label; check "
+                     "list_labels before updating it again."),
+    "update_draft": ("Google did not confirm whether it updated the draft; read it "
+                     "with get_draft before updating it again."),
+    **{tool: _CHANGE_UNCONFIRMED for tool in (
+        "label_message", "unlabel_message", "update_message_labels", "label_thread",
+        "unlabel_thread", "untrash_message", "untrash_thread")},
+}
+FILTER_UNCONFIRMED = ("Google did not confirm whether it created the filter; check "
+                      "list_filters before trying again.")
+FILTER_LABEL_UNCONFIRMED = ('Google did not confirm whether it created the label '
+                            '"{name}", and the filter was not attempted; check '
+                            'list_labels before trying again.')
+FILTER_LABEL_MADE = 'The label "{name}" was created. '
+FILTER_NOT_ASKED = ("Google asked for a confirmation I cannot give here, so the filter was "
+                    "not created; this is yours to do in Gmail.")
+
+
 async def _passthrough(tool: str, arguments: dict) -> str:
     """Google's `tool` with the agent's arguments; one left unset (None, or an
     empty string) is left out, so Google applies its own default. Each tool
@@ -432,6 +462,8 @@ async def _passthrough(tool: str, arguments: dict) -> str:
         raise ValueError(
             "Google asked for a confirmation this plugin does not relay, so "
             f"{tool} did nothing.") from None
+    except GoogleWriteUnconfirmed as exc:
+        raise ValueError(_UNCONFIRMED_CHANGES.get(tool, str(exc))) from None
 
 
 @_tool
@@ -626,8 +658,17 @@ async def _filter_label(name: str) -> tuple[dict, dict[str, str]]:
         if hit is not None:
             return {"labelId": hit["labelId"], "name": hit["name"], "created": False}, names
     made = await _google.call("create_label", {"displayName": name}, confirm="none")
+    if not _named_id(made, "labelId"):
+        # Google answered without naming a label: nothing confirms one.
+        raise GoogleWriteUnconfirmed(FILTER_LABEL_UNCONFIRMED.format(name=name))
     names[made["labelId"]] = made.get("name", name)
     return {"labelId": made["labelId"], "name": made.get("name", name), "created": True}, names
+
+
+def _named_id(answer, key: str) -> bool:
+    """Whether Google's answer names what it made: a non-empty string under
+    `key`."""
+    return isinstance(answer, dict) and isinstance(answer.get(key), str) and bool(answer[key])
 
 
 def _backfill(criteria: dict, add_ids: list[str], remove_ids: list[str],
@@ -661,21 +702,41 @@ async def create_filter(criteria: CriteriaArgument, action: ActionArgument,
         raise ValueError("Give the filter an action: action.addLabelIds, "
                          "action.removeLabelIds or label_name. Nothing was created.")
     _signin.require()
-    result, names = {}, {}
+    result, names, label = {}, {}, None
     if label_name.strip():
-        label, names = await _filter_label(label_name.strip())
+        try:
+            label, names = await _filter_label(label_name.strip())
+        except GoogleWriteUnconfirmed:
+            raise ValueError(FILTER_LABEL_UNCONFIRMED.format(name=label_name.strip())) from None
         if label["labelId"] not in add_ids:
             add_ids.append(label["labelId"])
         action = {**action, "addLabelIds": add_ids}
+    # A label this call created stays whatever becomes of the filter, so a
+    # failure of the filter step says so first.
+    made_label = FILTER_LABEL_MADE.format(name=label["name"]) if label and label["created"] else ""
     try:
-        made = await _google.call("create_filter", {"criteria": criteria, "action": action},
-                                  confirm="once")
-        result = {"created": True, "filter_id": made.get("id", "")}
-    except GoogleToolError as exc:
-        if "Filter already exists" not in str(exc):
+        try:
+            made = await _google.call("create_filter",
+                                      {"criteria": criteria, "action": action},
+                                      confirm="once")
+            if not _named_id(made, "id"):
+                raise GoogleWriteUnconfirmed(FILTER_UNCONFIRMED)
+            result = {"created": True, "filter_id": made["id"]}
+        except GoogleToolError as exc:
+            if "Filter already exists" not in str(exc):
+                raise
+            result = {"created": False,
+                      "note": "An identical filter already exists; list_filters gives its id."}
+    except GoogleWriteUnconfirmed:
+        raise ValueError(made_label + FILTER_UNCONFIRMED) from None
+    except ConfirmationRequired:
+        if not made_label:
             raise
-        result = {"created": False,
-                  "note": "An identical filter already exists; list_filters gives its id."}
+        raise ValueError(made_label + FILTER_NOT_ASKED) from None
+    except Exception as exc:
+        if not made_label:
+            raise
+        raise ValueError(f"{made_label}Creating the filter failed: {exc}") from None
     if label_name.strip():
         result["label"] = label
     result["applied_to_existing"] = (
@@ -691,6 +752,15 @@ def delete_filter(filter_id: str, description: str) -> str:
 
 
 # ── Attachments ────────────────────────────────────────────────────────────
+
+def _attachment_bytes(message_id: str, att_meta: dict) -> bytes:
+    """The content of the attachment find_attachment returned: fetched from
+    Gmail, or decoded from the message when Gmail sent it inline. Callers
+    check the size Gmail reports before this."""
+    if att_meta.get("gmail_attachment_id"):
+        return _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+    return _decode_bytes(att_meta.get("inline_data", ""))
+
 
 @_tool
 def list_attachments(message_id: str) -> str:
@@ -716,7 +786,7 @@ def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10
             raise ValueError(f"Attachment exceeds size limit of {max_bytes} bytes. Pass max_bytes=0 to disable the limit.")
         if size > casa_handoff.MAX_FILE_BYTES:
             raise ValueError(f"Attachment is larger than {casa_handoff.MAX_FILE_BYTES} bytes, the handoff limit.")
-        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        data = _attachment_bytes(message_id, att_meta)
         fallback = f"attachment_{attachment_id}"[:100]
         try:
             out = casa_handoff.publish(
@@ -870,7 +940,7 @@ def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = 
                      "nothing was sent.")
         if att_meta["size_bytes"] > CHAT_MAX_BYTES:
             raise ValueError(too_large)
-        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        data = _attachment_bytes(message_id, att_meta)
         name = casa_handoff.clean_filename(
             att_meta["filename"], f"attachment_{attachment_id}"[:100])
         kind, sent_as, payload = _chat_form(name, data)
@@ -917,6 +987,31 @@ def list_send_as() -> str:
 # (log_lock) guards its file only and is never held across an await. A
 # server older than 0.18.2 running beside this one takes no lock file, which
 # is why the README says to restart every session after updating.
+#
+# A send is confirmed only by a message id in Google's answer, on both
+# paths. Any other outcome after the request may have left is
+# "sent_unconfirmed", and with a request_id the log keeps a pending receipt:
+# while it is in the log (at least 90 days, or until an erase) every send under that
+# id is refused (SEND_MAY_HAVE_GONE_OUT). What Google refused, or never
+# received, raises as Google's error and records nothing.
+
+SEND_UNCONFIRMED = ("Google did not confirm whether it sent this email, and it may "
+                    "still arrive; check Sent again after a few minutes before trying "
+                    "again.")
+SEND_UNCONFIRMED_RETRY = ("Google did not confirm whether it sent this email, and it "
+                          "may still arrive; check Sent again after a few minutes, "
+                          "and only if it is still not there send it with a new "
+                          "request_id.")
+SEND_TOOL_ERROR = ("If this does not say why Google refused it, check Sent before "
+                   "sending it again.")
+SEND_MAY_HAVE_GONE_OUT = ("Not sent: an earlier send with this request_id may have "
+                          "gone out, or may still arrive; check Sent again after a "
+                          "few minutes, and send what is still missing with a new "
+                          "request_id.")
+PENDING_NOT_LOGGED = ("The sent log could not be written reliably ({error}); check "
+                      "Sent before any retry.")
+SENT_NOT_LOGGED = ("Sent, but the sent log could not be written reliably ({error}); "
+                   "do not send it again.")
 
 _send_locks: dict[str, list] = {}       # request_id -> [asyncio.Lock, users]
 
@@ -972,9 +1067,12 @@ def _google_arguments(**arguments) -> dict:
 
 async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                      reply: bool = False) -> str:
-    """Check the sent log, run `send` (async, returns the message id), record.
-    `subject` is the log's key for the message (for a reply or forward, the
-    message it answers).
+    """Check the sent log, run `send` (async, returns Google's answer),
+    record. `subject` is the log's key for the message (for a reply or
+    forward, the message it answers). The send is confirmed only by a
+    non-empty message id in the answer (`_message_id`); anything else that
+    `send` returns, and GoogleWriteUnconfirmed, is sent_unconfirmed, with a
+    pending receipt under a request_id.
 
     Shielded from cancellation, the locks included: a call cancelled while
     Google sends (Casa's notifications/cancelled interrupts the handler)
@@ -1014,24 +1112,41 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                                 f"The sent log could not be read ({exc}), so I cannot tell "
                                 "whether this request_id was already sent. Nothing was sent. "
                                 "Try again in a moment.") from None
+                        if existing is sent_log.PENDING:
+                            raise ValueError(SEND_MAY_HAVE_GONE_OUT)
                         if existing is not None:
                             return _ok({"message_id": existing, "already_sent": True})
                     try:
-                        message_id = await send()
-                    except GoogleWriteUnconfirmed as exc:
-                        # Google may have sent it; with no id there is nothing to record.
-                        return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+                        message_id = _message_id(await send())
+                        if message_id is None:
+                            raise GoogleWriteUnconfirmed(SEND_UNCONFIRMED)
+                    except GoogleWriteUnconfirmed:
+                        # Google may have sent it. The pending receipt stops this
+                        # request_id; a note says when it may not have been kept.
+                        result = {"status": "sent_unconfirmed", "message":
+                                  SEND_UNCONFIRMED_RETRY if request_id else SEND_UNCONFIRMED}
+                        if request_id:
+                            try:
+                                _log.record(request_id, None, to, subject, cc=cc, bcc=bcc,
+                                            pending=True)
+                            except OSError as exc:
+                                result["note"] = PENDING_NOT_LOGGED.format(error=exc)
+                        return _ok(result)
                     except ConfirmationRequired as exc:
                         raise ValueError(f"{exc} Nothing was sent.") from None
+                    except Exception as exc:
+                        # Any other error: usually Google's refusal, which
+                        # says why, but it can come after the email went
+                        # out. Nothing is recorded, so that the corrected
+                        # email can be sent under this request_id.
+                        raise ValueError(f"{exc} {SEND_TOOL_ERROR}") from None
                     result = {"message_id": message_id, "already_sent": False}
                     if request_id:
                         try:
                             _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
                         except OSError as exc:
-                            # Sent all the same: say so, and that a retry would send again.
-                            result["note"] = (
-                                f"Sent, but the sent log could not be written ({exc}), so a "
-                                "retry with this request_id would send it again.")
+                            # Sent all the same; whether the receipt was kept is unknown.
+                            result["note"] = SENT_NOT_LOGGED.format(error=exc)
                     return _ok(result)
         except sent_log.RequestLockUnavailable as exc:
             # Raised before the lock is held, so before the check and the send;
@@ -1042,11 +1157,19 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                 "Nothing was sent. Try again in a moment.") from None
 
 
-async def _google_send(tool: str, arguments: dict) -> str:
-    result = await _google.call(tool, arguments, confirm="once")
-    # Google completed the send: even without an id it is recorded, so a
-    # retry with the same request_id is answered already_sent.
-    return result.get("id") or ""
+def _message_id(answer) -> str | None:
+    """The message id that confirms a send, or None. Google's answer to a
+    send (its server's structured result, or the Gmail API's message)
+    names the message it sent; an answer with no such id, or with an error
+    beside one, settles nothing."""
+    if not isinstance(answer, dict) or "error" in answer:
+        return None
+    message_id = answer.get("id")
+    return message_id if isinstance(message_id, str) and message_id else None
+
+
+async def _google_send(tool: str, arguments: dict) -> dict:
+    return await _google.call(tool, arguments, confirm="once")
 
 
 @_tool
@@ -1065,7 +1188,7 @@ async def send_message(
     request_id: str = "",
     from_address: str = "",
 ) -> str:
-    """Send a new email now from the user's Gmail: recipients in to (at least one), cc and bcc (bcc is hidden from everyone else); the message in body (plain text, no Markdown) and/or htmlBody (rich HTML). To thread it under a conversation, give replyThreadId or replyToMessageId. attachment_paths: absolute paths of files to attach (from download_attachment or another plugin's handoff). request_id: one per email you mean to send; calling again with the same request_id and recipients and subject does not send it twice (already_sent: true). from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody, includeSignature or threading). Drafts are sent by the user in Gmail, not here. Protected: requires the user's tap-approval."""
+    """Send a new email now from the user's Gmail: recipients in to (at least one), cc and bcc (bcc is hidden from everyone else); the message in body (plain text, no Markdown) and/or htmlBody (rich HTML). To thread it under a conversation, give replyThreadId or replyToMessageId. attachment_paths: absolute paths of files to attach (from download_attachment or another plugin's handoff). request_id: one per email you mean to send; calling again with the same request_id and recipients and subject answers already_sent: true instead of sending it twice, while the sent log holds Google's confirmation of that send; if the answer carries a note that the sent log could not be written, do not send that email again. After a send came back sent_unconfirmed without a note, every send under its request_id is refused while its pending receipt is in the sent log. from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody, includeSignature or threading). Drafts are sent by the user in Gmail, not here. Protected: requires the user's tap-approval."""
     _require_recipients(to)
     _refuse_with_from_address(from_address, htmlBody=htmlBody, includeSignature=includeSignature,
                               replyThreadId=replyThreadId, replyToMessageId=replyToMessageId)

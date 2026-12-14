@@ -241,7 +241,7 @@ class _Gmail:
             "attachment_id": "0", "filename": "invoice.pdf", "mime_type": "application/pdf",
             "size_bytes": len(PDF), "gmail_attachment_id": "g-1"}
         self.rest.get_attachment_data.return_value = PDF
-        self.rest.send_email.return_value = "rest-1"
+        self.rest.send_email.return_value = {"id": "rest-1"}
 
     def _deposit(self, slot, path, *, kind, caption, filename):
         self.deposits.append(filename)
@@ -309,7 +309,7 @@ class _Gmail:
         if at == "Google's send":
             patch(self.google, "at_the_send", held.before(lambda: None))
         elif at == "the Gmail API's send":
-            self.rest.send_email.side_effect = held.before(lambda *a, **k: "rest-1")
+            self.rest.send_email.side_effect = held.before(lambda *a, **k: {"id": "rest-1"})
         elif at == "the write of its file":
             def open_held(file, mode="r", *args, **kwargs):
                 opened = held.before(open) if "w" in mode else open

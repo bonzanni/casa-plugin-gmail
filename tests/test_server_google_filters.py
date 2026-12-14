@@ -51,7 +51,7 @@ def build_filter_server(fake):
         if fake.filter_prompts:
             choice = _choice(ctx)
             if choice is None:
-                return _prompt("Create this filter?", ["ALLOW_ONCE", "DENY_ONCE"])
+                return _prompt("Create this filter?", fake.filter_choices)
             if choice != "ALLOW_ONCE":
                 raise ToolError("Action canceled")
         if fake.filter_error:
@@ -93,6 +93,7 @@ def google(_filter_server):
     fake.url = url
     fake.filters = []
     fake.filter_prompts = True
+    fake.filter_choices = ["ALLOW_ONCE", "DENY_ONCE"]
     fake.filter_error = ""
     fake.labels = [Label(labelId="STARRED", name="STARRED", labelType="SYSTEM"),
                    Label(labelId="Label_1", name="News")]
@@ -171,6 +172,36 @@ def test_create_filter_denied_no_backfill(served, google):
     google.filter_error = "Action canceled"
     call_error("create_filter", {**STAR, "apply_to_existing": True})
     served._client.apply_to_matching.assert_not_called()
+
+
+NO_ONCE = ("Google asked for a confirmation I cannot give here; nothing was done. "
+           "This is yours to do in Gmail.")
+
+
+def test_a_confirmation_the_plugin_cannot_give_creates_nothing(served, google):
+    """Regression control (0.20.0 did the same): Google's question offers
+    no one-time yes, so nothing was done."""
+    google.filter_choices = ["ALLOW_ALWAYS", "DENY_ONCE"]
+    text = call_error("create_filter", {**STAR, "apply_to_existing": True})
+    assert text == f"Error executing tool create_filter: {NO_ONCE}"
+    assert google.filters == []
+    served._client.apply_to_matching.assert_not_called()
+
+
+def test_a_confirmation_the_plugin_cannot_give_after_its_label_says_the_label_was_made(
+        served, google):
+    """The label was created, and then Google asked a question about the
+    filter that offers no one-time yes. 0.20.0 said Google refused the
+    filter's request, and the agent did not learn of the label; then the
+    message said both that the label was created and that nothing was done."""
+    google.filter_choices = ["ALLOW_ALWAYS", "DENY_ONCE"]
+    text = call_error("create_filter", {"criteria": {"from": "shop@example.org"},
+                                        "action": {}, "label_name": "Receipts"})
+    assert text == ('Error executing tool create_filter: The label "Receipts" was created. '
+                    "Google asked for a confirmation I cannot give here, so the filter was "
+                    "not created; this is yours to do in Gmail.")
+    assert [l.name for l in google.labels][-1] == "Receipts"
+    assert google.filters == []
 
 
 def test_create_filter_creates_missing_label(served, google):

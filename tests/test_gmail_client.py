@@ -1,7 +1,22 @@
 import re
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
+
+
+def _answered(status, error=None):
+    """users.messages.send's execute() as googleapiclient runs it over the
+    send's own transport (`http`): the POST reaches Google, the transport
+    records its status, and the mock's return_value is the answer, or
+    `error` is raised. The transport, and how a send is judged from it, is
+    tested over a socket in test_rest_send_once.py; these tests are about
+    the message built."""
+    def execute(http=None, num_retries=0):
+        http.http.sends.append(status)
+        if error is not None:
+            raise error
+        return DEFAULT
+    return execute
 
 
 def make_client():
@@ -11,6 +26,9 @@ def make_client():
         mock_build.return_value = MagicMock()
         client = GmailClient(creds)
         client._service = mock_build.return_value
+    send = client._service.users.return_value.messages.return_value.send
+    send.return_value.execute.side_effect = _answered(200)
+    send.return_value.execute.return_value = {"id": "s"}
     return client
 
 
@@ -351,14 +369,14 @@ def test_trash_and_spam_refuse_unknown_kind():
 def test_send_email_calls_send_api():
     client = make_client()
     client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "sent1"}
-    msg_id = client.send_email("to@b.com", "Hello", "Body text")
-    assert msg_id == "sent1"
+    assert client.send_email("to@b.com", "Hello", "Body text") == {"id": "sent1"}
 
 def test_send_email_rate_limit_raises():
     from googleapiclient.errors import HttpError
     client = make_client()
     resp = MagicMock(status=429)
-    client._service.users.return_value.messages.return_value.send.return_value.execute.side_effect = HttpError(resp, b"rate limit")
+    client._service.users.return_value.messages.return_value.send.return_value.execute.side_effect = _answered(
+        429, HttpError(resp, b"rate limit"))
     with pytest.raises(ValueError, match="rate limit"):
         client.send_email("to@b.com", "Hello", "Body")
 
@@ -389,8 +407,8 @@ def _reply_client(**original):
 
 def test_reply_to_message_returns_message_id():
     client = _reply_client()
-    msg_id = client.reply_to_message("msg1", ["sender@example.com"], "My reply")
-    assert msg_id == "reply1"
+    answer = client.reply_to_message("msg1", ["sender@example.com"], "My reply")
+    assert answer == {"id": "reply1"}
     messages = client._service.users.return_value.messages.return_value
     assert messages.get.call_args.kwargs["id"] == "msg1"
     assert messages.send.call_args.kwargs["body"]["threadId"] == "thr1"
@@ -647,6 +665,109 @@ def test_attachment_on_the_root_part_gets_a_usable_id():
     [att] = client.get_email("msg1")["attachments"]
     assert att["attachment_id"]
     assert client.find_attachment("msg1", att["attachment_id"])["gmail_attachment_id"] == "ANGjdJ-root2"
+
+
+# --- #7: attachments whose content Gmail sends inline ---
+# Gmail's MessagePartBody: when attachmentId is absent, the entire content of
+# the part is in body.data. A part with a filename is an attachment either way.
+
+RECEIPT = b"%PDF-1.4 receipt"
+SCAN = b"%PDF-1.4 scan"
+
+
+def _b64_bytes(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _related_payload() -> dict:
+    """An HTML mail whose multipart/related carries receipt.pdf inline."""
+    return {
+        "partId": "", "mimeType": "multipart/mixed", "headers": [],
+        "parts": [
+            {"partId": "0", "mimeType": "multipart/related", "filename": "", "parts": [
+                {"partId": "0.0", "mimeType": "text/html", "filename": "",
+                 "body": {"data": _b64("<p>Your receipt</p>"), "size": 19}},
+                {"partId": "0.1", "mimeType": "application/pdf", "filename": "receipt.pdf",
+                 "body": {"data": _b64_bytes(RECEIPT), "size": len(RECEIPT)}},
+            ]},
+        ],
+    }
+
+
+def _root_inline_payload(size: int = len(SCAN)) -> dict:
+    """A single-part message whose root part is the attachment, sent inline."""
+    return {"partId": "", "mimeType": "application/pdf", "filename": "scan.pdf",
+            "headers": [], "body": {"data": _b64_bytes(SCAN), "size": size}}
+
+
+def _mixed_payload(n: int = 0) -> dict:
+    """One attachment Gmail must be asked for, and one sent inline."""
+    return {
+        "partId": "", "mimeType": "multipart/mixed", "headers": [],
+        "parts": [
+            {"partId": "0", "mimeType": "text/plain", "filename": "",
+             "body": {"data": _b64("See attached."), "size": 13}},
+            {"partId": "1", "mimeType": "application/pdf", "filename": "invoice.pdf",
+             "body": {"attachmentId": f"ANGjdJ-fetch{n}-inv", "size": 1234}},
+            {"partId": "2", "mimeType": "multipart/related", "filename": "", "parts": [
+                {"partId": "2.0", "mimeType": "text/html", "filename": "",
+                 "body": {"data": _b64("<p>Receipt below</p>"), "size": 20}},
+                {"partId": "2.1", "mimeType": "application/pdf", "filename": "receipt.pdf",
+                 "body": {"data": _b64_bytes(RECEIPT), "size": len(RECEIPT)}},
+            ]},
+        ],
+    }
+
+
+def _message_service(client, payload):
+    """messages.get answers with ``payload(n)`` on its n-th call; the calls are
+    recorded. Gmail's attachments.get answers b"PDF" for any id."""
+    fetches = []
+
+    def _get(**kwargs):
+        n = len(fetches)
+        fetches.append(kwargs)
+        resp = MagicMock()
+        resp.execute.return_value = {"id": "msg1", "threadId": "thr1", "payload": payload(n)}
+        return resp
+
+    messages = client._service.users.return_value.messages.return_value
+    messages.get.side_effect = _get
+    messages.attachments.return_value.get.return_value.execute.return_value = {
+        "data": "UERG", "size": 3}
+    return fetches
+
+
+def test_an_inline_attachment_in_a_nested_related_part_is_listed():
+    client = make_client()
+    _message_service(client, lambda n: _related_payload())
+    email = client.get_email("msg1")
+    assert email["attachments"] == [{"attachment_id": "0.1", "filename": "receipt.pdf",
+                                     "mime_type": "application/pdf",
+                                     "size_bytes": len(RECEIPT)}]
+    assert email["body"] == "<p>Your receipt</p>"   # the body is never an attachment
+    assert client.find_attachment("msg1", "0.1")["filename"] == "receipt.pdf"
+
+
+def test_an_inline_attachment_on_the_root_part_is_listed():
+    client = make_client()
+    _message_service(client, lambda n: _root_inline_payload())
+    [att] = client.get_email("msg1")["attachments"]
+    assert (att["attachment_id"], att["filename"], att["size_bytes"]) == (
+        "root", "scan.pdf", len(SCAN))
+    assert client.find_attachment("msg1", "root")["filename"] == "scan.pdf"
+
+
+def test_inline_and_fetched_attachments_are_listed_together():
+    client = make_client()
+    _message_service(client, _mixed_payload)
+    listed = client.get_email("msg1")["attachments"]
+    assert [(a["attachment_id"], a["filename"]) for a in listed] == [
+        ("1", "invoice.pdf"), ("2.1", "receipt.pdf")]
+    # The fetched one is unchanged: found with the id from its own fetch.
+    assert client.find_attachment("msg1", "1")["gmail_attachment_id"] == "ANGjdJ-fetch1-inv"
+    assert client.find_attachment("msg1", "2.1")["filename"] == "receipt.pdf"
 
 
 # --- The HTML part goes to the agent as it is ---
@@ -1227,7 +1348,7 @@ def test_reply_to_an_unusual_display_name_keeps_name_and_address(from_header, pa
     # 0.17.0: the reply goes to the approved `to`, never to the From header;
     # a name with specials is given quoted, as in any caller-written list.
     client = _reply_client(from_addr=from_header)
-    assert client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body") == "reply1"
+    assert client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body") == {"id": "reply1"}
     assert _recipients(_sent_raw(client), "To") == [pair]
 
 

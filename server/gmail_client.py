@@ -5,10 +5,13 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import hygiene
+from casa_google_signin import GoogleWriteUnconfirmed
 
 
 SYSTEM_LABELS = {"INBOX", "SENT", "DRAFT", "TRASH", "SPAM", "UNREAD", "STARRED"}
@@ -38,6 +41,26 @@ def _get_header(headers: list[dict], name: str) -> str:
         if h.get("name", "").lower() == name.lower():
             return h.get("value", "")
     return ""
+
+
+def _decode_bytes(data: str) -> bytes:
+    """Gmail's base64url, which may come without its padding."""
+    missing = (4 - len(data) % 4) % 4
+    return base64.urlsafe_b64decode(data + "=" * missing)
+
+
+def _decoded_length(data: str) -> int | None:
+    """How many bytes Gmail's base64url `data` decodes to, read off its
+    length without decoding it; None when it is not base64url: only the
+    url-safe alphabet, padding only at the end and only as much as the
+    length needs, and no length that leaves one stray character."""
+    body = data.rstrip("=")
+    padding = len(data) - len(body)
+    if not re.fullmatch(r"[A-Za-z0-9_-]*", body) or len(body) % 4 == 1:
+        return None
+    if padding and padding != -len(body) % 4:
+        return None
+    return len(body) * 3 // 4
 
 
 def _decode_part_data(data: str) -> str:
@@ -127,11 +150,14 @@ def _attachment_parts(payload: dict, root: bool = True) -> list[tuple[str, dict]
     good for the messages.get response it came from, so a listed one is not
     found on the refetch download_attachment does. The root part's partId is
     "", which is no id to hand a caller, so it is called "root".
+
+    Every part with a filename is one: without an attachmentId, Gmail has
+    sent the part's whole content inline in body.data.
     """
     found = []
     body = payload.get("body", {})
-    if payload.get("filename") and body.get("attachmentId"):
-        key = payload.get("partId") or ("root" if root else body["attachmentId"])
+    key = payload.get("partId") or ("root" if root else body.get("attachmentId"))
+    if payload.get("filename") and key:
         found.append((key, payload))
     for part in payload.get("parts", []):
         found.extend(_attachment_parts(part, root=False))
@@ -372,9 +398,94 @@ def _reason(e: HttpError) -> str:
         return str(e)
 
 
+# How long a send waits for Google's answer before it counts as unanswered.
+SEND_TIMEOUT_SECONDS = 60
+
+_SEND_PATH = "/messages/send"
+
+
+class _SendOnce(httplib2.Http):
+    """The transport of one users.messages.send call: one request per
+    request, so no second POST when the answer is lost, and no redirect
+    followed (httplib2 would post a 308 again, and follow a 303 with a GET).
+
+    httplib2 itself reconnects and posts a request again when the status
+    line does not come back, and fails on a body it cannot read or
+    decompress, losing the status with it. This transport does neither, and
+    keeps in `sends`, for each send POST it handed to the connection, the
+    status of Google's answer, or None while none came. A token refresh
+    goes through it too, which is why a send is told apart by its path."""
+
+    def __init__(self):
+        super().__init__(timeout=SEND_TIMEOUT_SECONDS)
+        self.follow_redirects = False
+        self.sends: list[int | None] = []
+
+    def _conn_request(self, conn, request_uri, method, body, headers):
+        if conn.sock is None:
+            conn.connect()                  # a failure here: nothing was posted
+        send = method == "POST" and _SEND_PATH in request_uri
+        if send:
+            self.sends.append(None)         # from here, it may have been posted
+        try:
+            conn.request(method, request_uri, body, headers)
+            raw = conn.getresponse()
+        except BaseException:
+            conn.close()
+            raise
+        if send:
+            self.sends[-1] = raw.status
+        response = httplib2.Response(raw)
+        try:
+            content = httplib2._decompressContent(response, raw.read())
+        except Exception:
+            # The status line is Google's answer, with or without its body.
+            conn.close()
+            content = b""
+        if send and raw.status == 401:
+            # The send is made again once the token is refreshed, which takes
+            # a while: on a new connection, not on one Google may have closed
+            # meanwhile.
+            conn.close()
+        return response, content
+
+
 class GmailClient:
     def __init__(self, credentials):
+        self._credentials = credentials
         self._service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
+
+    def _send(self, body: dict) -> dict:
+        """users.messages.send, posted once. Judged by what the transport
+        saw, not by what was raised on the way up: Google's answer to a 200,
+        for the caller to find the message id in; the error as it is when
+        nothing was posted (the connection or a token refresh failed) or
+        when Google answered 4xx (a refusal, also with its body cut off;
+        a 401 has been refreshed and tried again by then); and
+        GoogleWriteUnconfirmed for anything else that may have reached
+        Google: no answer, a 3xx, a 5xx, a 2xx other than 200, or a 200
+        whose body could not be read."""
+        once = _SendOnce()
+        # One refresh at most: a 401, then the one POST with the refreshed
+        # token; a second 401 is Google's refusal.
+        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once,
+                                                   max_refresh_attempts=1)
+        answer = error = None
+        try:
+            answer = self._service.users().messages().send(
+                userId="me", body=body).execute(http=http)
+        except Exception as exc:
+            error = exc
+        finally:
+            once.close()
+        last = once.sends[-1] if once.sends else None
+        if error is None and last == 200:
+            return answer
+        if error is not None and not once.sends:
+            raise error
+        if last is not None and 400 <= last < 500:
+            raise _translate_error(error) if isinstance(error, HttpError) else error
+        raise GoogleWriteUnconfirmed("Google did not confirm whether it sent this email.")
 
     def get_profile_email(self) -> str:
         """The address this credential actually authorizes."""
@@ -446,12 +557,30 @@ class GmailClient:
     def find_attachment(self, message_id: str, attachment_id: str) -> dict:
         """The listed attachment's metadata from a fresh fetch, plus the
         gmail_attachment_id that fetch gives it — the one to download with.
-        A Gmail attachmentId from that same response is accepted too."""
+        A Gmail attachmentId from that same response is accepted too.
+        An attachment Gmail sent inline has no gmail_attachment_id; its
+        content, still encoded, is in inline_data."""
         parts = _attachment_parts(self._get_message(message_id).get("payload", {}))
         for key, part in parts:
-            if attachment_id in (key, part["body"]["attachmentId"]):
-                return {**_attachment_meta(key, part),
-                        "gmail_attachment_id": part["body"]["attachmentId"]}
+            gmail_id = part["body"].get("attachmentId")
+            if attachment_id == key or (gmail_id and attachment_id == gmail_id):
+                meta = {**_attachment_meta(key, part), "gmail_attachment_id": gmail_id}
+                if not gmail_id:
+                    data = part["body"].get("data") or ""
+                    length = _decoded_length(data)
+                    if length is None:
+                        raise ValueError(
+                            f"Gmail sent the content of attachment {attachment_id} in a form "
+                            "that cannot be read; nothing was handed over.")
+                    if meta["size_bytes"] and not length:
+                        raise ValueError(
+                            f"Gmail lists attachment {attachment_id} at {meta['size_bytes']} "
+                            "bytes but sent no content for it; nothing was handed over.")
+                    # The size checks run before decoding: on what the content
+                    # decodes to, when Gmail declares less.
+                    meta["size_bytes"] = max(meta["size_bytes"], length)
+                    meta["inline_data"] = data
+                return meta
         raise ValueError(f"Attachment {attachment_id} not found on message {message_id}.")
 
     def get_email(self, message_id: str) -> dict:
@@ -478,9 +607,7 @@ class GmailClient:
             ).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        raw_data = resp.get("data", "")
-        missing = (4 - len(raw_data) % 4) % 4
-        return base64.urlsafe_b64decode(raw_data + "=" * missing)
+        return _decode_bytes(resp.get("data", ""))
 
     # ── Manage ─────────────────────────────────────────────────────────────
 
@@ -730,7 +857,9 @@ class GmailClient:
         from_address: str = "",
         cc: list[str] | str = "",
         bcc: list[str] | str = "",
-    ) -> str:
+    ) -> dict:
+        """Send a new email; returns Google's answer, in which the caller
+        looks for the message id that confirms it."""
         to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
         _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
         msg = self._build_message(
@@ -743,11 +872,7 @@ class GmailClient:
             bcc=bcc,
         )
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-        try:
-            resp = self._service.users().messages().send(userId="me", body={"raw": raw}).execute()
-        except HttpError as exc:
-            raise _translate_error(exc)
-        return resp["id"]
+        return self._send({"raw": raw})
 
     def reply_to_message(
         self,
@@ -758,10 +883,11 @@ class GmailClient:
         from_address: str = "",
         cc: list[str] | str = "",
         bcc: list[str] | str = "",
-    ) -> str:
+    ) -> dict:
         """Reply to `message_id`, in its thread, to exactly `to`, `cc` and
         `bcc`: the recipients the user approved. The original message gives
-        only the thread, the subject and the Message-ID to answer."""
+        only the thread, the subject and the Message-ID to answer. Returns
+        Google's answer to the send, as `send_email` does."""
         to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
         _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
         # Every recipient is read before Gmail is asked anything.
@@ -798,11 +924,7 @@ class GmailClient:
         send_body = {"raw": raw}
         if original.get("threadId"):
             send_body["threadId"] = original["threadId"]
-        try:
-            resp = self._service.users().messages().send(userId="me", body=send_body).execute()
-        except HttpError as exc:
-            raise _translate_error(exc)
-        return resp["id"]
+        return self._send(send_body)
 
     def _build_message(
         self,

@@ -22,6 +22,12 @@ Each test runs the served tool over the library's real client against the
 stand-in for Google of helpers.py, with the real sent log on disk, and says
 in its docstring what 0.19.1 did. A send by the Gmail API (from_address)
 does not go through that client and is not changed.
+
+Since 0.21.0 a send that comes back "sent_unconfirmed" also keeps a pending
+receipt under its request_id, which refuses a retry, and a send Google did
+not answer at all is "sent_unconfirmed" too (tests/test_pending_receipt.py);
+every other error of a send ends with a sentence on checking Sent
+(`_refusal`). The tests below say so where 0.20.0 did otherwise.
 """
 import dataclasses
 import json
@@ -37,8 +43,12 @@ from signin_config import CONFIG, SENT_LOG_NAME
 from test_server_google_send import build_send_server
 
 T = CONFIG.texts
-CHECK = CONFIG.mcp.check_suffix
-UNCONFIRMED = {"status": "sent_unconfirmed", "message": CONFIG.mcp.unconfirmed_text}
+UNCONFIRMED = {"status": "sent_unconfirmed", "message": ("Google did not confirm whether it sent this email, and it may still arrive; "
+    "check Sent again after a few minutes, and only if it is still not there send it "
+    "with a new request_id.")}
+REFUSED = ("Not sent: an earlier send with this request_id may have gone out, or may "
+           "still arrive; check Sent again after a few minutes, and send what is "
+           "still missing with a new request_id.")
 
 SEND = {"to": ["jo@example.org"], "subject": "Invoice 7", "body": "plain"}
 REPLY = {"messageId": "msg-1", "to": ["jo@example.org"], "body": "plain"}
@@ -134,6 +144,13 @@ def _told(tool, said):
     return f"Error executing tool {tool}: {said}"
 
 
+def _refusal(tool, said):
+    """The text the agent reads when a send fails with `said`: since 0.21.0
+    followed by the sentence on Sent (0.20.0 gave `said` alone)."""
+    return _told(tool, f"{said} If this does not say why Google refused it, check Sent "
+                       "before sending it again.")
+
+
 # ── 1. A send's 2xx answer that settles nothing ───────────────────────────
 #
 # Google ran the send (the stand-in sent it) and its answer to the answered
@@ -157,24 +174,20 @@ def test_a_send_whose_answer_settles_nothing_is_unconfirmed(served, google, serv
                                                             tool, shape):
     """0.19.1 answered the agent with a tool error, "Google refused <tool>
     (HTTP 200): ...", for an email Google may have sent. Now the agent is
-    told to check Sent before trying again. With no message id there is
-    nothing to record: the sent log holds nothing for the request_id, and a
-    retry with it sends again, as after any "sent_unconfirmed". The sentence
-    is what keeps the agent from retrying blind."""
+    told to check Sent. 0.20.0 recorded nothing for the request_id, so a
+    retry with it sent again; since 0.21.0 the sent log keeps a pending
+    receipt and the retry is refused without reaching Google."""
     google.fault("tools/call", "rewrite", skip=1, fn=UNSETTLED[shape])
     out = call(tool, CALLS[tool] | {"request_id": "r-1"})
     assert out == UNCONFIRMED
-    assert out["message"].endswith("check Sent before trying again.")
     assert "refused" not in out["message"]
     assert google.sent == [tool]
     assert len(google.calls(tool)) == 2             # the prompt and the answered round
-    assert _log(server_world) == {}
+    assert [r.get("pending") for r in _log(server_world)["r-1"]["receipts"]] == [True]
 
-    again = call(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert again == {"message_id": "sent-2", "already_sent": False}
-    assert google.sent == [tool, tool]
-    assert list(_log(server_world)) == ["r-1"]
-    assert _log(server_world)["r-1"]["message_id"] == "sent-2"
+    assert call_error(tool, CALLS[tool] | {"request_id": "r-1"}) == _told(tool, REFUSED)
+    assert google.sent == [tool]
+    assert len(google.calls(tool)) == 2
 
 
 # A 2xx answer that says the request was not run is a refusal, as it was:
@@ -196,7 +209,7 @@ def test_a_send_google_says_it_did_not_run_is_still_refused(served, google, serv
     error, detail = NOT_RUN[shape]
     google.fault("tools/call", "status", skip=1, status=200, body=_reply(error=error))
     text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text == _told(tool, _refused(tool, 200, detail))
+    assert text == _refusal(tool, _refused(tool, 200, detail))
     assert google.sent == []
     assert _log(server_world) == {}
 
@@ -250,8 +263,6 @@ _NOT_SENT = {
                  body=_reply(error={"code": -32001,
                                     "message": "The caller does not have permission"})),
             lambda tool: _refused(tool, 403, "The caller does not have permission")),
-    "503": (dict(kind="status", status=503),
-            lambda tool: T.mcp_unavailable.format(status=503) + " " + CHECK),
 }
 
 
@@ -263,11 +274,12 @@ def test_a_send_refused_after_a_prompt_the_record_could_not_read_says_why(
     answered to the confirmed round. Now the agent reads Google's own
     answer: the request limit, the refusal, or that the server is
     unavailable with the sentence saying to check Sent. Nothing was sent,
-    nothing is recorded, and a retry with the request_id sends."""
+    nothing is recorded, and a retry with the request_id sends. (A 503 is
+    unconfirmed since 0.21.0: see the next test.)"""
     fault, said = _NOT_SENT[answer]
     _prompt_then(google, _UNREAD_PROMPT, **fault)
     text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text == _told(tool, said(tool))
+    assert text == _refusal(tool, said(tool))
     assert google.sent == []
     assert len(google.calls(tool)) == 2
     assert _log(server_world) == {}
@@ -279,22 +291,35 @@ def test_a_send_refused_after_a_prompt_the_record_could_not_read_says_why(
 
 
 @pytest.mark.parametrize("tool", SENDS)
+def test_a_503_after_a_prompt_the_record_could_not_read_is_unconfirmed(
+        served, google, server_world, tool):
+    """0.19.1: "sent_unconfirmed". 0.20.0: a tool error saying Google's
+    server is unavailable, with nothing recorded, so a retry sent. Since
+    0.21.0 a 5xx after the request left settles nothing: sent_unconfirmed,
+    a pending receipt, and a refused retry."""
+    _prompt_then(google, _UNREAD_PROMPT, kind="status", status=503)
+    out = call(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert out == UNCONFIRMED
+    assert [r.get("pending") for r in _log(server_world)["r-1"]["receipts"]] == [True]
+    assert call_error(tool, CALLS[tool] | {"request_id": "r-1"}) == _told(tool, REFUSED)
+    assert len(google.calls(tool)) == 2
+
+
+@pytest.mark.parametrize("tool", SENDS)
 def test_no_answer_after_a_prompt_the_record_could_not_read_says_to_check_sent(
         impatient, google, server_world, tool):
-    """0.19.1: "sent_unconfirmed". Now: Google's server did not answer, and
-    the sentence says to check Sent before trying again; Google did run the
-    send here. Nothing is recorded, so a retry with the request_id sends a
-    second time, as after any send Google did not answer."""
+    """0.19.1: "sent_unconfirmed". 0.20.0: a tool error saying Google's
+    server did not answer, with nothing recorded, so a retry with the
+    request_id sent a second time; Google did run the send here. Since
+    0.21.0: sent_unconfirmed, a pending receipt, and a refused retry."""
     _prompt_then(google, _UNREAD_PROMPT, kind="delay", seconds=1.0)
-    text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text.startswith(_told(tool, T.mcp_no_answer.partition("{detail}")[0]))
-    assert text.endswith(" " + CHECK)
+    out = call(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert out == UNCONFIRMED
     assert google.sent == [tool]
-    assert _log(server_world) == {}
+    assert [r.get("pending") for r in _log(server_world)["r-1"]["receipts"]] == [True]
 
-    again = call(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert again == {"message_id": "sent-2", "already_sent": False}
-    assert google.sent == [tool, tool]
+    assert call_error(tool, CALLS[tool] | {"request_id": "r-1"}) == _told(tool, REFUSED)
+    assert google.sent == [tool]
 
 
 @pytest.mark.parametrize("tool", SENDS)
@@ -322,7 +347,7 @@ def test_a_refusal_framed_with_bare_carriage_returns_is_a_refusal(served, google
     google.fault("tools/call", "status", skip=1, status=200, sse_eol="\r",
                  body=_reply(error={"code": -32602, "message": "Invalid params"}))
     text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text == _told(tool, _refused(tool, 200, "Invalid params"))
+    assert text == _refusal(tool, _refused(tool, 200, "Invalid params"))
     assert google.sent == []
     assert _log(server_world) == {}
 
@@ -338,7 +363,7 @@ def test_the_request_limit_after_a_bare_cr_prompt_is_the_request_limit(served, g
     though Google answered 429 to the confirmed round and sent nothing."""
     _prompt_then(google, _BARE_CR_PROMPT, kind="status", status=429)
     text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text == _told(tool, T.mcp_quota)
+    assert text == _refusal(tool, T.mcp_quota)
     assert google.sent == []
     assert _log(server_world) == {}
 

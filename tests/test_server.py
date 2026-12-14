@@ -31,8 +31,8 @@ def _send_mocks(monkeypatch, tmp_path):
     """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent-cc"
-    mock_client.reply_to_message.return_value = "reply-cc"
+    mock_client.send_email.return_value = {"id": "sent-cc"}
+    mock_client.reply_to_message.return_value = {"id": "reply-cc"}
     mock_log = MagicMock()
     mock_log.check.return_value = None
     # A real place for the sends lock beside the mocked log.
@@ -139,7 +139,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.20.0"
+    assert manifest["version"] == "0.21.0"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -361,12 +361,188 @@ def test_download_refuses_over_25_mb_even_with_the_limit_disabled(monkeypatch, t
     mc.get_attachment_data.assert_not_called()
 
 
+# #7: an attachment whose content Gmail sent inline (body.data, no
+# attachmentId) is decoded from the message, with no further call to Google.
+
+def _inline_client(monkeypatch, tmp_path, payload):
+    import server
+    from attachments import AttachmentManager
+    from test_gmail_client import _message_service, make_client
+    client = make_client()
+    fetches = _message_service(client, payload)
+    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_att", AttachmentManager(str(tmp_path / "data")))
+    atts = client._service.users.return_value.messages.return_value.attachments.return_value
+    return fetches, atts
+
+
+@pytest.mark.parametrize("which", ["related", "root"])
+def test_download_decodes_an_inline_attachment(monkeypatch, tmp_path, handoff, which):
+    import casa_handoff
+    import server
+    from test_gmail_client import RECEIPT, SCAN, _related_payload, _root_inline_payload
+    payload, data, name = {"related": (_related_payload, RECEIPT, "receipt.pdf"),
+                           "root": (_root_inline_payload, SCAN, "scan.pdf")}[which]
+    fetches, atts = _inline_client(monkeypatch, tmp_path, lambda n: payload())
+    [att] = json.loads(server.list_attachments("msg1"))
+    out = json.loads(server.download_attachment("msg1", att["attachment_id"]))
+    assert casa_handoff.capture(out["path"]) == (name, data)
+    assert out["size_bytes"] == len(data)
+    assert len(fetches) == 2                 # the listing, and the download's own fetch
+    atts.get.assert_not_called()
+
+
+def test_download_of_inline_and_fetched_attachments_from_one_message(
+        monkeypatch, tmp_path, handoff):
+    import casa_handoff
+    import server
+    from test_gmail_client import RECEIPT, _mixed_payload
+    fetches, atts = _inline_client(monkeypatch, tmp_path, _mixed_payload)
+    invoice, receipt = json.loads(server.list_attachments("msg1"))
+    out = json.loads(server.download_attachment("msg1", receipt["attachment_id"]))
+    assert casa_handoff.capture(out["path"]) == ("receipt.pdf", RECEIPT)
+    atts.get.assert_not_called()
+    out = json.loads(server.download_attachment("msg1", invoice["attachment_id"]))
+    assert casa_handoff.capture(out["path"]) == ("invoice.pdf", b"PDF")
+    atts.get.assert_called_once_with(userId="me", messageId="msg1", id="ANGjdJ-fetch2-inv")
+
+
+def _decode_spy(monkeypatch):
+    import base64
+    calls = []
+    real = base64.urlsafe_b64decode
+
+    def spy(data):
+        calls.append(data)
+        return real(data)
+
+    monkeypatch.setattr(base64, "urlsafe_b64decode", spy)
+    return calls
+
+
+@pytest.mark.parametrize("max_bytes, match", [(5, "exceeds size limit"), (0, "handoff limit")])
+def test_download_refuses_an_inline_attachment_over_the_limit_before_decoding(
+        monkeypatch, tmp_path, handoff, max_bytes, match):
+    import casa_handoff
+    import server
+    from test_gmail_client import _root_inline_payload
+    _inline_client(monkeypatch, tmp_path,
+                   lambda n: _root_inline_payload(size=casa_handoff.MAX_FILE_BYTES + 1))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match=match):
+        server.download_attachment("msg1", "root", max_bytes=max_bytes)
+    assert decoded == []
+
+
+def _inline_part(data: bytes | str | None, size: int) -> dict:
+    """A root part sent inline, its content `data` (None: no data at all; a
+    str: the encoded text as it is), with the size Gmail declares for it."""
+    from test_gmail_client import _b64_bytes
+    encoded = data if isinstance(data, str) else _b64_bytes(data) if data is not None else None
+    body = {"size": size} if encoded is None else {"data": encoded, "size": size}
+    return {"partId": "", "mimeType": "application/pdf", "filename": "scan.pdf",
+            "headers": [], "body": body}
+
+
+def test_download_checks_an_inline_attachment_by_its_content_before_decoding(
+        monkeypatch, tmp_path, handoff):
+    """The size Gmail declares (1 byte) is below the limit, the content it
+    sent (4 bytes) is not: refused before anything is decoded, as for a
+    declared size over the limit. Until now the content was published."""
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"%PDF", 1))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="exceeds size limit of 3 bytes"):
+        server.download_attachment("msg1", "root", max_bytes=3)
+    assert decoded == []
+
+
+def test_the_chat_checks_an_inline_attachment_by_its_content_before_decoding(
+        monkeypatch, tmp_path, outbox, file_broker):
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"%PDF", 1))
+    monkeypatch.setattr(server, "CHAT_MAX_BYTES", 3)
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="20 MB"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert decoded == []
+    assert file_broker.deposits == [] and os.listdir(outbox) == []
+
+
+@pytest.mark.parametrize("data", [None, b""], ids=["no-data", "empty-data"])
+def test_an_inline_attachment_declared_with_bytes_but_sent_without_is_refused(
+        monkeypatch, tmp_path, handoff, outbox, file_broker, data):
+    """Until now it was published as an empty file."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(data, 3))
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.download_attachment("msg1", "root")
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert file_broker.deposits == []
+
+
+UNREADABLE = {
+    "padding-only": ("====", 3),
+    "not-base64url": ("JV*E", 3),
+    "one-character": ("J", 3),
+    "padding-a-whole-quartet-does-not-need": ("YWJj=", 3),
+    "padding-in-the-middle": ("YW=j", 3),
+    "too-much-padding": ("YQ===", 1),
+    "a-stray-character-declared-empty": ("YWJj!", 0),
+    "standard-base64-declared-empty": ("YW+j", 0),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNREADABLE))
+def test_inline_content_that_is_not_base64url_is_refused_before_the_size_checks(
+        monkeypatch, tmp_path, handoff, outbox, file_broker, case):
+    """Gmail sends inline content as base64url: its url-safe alphabet, and
+    padding only at the end and only as much as the length needs. Anything
+    else is refused as content that cannot be read, whatever size Gmail
+    declares, before anything is decoded. Until now "YWJj=" was handed over
+    as "abc", and "YWJj!" declared at 0 bytes passed every size check at 0
+    and was then decoded leniently."""
+    import server
+    encoded, size = UNREADABLE[case]
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, size))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="in a form that cannot be read"):
+        server.download_attachment("msg1", "root", max_bytes=1)
+    with pytest.raises(ValueError, match="in a form that cannot be read"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert decoded == [] and file_broker.deposits == []
+
+
+@pytest.mark.parametrize("encoded, data", [("YWJj", b"abc"), ("YWI=", b"ab"), ("YWI", b"ab")],
+                         ids=["whole-quartet", "padded", "unpadded"])
+def test_readable_inline_content_is_downloaded(monkeypatch, tmp_path, handoff, encoded, data):
+    """Regression control: base64url as Gmail sends it, padded or not."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, len(data)))
+    out = json.loads(server.download_attachment("msg1", "root"))
+    assert casa_handoff.capture(out["path"]) == ("scan.pdf", data)
+
+
+def test_a_zero_byte_inline_attachment_is_downloaded(monkeypatch, tmp_path, handoff):
+    """Regression control (as in #7's first version): a part that is empty
+    and says so is a file of no bytes."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"", 0))
+    out = json.loads(server.download_attachment("msg1", "root"))
+    assert casa_handoff.capture(out["path"]) == ("scan.pdf", b"")
+    assert out["size_bytes"] == 0
+
+
 def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
     import asyncio
     import casa_handoff
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
-    mc.send_email.return_value = "sent"
+    mc.send_email.return_value = {"id": "sent"}
     monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None),
                                                   path=str(tmp_path / "sent_log.json")))
     google = MagicMock()
@@ -537,33 +713,44 @@ def test_send_reply_and_forward_take_optional_cc_and_bcc():
 
 
 # --- post-cap fix: a changed cc or bcc is a new send, not a duplicate ---
-# Real SentLog on disk, real GmailClient over a stub Gmail service (the
-# from_address path, which sends by REST): the Gmail send call count and the
-# captured MIME are the evidence. The same rules over Google are in
-# test_server_google_send.py.
+# Real SentLog on disk, real GmailClient (the from_address path, which sends
+# by REST) with only its socket replaced by the stand-in of helpers.py: the
+# send POSTs Google received and the MIME they carried are the evidence. The
+# same rules over Google's server are in test_server_google_send.py.
 
 ALIAS = "alias@b.com"
+
+
+class _Sends:
+    """The send POSTs the stand-in received, counted and read as the MIME
+    message each carried."""
+
+    def __init__(self, rest):
+        self._rest = rest
+
+    @property
+    def call_count(self) -> int:
+        return len(self._rest.sends())
+
+    def last_body(self) -> dict:
+        return json.loads(self._rest.sends()[-1][3])
 
 
 def _real_send_stack(monkeypatch, tmp_path):
     import server
     from gmail_client import GmailClient
+    from helpers import RestGoogle, rest_credentials
     from sent_log import SentLog
-    with patch("gmail_client.build") as mock_build:
-        client = GmailClient(MagicMock())
-    service = mock_build.return_value
-    client._service = service
-    send = service.users.return_value.messages.return_value.send
-    send.return_value.execute.side_effect = lambda: {"id": f"m{send.call_count}"}
-    service.users.return_value.messages.return_value.get.return_value.execute.return_value = {
-        "id": "x", "threadId": "thr1", "payload": {"headers": [
-            {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
-            {"name": "Message-ID", "value": "<orig@mail>"}]}}
+    rest = RestGoogle()
+    rest.install(monkeypatch)
+    rest.GET_ANSWER = {"id": "x", "threadId": "thr1", "payload": {"headers": [
+        {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
+        {"name": "Message-ID", "value": "<orig@mail>"}]}}
     log_path = tmp_path / "sent_log.json"
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_client", GmailClient(rest_credentials()))
     monkeypatch.setattr(server, "_log", SentLog(str(log_path)))
     monkeypatch.setattr(server, "_google", MagicMock())   # never reached by from_address
-    return server, send, log_path
+    return server, _Sends(rest), log_path
 
 
 def _send(server, **kwargs):
@@ -582,7 +769,7 @@ def _reply(server, **kwargs):
 def _cc_of_last_send(send):
     import base64
     from email import message_from_bytes, policy
-    raw = send.call_args.kwargs["body"]["raw"]
+    raw = send.last_body()["raw"]
     msg = message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=policy.default)
     return sorted(a.addr_spec for a in msg["Cc"].addresses) if msg["Cc"] else []
 
@@ -984,3 +1171,29 @@ def test_manifest_declares_the_chat_file_as_a_delivered_operator_file():
     assert entry == {"result": "capability", "provides": ["file"],
                      "delivers": {"file": "operator_file"}, "filename": True}
     assert server.FILE_SLOT == "file"
+
+
+# #7: an attachment Gmail sent inline reaches the chat too.
+
+def test_an_inline_attachment_is_sent_to_the_chat(monkeypatch, tmp_path, outbox, file_broker):
+    import server
+    from test_gmail_client import RECEIPT, _related_payload
+    _, atts = _inline_client(monkeypatch, tmp_path, lambda n: _related_payload())
+    out = json.loads(server.send_attachment_to_chat("msg1", "0.1"))
+    [d] = file_broker.deposits
+    assert (d["kind"], d["filename"], d["bytes"]) == ("document", "receipt.pdf", RECEIPT)
+    assert out["sent_as"] == "receipt.pdf"
+    atts.get.assert_not_called()
+
+
+def test_an_inline_attachment_over_20_mb_is_refused_before_decoding(
+        monkeypatch, tmp_path, outbox, file_broker):
+    import server
+    from test_gmail_client import _root_inline_payload
+    _inline_client(monkeypatch, tmp_path,
+                   lambda n: _root_inline_payload(size=server.CHAT_MAX_BYTES + 1))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="20 MB"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert decoded == []
+    assert file_broker.deposits == [] and os.listdir(outbox) == []

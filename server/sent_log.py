@@ -313,6 +313,24 @@ def _same_send(entry: dict, key: tuple, subject: str) -> bool:
     return entry.get("subject") == subject and stored == key
 
 
+class _Pending:
+    def __repr__(self):
+        return "PENDING"
+
+
+# What `SentLog.check` returns when a send under the request_id may have
+# gone out: Google did not confirm it, so its receipt carries no message id.
+PENDING = _Pending()
+
+
+def _is_pending(entry: dict) -> bool:
+    """A receipt of a send Google did not confirm: marked pending, or
+    without a message id (0.20.0 kept a send whose answer named no message
+    that way)."""
+    message_id = entry.get("message_id")
+    return bool(entry.get("pending")) or not (isinstance(message_id, str) and message_id)
+
+
 class SentLog:
     """The record of what was sent, kept in one JSON file.
 
@@ -367,38 +385,51 @@ class SentLog:
         durable_write(Path(self._path), self._data)
 
     def check(self, request_id: str, to, subject: str, cc=None, bcc=None, *,
-              reply: bool = False) -> str | None:
+              reply: bool = False):
         """Return message_id if this exact (request_id, subject, and to, cc and
-        bcc address sets) was already sent, else None. A changed recipient is
-        a new send; an entry from before cc/bcc were recorded matches only
-        none. With `reply`, a reply_to_thread record (0.15.0/0.16.0, which kept
-        the thread ID in `to`) with this request_id counts as sent whatever it
-        says: it cannot be compared, and a new reply needs a new request_id.
+        bcc address sets) was already sent; else `PENDING` if a send under
+        this request_id may have gone out, whatever its recipients and
+        subject; else None. A changed recipient is a new send; an entry from
+        before cc/bcc were recorded matches only none. With `reply`, a
+        reply_to_thread record (0.15.0/0.16.0, which kept the thread ID in
+        `to`) with this request_id counts as sent whatever it says: it cannot
+        be compared, and a new reply needs a new request_id.
 
         One request_id can hold several receipts, one per recipients and
-        subject it was sent with; any of them answers.
+        subject it was sent with; any of them answers. A pending receipt
+        stops every send under its request_id: which email went out, if any,
+        only Sent can tell.
 
         Raises OSError when the log cannot be read: the caller then does not
         know whether this was sent, and must not send."""
         key = (_address_set(to), _address_set(cc), _address_set(bcc))
         with log_lock(self._path):
             self._data = self._load()
-            for entry in _receipts(self._data.get(request_id)):
+            receipts = _receipts(self._data.get(request_id))
+            for entry in receipts:
+                if _is_pending(entry):
+                    continue
                 if reply and _is_reply_record(entry):
                     return entry["message_id"]
                 if _same_send(entry, key, subject):
                     return entry["message_id"]
+            if any(_is_pending(entry) for entry in receipts):
+                return PENDING
             return None
 
     @property
     def path(self) -> str:
         return self._path
 
-    def record(self, request_id: str, message_id: str, to, subject: str,
-               cc=None, bcc=None):
+    def record(self, request_id: str, message_id: str | None, to, subject: str,
+               cc=None, bcc=None, *, pending: bool = False):
         """Add this send's receipt under `request_id`, keeping the receipts of
         the other recipients and subjects sent with it: a reused request_id
-        must not make an earlier send look unsent."""
+        must not make an earlier send look unsent. With `pending`, the send
+        is one Google did not confirm, and `message_id` is None.
+
+        A pending receipt is never replaced: it is what stops the request_id
+        until it expires or the log is erased."""
         to_set, cc_set, bcc_set = _address_set(to), _address_set(cc), _address_set(bcc)
         with log_lock(self._path):
             # The file is the record, not this process's copy: another server
@@ -406,18 +437,22 @@ class SentLog:
             # and writing a stale copy back would restore what was erased.
             self._data = self._load()
             receipts = [r for r in _receipts(self._data.get(request_id))
-                        if not _same_send(r, (to_set, cc_set, bcc_set), subject)]
+                        if _is_pending(r)
+                        or not _same_send(r, (to_set, cc_set, bcc_set), subject)]
             if receipts:
                 print(f"WARNING: request_id '{request_id}' reused for other recipients "
                       "or subject — recorded as a new send.", flush=True)
-            receipts.append({
+            receipt = {
                 "message_id": message_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "to": to_set,
                 "subject": subject,
                 "cc": cc_set,
                 "bcc": bcc_set,
-            })
+            }
+            if pending:
+                receipt["pending"] = True
+            receipts.append(receipt)
             self._data[request_id] = _entry(receipts)
             self._save()
 

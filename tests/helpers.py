@@ -7,8 +7,10 @@ path and the SDK's input-required loop all run for real under the server's
 tools. Faults Google can produce but an SDK server cannot (it validates its
 own output) are injected at the HTTP boundary by an ASGI wrapper around the
 app (`Wire`): a status before the tool runs, or a rewritten, garbled or late
-answer after it ran. Either can be framed as an event stream whose lines end
-as the fault says (CRLF, LF or a bare CR), and the stream can open with a
+answer after it ran, or (`then`) a status of the fault's choosing, or a
+dropped connection, after it ran. A status before the tool runs, and an
+answer after it, can be framed as an event stream whose lines end as the
+fault says (CRLF, LF or a bare CR), and the stream can open with a
 comment line of bytes the fault gives. Every fixture is synthetic; the shapes
 follow live captures. Google's 401 carries a JSON-RPC `result` with `isError: true`, so
 only the HTTP status tells it from a tool error.
@@ -220,6 +222,14 @@ class Wire:
 
         await self.app(scope, replay, capture)
         out = b"".join(parts)
+        if fault.kind == "then":
+            # The tool ran; Google's answer is lost or replaced after it.
+            if fault.spec.get("close"):
+                return await close(send)
+            body = fault.spec.get("body", b"")
+            if callable(body):
+                body = body(request_id)
+            return await respond(send, fault.spec["status"], body)
         if fault.kind == "delay":
             await asyncio.sleep(fault.spec["seconds"])
         elif fault.kind == "body":
@@ -251,6 +261,17 @@ def sse(messages, eol: str, comment: bytes | None = None) -> bytes:
                           for m in messages).encode()
 
 
+async def close(send):
+    """Drop the connection without a status line. ASGI has no message for
+    that, so the server's own connection is closed (uvicorn's `send` is a
+    method of the request's cycle, which holds the transport); the loop then
+    turns once or twice, so the server sees the connection gone and sends
+    no 500 of its own."""
+    send.__self__.transport.close()
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
 async def respond(send, status, body, extra=(), content_type=b"application/json"):
     headers = [(b"content-type", content_type),
                (b"content-length", str(len(body)).encode()), *extra]
@@ -271,3 +292,154 @@ def serve(app):
         assert time.monotonic() < deadline, "the stand-in server did not start"
         time.sleep(0.01)
     return server, thread, f"http://127.0.0.1:{port}/mcp"
+
+
+# ── Google's Gmail API and token endpoint, on a socket ─────────────────────
+
+class RestGoogle:
+    """Google's Gmail API and its token endpoint as the REST path (a send
+    with `from_address`) meets them: the real GmailClient, googleapiclient,
+    google_auth_httplib2 and the vendored httplib2 run unchanged, and only
+    the connection's socket is replaced (`install`) by one end of a
+    socketpair whose other end a thread plays.
+
+    `received` lists every request read in full, in order, as `(host,
+    method, path, body)`; `sends()`, `tokens()` and `gets()` pick out the
+    users.messages.send POSTs, the token refreshes and the GETs. `plan`
+    says, per kind ("send", "token", "get"), the raw answers to the 1st,
+    2nd, ... request of that kind: bytes to write, `b""` to close without
+    a status line, `HANG` to stay silent for `hang_seconds` and then
+    close, or `CUT` to close as soon as the request's head is read, while
+    its body is still coming (that request is listed with body `b""`).
+    The connection is closed after each answer, whatever the answer says. A request past the plan is answered as Google would: a send
+    with a new message id (`m-<n>`), a refresh with a new token, a GET
+    with the message a reply answers. `refuse` makes every connection
+    fail before anything is sent; `refuse_after_sends` = n makes every
+    connection to the Gmail API fail once n send POSTs were received."""
+
+    HANG = object()
+    CUT = object()
+    GET_ANSWER = {"id": "msg-1", "threadId": "thr-1", "payload": {"headers": [
+        {"name": "Subject", "value": "Hello"},
+        {"name": "From", "value": "Sender <b@example.com>"},
+        {"name": "Message-ID", "value": "<orig@mail.example>"}]}}
+
+    def __init__(self):
+        self.received = []
+        self.plan = {}
+        self.refuse = False
+        self.refuse_after_sends = None
+        self.hang_seconds = 2.0
+        self._lock = threading.Lock()
+
+    def install(self, monkeypatch) -> None:
+        import httplib2
+        google = self
+
+        def connect(conn):
+            after = google.refuse_after_sends
+            if google.refuse or (after is not None and not conn.host.startswith("oauth2.")
+                                 and len(google.sends()) >= after):
+                raise ConnectionRefusedError(111, "Connection refused")
+            ours, theirs = socket.socketpair()
+            ours.settimeout(conn.timeout)
+            threading.Thread(target=google._serve, args=(theirs, conn.host),
+                             daemon=True).start()
+            conn.sock = ours
+        monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "connect", connect)
+
+    @staticmethod
+    def kind(host: str, method: str, path: str) -> str:
+        if host.startswith("oauth2."):
+            return "token"
+        if method == "POST" and "/messages/send" in path:
+            return "send"
+        return "get" if method == "GET" else "other"
+
+    def of_kind(self, kind: str) -> list:
+        return [r for r in self.received if self.kind(*r[:3]) == kind]
+
+    def sends(self) -> list:
+        return self.of_kind("send")
+
+    def tokens(self) -> list:
+        return self.of_kind("token")
+
+    def gets(self) -> list:
+        return self.of_kind("get")
+
+    def _serve(self, sock, host):
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            lines = head.split(b"\r\n")
+            method, path, _ = lines[0].decode().split(" ", 2)
+            kind = self.kind(host, method, path)
+            with self._lock:
+                answers = self.plan.get(kind, [])
+                nth = len(self.of_kind(kind)) + 1
+                if nth <= len(answers) and answers[nth - 1] is self.CUT:
+                    self.received.append((host, method, path, b""))
+                    return
+            length = next((int(line.split(b":", 1)[1]) for line in lines[1:]
+                           if line.lower().startswith(b"content-length")), 0)
+            while len(body) < length:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                body += chunk
+            with self._lock:
+                self.received.append((host, method, path, body))
+                nth = len(self.of_kind(kind))
+            answer = answers[nth - 1] if nth <= len(answers) else self._default(kind, nth)
+            if answer is self.HANG:
+                time.sleep(self.hang_seconds)
+            elif answer:
+                sock.sendall(answer)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    def _default(self, kind, nth):
+        if kind == "send":
+            return http_answer(200, json.dumps({"id": f"m-{nth}", "threadId": "thr-1"}))
+        if kind == "token":
+            return http_answer(200, json.dumps({"access_token": f"t-{nth + 1}",
+                                                "expires_in": 3600, "token_type": "Bearer"}))
+        return http_answer(200, json.dumps(self.GET_ANSWER))
+
+
+_REASONS = {200: "OK", 202: "Accepted", 204: "No Content", 303: "See Other",
+            308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized",
+            503: "Service Unavailable"}
+
+
+def http_answer(status: int, body: bytes | str = b"", headers=(), length=None,
+                close: bool = True) -> bytes:
+    """A raw HTTP/1.1 answer that closes its connection; with `close` False
+    it says the connection stays open (the stand-in closes it all the same).
+    `length` sets a Content-Length other than the body's, for a body cut
+    off on the way."""
+    if isinstance(body, str):
+        body = body.encode()
+    head = [f"HTTP/1.1 {status} {_REASONS.get(status, 'Status')}",
+            "Content-Type: application/json",
+            f"Content-Length: {len(body) if length is None else length}",
+            *(["Connection: close"] if close else ["Connection: keep-alive"]), *headers]
+    return "\r\n".join(head).encode() + b"\r\n\r\n" + body
+
+
+def rest_credentials(expired: bool = False):
+    """Credentials as the sign-in hands them to the Gmail API client: an
+    access token, and a refresh token for Google's token endpoint."""
+    from datetime import datetime, timedelta
+    from google.oauth2.credentials import Credentials
+    return Credentials(token="t-1", refresh_token="rt-rest", client_id="client-1",
+                       client_secret="secret-1", token_uri="https://oauth2.googleapis.com/token",
+                       expiry=datetime.utcnow() - timedelta(hours=1) if expired else None)

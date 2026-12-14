@@ -122,6 +122,26 @@ Updating the plugin on a working system does not disturb the connection, and doe
 
 Casa also runs `setup_gmail` after an update. On an install whose stored sign-in carries all four permissions it answers `already_connected` with the connected account and makes no link, so that line is your confirmation. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
 
+#### Updating to 0.21.0
+
+**No new sign-in is needed when it replaces 0.19.0 or later**: the sign-in files, the sent log and saved attachments are read as they were written. **Before anything is sent on 0.21.0, stop every casa session that runs an older version**:
+
+1. Update the plugin.
+2. Before the first send, end every casa session that has the plugin loaded, or restart Casa: a running session keeps the old version's code.
+
+An older session that records a send under a `request_id` drops the pending receipt (below) that 0.21.0 keeps under it, and the next send under that `request_id` goes out.
+
+What 0.21.0 does differently:
+
+- **Attachments whose content Gmail sends inside the message are listed and can be downloaded.** A part with a filename and no attachment ID of its own is listed by `list_attachments` under its part ID, and `download_attachment` and `send_attachment_to_chat` deliver it after the same size checks, with no further call to Google. Before, such an attachment was not listed, and could not be downloaded.
+- **A send is confirmed only by a message ID in Google's answer.** On both paths, Google's Gmail server and the Gmail API that `from_address` uses, a send is reported sent only when Google's answer names the message it sent; on the Gmail API path, also only when the answer carries no error beside it. A refusal is reported as before, with nothing sent: Google said the request was invalid or was not run, or the Gmail API answered with an HTTP 4xx. Anything else after the request may have reached Google is `sent_unconfirmed`: no answer in time, a dropped connection, a 5xx, an internal error given as the protocol's error, an answer that names no message, and on the Gmail API path a redirect. Before, a send Google did not answer at all, or answered with a 5xx, was a tool error saying to check Sent, and one whose answer named no message was answered as sent with an empty `message_id`.
+- **Every other error of a send stays an error, and nothing is recorded**: an error of Google's tool, a request limit, a refusal of a request Google did not run, a sign-in Google refused, a request that never reached Google, a Gmail API refusal. It is usually why Google refused the email, and the corrected email is then sent under the same `request_id`. On both paths the error now ends "If this does not say why Google refused it, check Sent before sending it again.": some of these errors can also come after the email went out.
+- **A send that comes back `sent_unconfirmed` keeps a pending receipt under its `request_id`.** Its message is "Google did not confirm whether it sent this email, and it may still arrive; check Sent again after a few minutes, and only if it is still not there send it with a new request_id." (without a `request_id`: "Google did not confirm whether it sent this email, and it may still arrive; check Sent again after a few minutes before trying again."). The email may still be on its way at Google, so Sent is checked again after a few minutes before anything is sent anew. While the receipt is in the sent log (at least 90 days, or until an erase), every send under that `request_id` is refused, whatever its recipients or subject, and nothing reaches Google: "Not sent: an earlier send with this request_id may have gone out, or may still arrive; check Sent again after a few minutes, and send what is still missing with a new request_id." A send already confirmed under that `request_id` still answers `already_sent`. Before, nothing was recorded for such a send, and a retry with the same `request_id` sent it again. A receipt with an empty `message_id`, which 0.20.0 wrote for an answer that named no message, reads as pending.
+- **When the sent log cannot be written, the `note` says what to do**: after a send Google did not confirm, "The sent log could not be written reliably (…); check Sent before any retry."; after a confirmed one, "Sent, but the sent log could not be written reliably (…); do not send it again." Before, the note of a confirmed send said what a retry would do.
+- **A send with `from_address` is posted once**, by `send_message` and `reply` alike, unless Google refuses its token with a 401: then that refused POST is followed by one more, after the token is refreshed, on a new connection, and a second 401 is Google's refusal: after a 401 the token is refreshed once at most (a token that had expired is also refreshed before the first POST). Before, the Gmail API's transport posted the email a second time when the connection dropped before Google's answer began, posted it again on a 308 redirect, and reported an answer whose body could not be read as an error, for an email Google had sent.
+- **A change Google did not confirm says so.** For `create_label`, `update_label`, `label_message`, `unlabel_message`, `update_message_labels`, `label_thread`, `unlabel_thread`, `create_draft`, `update_draft`, `untrash_message`, `untrash_thread` and `create_filter`, an answer that settles nothing (an internal error, a 5xx, a dropped connection, a result that is not an object) is no longer reported as a refusal. Each tool says what is known and where to look before making the change again (see Troubleshooting). When `create_filter` created the label and the filter step then fails, the answer starts "The label "…" was created."
+- **The two sentences the sign-in library adds are worded for any tool.** When the request of a send or change never reached Google's server, or the server answered with a server error saying it did not run it, the library adds "The request was not run, so most likely nothing was sent or changed; check before trying again." to the error (it was "Nothing confirms whether it went out: check Sent before trying again."); a send's error then ends with the sentence on Sent. The fallback for an outcome nobody confirmed is "Google did not confirm whether it did this; check before trying again."
+
 #### Updating to 0.20.0
 
 0.20.0 carries release 0.2.0 of the sign-in library it shares with the other Casa plugins for Google. **No new sign-in is needed when it replaces 0.19.0 or 0.19.1**: the sign-in files are read as they were written, and the sent log and saved attachments are kept. An install on an earlier version follows *Updating to 0.19.0* below. A session that is already running keeps the code it started with until it ends; nothing in this update depends on every session running it.
@@ -293,8 +313,50 @@ Each entry quotes a message as the plugin words it; `…` stands for a detail th
 **`link_not_handed_over`** (`status` from `setup_gmail`)
 → The instructions read: "A sign-in link for Gmail was created, but Casa did not accept it (…), so no link reached the user. Run setup_gmail again for a fresh one." The code in brackets is Casa's. No link reached the user; asking again makes a fresh one.
 
+**`Google did not confirm whether it sent this email, and it may still arrive; check Sent again after a few minutes, and only if it is still not there send it with a new request_id.`** (`status` `sent_unconfirmed` from `send_message`, `reply` or `forward`; without a `request_id` the message is "Google did not confirm whether it sent this email, and it may still arrive; check Sent again after a few minutes before trying again.")
+→ The request may have reached Google, but the answer did not confirm the send: no answer in time, a dropped connection, a 5xx, or an answer that does not name the message it sent. After a timeout the email may still be going through at Google, so look in Sent again after a few minutes. If the email is there, it went out; if it is still not there, send it with a new `request_id`. The old one is refused while its pending receipt is in the sent log.
+
+**`Not sent: an earlier send with this request_id may have gone out, or may still arrive; check Sent again after a few minutes, and send what is still missing with a new request_id.`** (tool error from `send_message`, `reply` or `forward`)
+→ An earlier send under this `request_id` came back `sent_unconfirmed`, and its pending receipt refuses every send under that ID, whatever its recipients or subject, for at least 90 days or until an erase. Nothing reached Google. Check Sent, again after a few minutes if the earlier send was recent, and send what is still not there with a new `request_id`.
+
+**`… If this does not say why Google refused it, check Sent before sending it again.`** (tool error from `send_message`, `reply` or `forward`)
+→ The send ended in an error that does not confirm it, and nothing was recorded. Every error that comes out of the send itself ends with this sentence, other than `sent_unconfirmed` and a confirmation the plugin cannot give; a refusal made before anything is sent (a `request_id` that is pending, no recipient, `htmlBody` with `from_address`, an attachment path, a sent log that cannot be read) does not carry it. When the words before it say why Google refused the email (an address, a size), correct it and send it again, under the same `request_id` or a new one. Otherwise, a request limit included, look in Sent first: Google may have failed after the email went out.
+
+**`The sent log could not be written reliably (…); check Sent before any retry.`** (`note` beside `sent_unconfirmed`)
+→ The pending receipt of a send Google did not confirm may not be in the sent log, so a send under the same `request_id` may not be refused. Check Sent before sending again; the bracket says why the write failed (a full disk, for one).
+
+**`Sent, but the sent log could not be written reliably (…); do not send it again.`** (`note` beside a `message_id`)
+→ Google confirmed the email; only its record failed. A later send under the same `request_id` may not be answered `already_sent`, so do not send it again.
+
+**`Google did not confirm whether it created the label; check list_labels before trying again.`** (tool error from `create_label`; `create_draft` says "Google did not confirm whether it created the draft; check list_drafts before trying again.")
+→ Google may have made it. Look with the tool named before creating it again, or there may be two.
+
+**`Google did not confirm whether it updated the label; check list_labels before updating it again.`** (tool error from `update_label`; `update_draft` says "Google did not confirm whether it updated the draft; read it with get_draft before updating it again.")
+→ Google may have applied the update. Read the current version first: updating it again can overwrite an edit made since.
+
+**`Google did not confirm whether it made this change; check the current state before making it again.`** (tool error from `label_message`, `unlabel_message`, `update_message_labels`, `label_thread`, `unlabel_thread`, `untrash_message` or `untrash_thread`)
+→ Google may have made the change. Read the message or thread first: making the change again after another one can undo that one.
+
+**`Google did not confirm whether it created the filter; check list_filters before trying again.`** (tool error from `create_filter`)
+→ The filter step was not confirmed. When the call also created its label, the message starts `The label "…" was created.`; the label stays either way.
+
+**`Google did not confirm whether it created the label "…", and the filter was not attempted; check list_labels before trying again.`** (tool error from `create_filter` with `label_name`)
+→ The label step was not confirmed, so the filter was not asked for. Check `list_labels`; calling `create_filter` again uses the label if it is there.
+
+**`The label "…" was created. Creating the filter failed: …`** (tool error from `create_filter` with `label_name`)
+→ The label was new and is kept; the filter was refused for the reason given. Fix what it says and call `create_filter` again: it uses the label that is now there.
+
+**`The request was not run, so most likely nothing was sent or changed; check before trying again.`** (added to the error of a send or a change when its request never reached Google's server, or the server answered with a server error saying it did not run it; a send's error then ends with the sentence on Sent)
+→ The request never left, or Google's server said it did not run it. That judgement can be wrong, so look before trying again.
+
+**`Google did not confirm whether it did this; check before trying again.`** (tool error)
+→ The fallback for an outcome nobody confirmed, for a tool that has no sentence of its own. Look at what the tool would have changed before trying again.
+
 **`Google asked for a confirmation I cannot give here; nothing was done. This is yours to do in Gmail.`** (tool error from `create_filter`, `allow_reading`, or a send)
 → Google's server asks before some actions, and the plugin answers with a one-time yes only after your approval in Casa. When Google's question offers no one-time yes, the plugin cannot answer it, does nothing, and says so; a send adds "Nothing was sent." Do it in Gmail itself; trying another tool will not get around it.
+
+**`The label "…" was created. Google asked for a confirmation I cannot give here, so the filter was not created; this is yours to do in Gmail.`** (tool error from `create_filter` with `label_name`)
+→ The label was new and is kept. Google then asked before creating the filter, and its question offered no one-time yes. Create the filter in Gmail, with the label that is now there.
 
 ## Tools
 

@@ -1112,8 +1112,12 @@ def test_readme_names_the_changes_of_0_20_0():
                    "A send with `from_address` goes through the Gmail API and is unchanged",
                    "The sent log, the locks and the erase are unchanged"):
         assert phrase in section, phrase
-    # The messages, quoted whole, as the configuration and the library say them.
-    for said in (CONFIG.mcp.unconfirmed_text, CONFIG.mcp.check_suffix, T.mcp_unreadable,
+    # The messages, quoted whole, as the configuration and the library said
+    # them in 0.20.0 (the first two changed in 0.21.0).
+    for said in ("Google may have sent it, but its answer could not be read; "
+                 "check Sent before trying again.",
+                 "Nothing confirms whether it went out: check Sent before trying again.",
+                 T.mcp_unreadable,
                  T.mcp_tool_refused.format(tool="send_message", status=200, detail="..."),
                  T.mcp_no_answer.format(detail="..."), T.mcp_unavailable.format(status=503)):
         assert f'"{said}"' in section, said
@@ -1149,10 +1153,164 @@ def test_the_newest_update_note_is_for_the_version_the_manifest_states():
     readme = _read(README)
     newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
     manifest = json.loads(_read(".claude-plugin", "plugin.json"))
-    assert newest == manifest["version"] == "0.20.0"
+    assert newest == manifest["version"] == "0.21.0"
     assert casa_google_signin.__version__ == "0.2.0"
     assert _read("server", "casa_google_signin", "VERSION").strip() == "0.2.0"
     assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
+
+
+# ── 0.21.0: one rule confirms a send; changes Google did not confirm ───────
+
+def _updating_to_0_21_0():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.21.0")
+    return readme[start:readme.index("#### Updating to 0.20.0", start)]
+
+
+def _quoted(text):
+    """`text` as a quote in prose: each placeholder of a template is the
+    ellipsis the README writes for a detail that varies."""
+    return re.sub(r"\{[a-z_]*\}", "…", text)
+
+
+def _the_new_texts():
+    import server
+    texts = {server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+             server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED,
+             server.SENT_NOT_LOGGED, server.FILTER_UNCONFIRMED, server.SEND_TOOL_ERROR,
+             server.FILTER_LABEL_UNCONFIRMED, CONFIG.mcp.check_suffix,
+             CONFIG.mcp.unconfirmed_text}
+    return {_quoted(t) for t in texts | set(server._UNCONFIRMED_CHANGES.values())}
+
+
+def test_the_update_to_0_21_0_says_to_stop_older_sessions_before_a_send():
+    """An older session that records a same send drops the pending receipt
+    0.21.0 keeps, so the next send under that request_id goes out: the
+    update note puts stopping them before the first send."""
+    section = " ".join(_updating_to_0_21_0().split())
+    assert ("**Before anything is sent on 0.21.0, stop every casa session that runs an "
+            "older version**") in section
+    assert ("Before the first send, end every casa session that has the plugin loaded, "
+            "or restart Casa") in section
+    assert "drops the pending receipt" in section
+    assert "**No new sign-in is needed when it replaces 0.19.0 or later**" in section
+
+
+def test_readme_names_the_changes_of_0_21_0():
+    """Each change of 0.21.0 has its sentence under "Updating to 0.21.0",
+    and the messages quoted there are the ones the code says."""
+    import server
+    section = " ".join(_updating_to_0_21_0().split())
+    for phrase in ("Attachments whose content Gmail sends inside the message are listed",
+                   "A send is confirmed only by a message ID in Google's answer",
+                   "on the Gmail API path, also only when the answer carries no error beside it",
+                   "and on the Gmail API path a redirect",
+                   "Every other error of a send stays an error, and nothing is recorded",
+                   "On both paths the error now ends",
+                   "unless Google refuses its token with a 401",
+                   "a second 401 is Google's refusal: after a 401 the token is refreshed once at most",
+                   "the library adds \"The request was not run",
+                   "a send's error then ends with the sentence on Sent",
+                   "(at least 90 days, or until an erase)",
+                   "keeps a pending receipt under its `request_id`",
+                   "every send under that `request_id` is refused, whatever its recipients or subject",
+                   "still answers `already_sent`",
+                   "A receipt with an empty `message_id`",
+                   "A send with `from_address` is posted once**, by `send_message` and `reply` alike",
+                   "A change Google did not confirm says so",
+                   "The two sentences the sign-in library adds are worded for any tool"):
+        assert phrase in section, phrase
+    for said in (server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+                 server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED, server.SEND_TOOL_ERROR,
+                 server.SENT_NOT_LOGGED, CONFIG.mcp.check_suffix, CONFIG.mcp.unconfirmed_text):
+        assert f'"{_quoted(said)}"' in section, said
+    assert f'"{server.FILTER_LABEL_MADE.format(name="…").strip()}"' in section
+    for tool in sorted(server._UNCONFIRMED_CHANGES) + ["create_filter"]:
+        assert f"`{tool}`" in section, tool
+
+
+def test_troubleshooting_quotes_every_new_text_of_0_21_0():
+    import server
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    for said in _the_new_texts():
+        assert said in trouble, said
+    made = server.FILTER_LABEL_MADE.format(name="…")
+    assert f"**`{made}Creating the filter failed: …`**" in trouble
+    assert f"**`{made}{server.FILTER_NOT_ASKED}`**" in trouble
+
+
+def test_the_skill_says_what_a_pending_request_id_does():
+    """The agent's guide says what is known about an unconfirmed send and
+    names how long its request_id is refused, without predicting more."""
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert ("**A send that comes back `sent_unconfirmed`:** Google did not confirm whether "
+            "the email went out. Do not send it again; check Sent first (or ask the user to). "
+            "It may still arrive: check Sent again after a few minutes, and only if it is "
+            "still not there send it with a new request_id. Unless the answer carries a "
+            "`note`, further sends under the old request_id are refused while its pending "
+            "receipt is in the sent log (at least 90 days, or until an erase), and a send it already "
+            "confirmed answers `already_sent`; a send made without a request_id is not "
+            "guarded at all") in skill
+    assert "from then on" not in skill
+    assert "could not be read" not in skill
+    assert ("After a send under that `request_id` came back `sent_unconfirmed` without a "
+            "`note`, every send under it is refused while its pending receipt is in the sent "
+            "log, except that a send it already confirmed still answers `already_sent`.") in skill
+    assert "then every send under it is refused." not in skill
+    assert ("A call with a `request_id`, recipients (`to`, `cc`, `bcc`) and subject that "
+            "Google confirmed sending is answered `already_sent` without sending, while that "
+            "confirmation is in the sent log (if the answer carries a `note` that the sent "
+            "log could not be written, do not send that email again)") in skill
+    assert "not guarded:" not in skill
+    assert "and subject already sent is answered" not in skill
+
+
+def test_send_message_says_when_its_request_id_refuses_a_send():
+    """The tool's description scopes the refusal as the guide does, and
+    promises already_sent only for a send Google confirmed."""
+    import server
+    described = " ".join(server.send_message.__doc__.split())
+    assert ("calling again with the same request_id and recipients and subject answers "
+            "already_sent: true instead of sending it twice, while the sent log holds "
+            "Google's confirmation of that send; if the answer carries a note that the sent "
+            "log could not be written, do not send that email again. "
+            "After a send came back sent_unconfirmed without a note, every send under its "
+            "request_id is refused while its pending receipt is in the sent log.") in described
+    assert "does not send it twice" not in described
+    assert "once Google confirmed it" not in described
+    assert "not guarded" not in described
+
+
+def test_troubleshooting_scopes_the_sentence_on_sent_to_the_send_itself():
+    """The sentence on Sent ends the errors that come out of the send itself,
+    not a refusal made before anything is sent; and a request limit is no
+    reason given to wait and send again."""
+    import server
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    entry = trouble.split(f"**`… {server.SEND_TOOL_ERROR}`**")[1].split(" **`")[0]
+    assert "Every error that comes out of the send itself ends with this sentence" in entry
+    assert "a refusal made before anything is sent" in entry
+    assert "does not carry it" in entry
+    assert "Otherwise, a request limit included, look in Sent first" in entry
+    assert "or wait" not in entry and "a size, a request limit)" not in entry
+    t7 = trouble.split(f"**`{server.CONFIG.mcp.check_suffix}`**")[1].split(" **`")[0]
+    assert t7.startswith(" (added to the error of a send or a change")
+
+
+def test_the_texts_of_an_unconfirmed_send_say_it_may_still_arrive():
+    """An email may still be going through at Google after a timeout: no text
+    tells the agent to send again as soon as Sent is empty."""
+    import server
+    for said in (server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+                 server.SEND_MAY_HAVE_GONE_OUT):
+        assert "may still arrive; check Sent again after a few minutes" in said, said
+    readme = " ".join(_read(README).split())
+    new = readme.split("#### Updating to 0.21.0")[1].split("#### Updating to 0.20.0")[0]
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    assert "90 days" not in new.replace("at least 90 days", "")
+    assert "90 days" not in trouble.replace("at least 90 days", "")
 
 
 def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():
