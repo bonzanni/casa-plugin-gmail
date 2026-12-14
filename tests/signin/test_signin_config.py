@@ -77,6 +77,40 @@ def test_a_misshapen_mcp_configuration_is_refused(changes):
         dataclasses.replace(EXAMPLE_MCP, **changes)
 
 
+def test_the_two_options_of_the_mcp_client_default_to_what_it_always_did():
+    """A plugin that names neither gets a write nobody answered reported as
+    unavailable, and both confirm modes."""
+    assert EXAMPLE_MCP.unanswered_write_is_unconfirmed is False
+    assert EXAMPLE_MCP.confirm_modes == frozenset({"once", "always"})
+
+
+@pytest.mark.parametrize("modes", [(), ("once",), ("always",), ("once", "always")],
+                         ids=["none", "once", "always", "both"])
+def test_a_plugin_allows_any_of_the_two_confirm_modes_or_neither(modes):
+    config = dataclasses.replace(EXAMPLE_MCP, confirm_modes=frozenset(modes),
+                                 unanswered_write_is_unconfirmed=True)
+    assert config.confirm_modes == frozenset(modes)
+    assert config.unanswered_write_is_unconfirmed is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"unanswered_write_is_unconfirmed": 1},
+    {"unanswered_write_is_unconfirmed": "yes"},
+    {"unanswered_write_is_unconfirmed": None},
+    {"confirm_modes": {"once"}},                        # a set, not a frozenset
+    {"confirm_modes": ("once", "always")},
+    {"confirm_modes": None},
+    {"confirm_modes": "once"},
+    {"confirm_modes": frozenset({"none"})},             # always allowed, never listed
+    {"confirm_modes": frozenset({"once", "sometimes"})},
+    {"confirm_modes": frozenset({1})},
+], ids=["flag-int", "flag-text", "flag-none", "modes-set", "modes-tuple", "modes-none",
+        "modes-text", "modes-none-mode", "modes-unknown-mode", "modes-not-text"])
+def test_a_misshapen_option_of_the_mcp_client_is_refused(changes):
+    with pytest.raises((TypeError, ValueError)):
+        dataclasses.replace(EXAMPLE_MCP, **changes)
+
+
 def test_missing_scopes_lists_what_the_grant_lacks_in_configured_order():
     scopes = EXAMPLE_CONFIG.scopes
     assert EXAMPLE_CONFIG.missing_scopes(scopes) == []

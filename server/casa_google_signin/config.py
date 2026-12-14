@@ -31,6 +31,10 @@ _SLUG = re.compile(r"[a-z0-9-]+")
 PERMISSIONS_PAGE = "https://myaccount.google.com/permissions"
 
 
+# The confirm modes a call to Google's MCP server may ask for beside "none".
+CONFIRM_MODES = frozenset({"once", "always"})
+
+
 def _text(owner: str, name: str, value) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{owner}.{name} must be a non-empty string, not {value!r}")
@@ -70,9 +74,20 @@ class McpConfig:
     # One sentence saying what to look at before trying such a tool again;
     # appended, after a space, when Google did not answer one.
     check_suffix: str
-    # The whole sentence for a completed call of such a tool whose answer
-    # could not be read.
+    # The whole sentence for a call of such a tool that Google may have run:
+    # its last answer was a 2xx that neither is a result nor says the
+    # request was not run.
     unconfirmed_text: str
+    # A call of such a tool that got no answer (no status at all, or a 5xx)
+    # is reported with `unconfirmed_text` too, instead of as unavailable
+    # with `check_suffix`. Not when the request never left: a connection
+    # to Google that could not be made, directly or through a proxy, stays
+    # unavailable. Nor a 5xx whose body says the request was not run.
+    unanswered_write_is_unconfirmed: bool = False
+    # The confirm modes `GoogleMcp.call` accepts beside "none", which is
+    # always allowed: any of "once" and "always", or neither. A call with a
+    # mode left out here is refused before the grant is asked for a token.
+    confirm_modes: frozenset[str] = CONFIRM_MODES
 
     def __post_init__(self):
         for name in ("url", "server_name", "check_suffix", "unconfirmed_text"):
@@ -81,6 +96,13 @@ class McpConfig:
             raise TypeError("McpConfig.maybe_done_tools must be a frozenset")
         for tool in self.maybe_done_tools:
             _text("McpConfig", "maybe_done_tools", tool)
+        if not isinstance(self.unanswered_write_is_unconfirmed, bool):
+            raise TypeError("McpConfig.unanswered_write_is_unconfirmed must be True or False")
+        if not isinstance(self.confirm_modes, frozenset):
+            raise TypeError("McpConfig.confirm_modes must be a frozenset")
+        if not self.confirm_modes <= CONFIRM_MODES:
+            raise ValueError('McpConfig.confirm_modes may hold "once" and "always" only, not '
+                             f"{sorted(self.confirm_modes - CONFIRM_MODES, key=repr)!r}")
 
 
 @dataclass(frozen=True)

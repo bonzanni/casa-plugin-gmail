@@ -13,6 +13,7 @@ A plugin's server holds one `SignIn`, built from its `PluginConfig`:
     signin.collect()                  # the collect tool's answer
     signin.erase(keep_sign_in=False)  # the two erase tools' answers
     signin.google_mcp()               # the client for Google's MCP server
+    signin.access_token()             # the access token, for a transfer the plugin sends
 """
 from __future__ import annotations
 
@@ -22,20 +23,21 @@ from pathlib import Path
 from typing import Callable
 
 from . import casa_broker, erasure
+from .access_token import AccessToken
 from .auth import GoogleAuth
 from .casa_callback import CasaCallback
 from .config import EraseConfig, McpConfig, PluginConfig, Texts, ToolNames
 from .errors import (ActivationHookFailed, ConfirmationRequired, GoogleQuotaExceeded,
                      GoogleSignInNeeded, GoogleToolError, GoogleUnavailable,
                      GoogleWriteUnconfirmed, NotConnected, SignInUnreadable)
-from .google_mcp import GoogleMcp
+from .google_mcp import GoogleMcp, _usable_token
 from .service import Service
 from .token_store import TokenStore
 
 __all__ = [
     "SignIn", "__version__",
     "PluginConfig", "ToolNames", "McpConfig", "EraseConfig", "Texts",
-    "GoogleMcp",
+    "GoogleMcp", "AccessToken",
     "NotConnected", "SignInUnreadable", "ActivationHookFailed",
     "ConfirmationRequired", "GoogleSignInNeeded", "GoogleQuotaExceeded", "GoogleUnavailable",
     "GoogleWriteUnconfirmed", "GoogleToolError",
@@ -46,7 +48,7 @@ __version__ = (Path(__file__).with_name("VERSION")).read_text(encoding="utf-8").
 
 class SignIn:
     """One plugin process's Google sign-in: everything its server needs,
-    behind seven calls.
+    behind eight calls.
 
     `on_activate` runs each time a sign-in comes into service, inside the
     activation and with the grant already in place: the plugin builds there
@@ -175,3 +177,21 @@ class SignIn:
         once (in `on_activate`) and keeps working across a replaced
         sign-in."""
         return GoogleMcp(self.auth.google_grant, self.config, timeout=timeout)
+
+    def access_token(self, *, refresh: bool = False) -> AccessToken:
+        """The access token of the grant in service, for a transfer the
+        plugin sends itself. It runs the check every product tool starts
+        with (NotConnected), then takes the token as a call to Google's MCP
+        server does: refreshed when it has expired, and a grant that lacks
+        a configured scope refused before Google is asked (GoogleSignInNeeded;
+        GoogleUnavailable when a refresh settled nothing: no answer, a busy
+        or failing token endpoint, an answer that names no error).
+
+        `refresh=True` asks Google for a new one whatever the age of the
+        one held: for one use, after Google answered 401 to the token.
+
+        One token per transfer, taken just before it. The value comes out
+        through `reveal()`; the README says what the caller owes it."""
+        self.service.require()
+        return AccessToken(_usable_token(self.auth.google_grant, self.config,
+                                         force_refresh=refresh))

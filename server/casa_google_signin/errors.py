@@ -140,7 +140,8 @@ class GoogleUnavailable(ValueError):
 
 
 class GoogleWriteUnconfirmed(ValueError):
-    """Google may have made the change, but its answer could not be read."""
+    """Google may have made the change: its answer does not say, or (when
+    the plugin's configuration asks for it) there was none."""
 
 
 class GoogleToolError(ValueError):

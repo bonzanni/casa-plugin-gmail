@@ -23,7 +23,8 @@ def account_email(credentials, *, timeout: float = 15.0) -> str:
 
     Every failure to get an answer, a 401 or 403 included, raises
     RefreshRetryable: the access token has just been made, so a refusal here
-    says nothing about the refresh token behind it.
+    says nothing about the refresh token behind it. The error carries the
+    failure's text (its type when it says nothing), not the failure.
     """
     request = urllib.request.Request(
         USERINFO_URL, headers={"Authorization": f"Bearer {credentials.token}"})
@@ -33,7 +34,7 @@ def account_email(credentials, *, timeout: float = 15.0) -> str:
         email = body.get("email")
         verified = body.get("email_verified")
     except Exception as exc:
-        raise RefreshRetryable(str(exc)) from exc
+        raise RefreshRetryable(str(exc) or type(exc).__name__) from None
     if not isinstance(email, str) or verified is not True:
         return ""
     return records.normalise(email)

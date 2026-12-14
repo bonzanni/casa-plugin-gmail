@@ -1080,6 +1080,81 @@ def test_readme_names_the_changes_of_0_19_1():
     assert "A session still running a version before 0.19.1" in uninstalling
 
 
+# ── 0.20.0: release 0.2.0 of the sign-in library ───────────────────────────
+
+def _updating_to_0_20_0():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.20.0")
+    return readme[start:readme.index("#### Updating to 0.19.1", start)]
+
+
+def test_readme_names_the_changes_of_0_20_0():
+    """Each change of behaviour in 0.20.0 has its sentence under "Updating to
+    0.20.0", and every message quoted there is the one the code says;
+    tests/test_changed_in_0_20.py holds the test of each change."""
+    from casa_google_signin import AccessToken
+    section = _updating_to_0_20_0()
+    for phrase in ("A send whose answer does not say whether the email went out is `sent_unconfirmed`",
+                   "neither is a result nor says the request was not run",
+                   "`send_message`, `reply` or `forward`",
+                   "a retry with it sends again, so check Sent first",
+                   "An answer that says the request was not run is a refusal, as before",
+                   "A send is judged by Google's last answer",
+                   "a prompt that could not be read decides nothing",
+                   "is refreshed and the send is made once",
+                   "a request limit and a refusal are reported as what they are, with nothing sent",
+                   "a server that is unavailable or does not answer is reported as that",
+                   "An answer whose lines end in a bare carriage return is read",
+                   "An error message does not quote the access token of the call",
+                   "no longer carries the error beneath it",
+                   "shows the sign-in's own message only",
+                   "A send Google did not answer at all (no answer in time, or a 5xx) is reported as before",
+                   "A send with `from_address` goes through the Gmail API and is unchanged",
+                   "The sent log, the locks and the erase are unchanged"):
+        assert phrase in section, phrase
+    # The messages, quoted whole, as the configuration and the library say them.
+    for said in (CONFIG.mcp.unconfirmed_text, CONFIG.mcp.check_suffix, T.mcp_unreadable,
+                 T.mcp_tool_refused.format(tool="send_message", status=200, detail="..."),
+                 T.mcp_no_answer.format(detail="..."), T.mcp_unavailable.format(status=503)):
+        assert f'"{said}"' in section, said
+    assert f"`{AccessToken.PLACEHOLDER}`" in section
+    # The one sentence of a refresh that names google-auth's error by its type.
+    auth = _read("server", "casa_google_signin", "auth.py")
+    assert "could not be taken as a " in auth
+    assert "refreshed grant ({type(failure).__name__})" in auth
+    assert '"could not be taken as a refreshed grant (RefreshError)"' in section
+
+
+def test_the_update_to_0_20_0_asks_for_no_new_sign_in():
+    """The library's on-disk format is the one 0.19.0 wrote: the note says
+    so, sends nobody to `setup_gmail`, and leaves 0.19.0 the one update that
+    needs a sign-in."""
+    readme = _read(README)
+    section = _updating_to_0_20_0()
+    assert "**No new sign-in is needed when it replaces 0.19.0 or 0.19.1**" in section
+    assert "the sign-in files are read as they were written" in section
+    assert "An install on an earlier version follows *Updating to 0.19.0* below." in section
+    for asked in ("needs one new sign-in", "setup_gmail", "Open the link", "grant access",
+                  "re-authoriz", "reauthoriz", "sign in again", "restart every"):
+        assert asked not in section, asked
+    assert "the update to 0.19.0 is the one exception (below)" in readme
+
+
+def test_the_newest_update_note_is_for_the_version_the_manifest_states():
+    """The plugin's version is stated in the manifest and in the heading of
+    the newest note; the note names the library release the plugin carries."""
+    import json
+
+    import casa_google_signin
+    readme = _read(README)
+    newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
+    manifest = json.loads(_read(".claude-plugin", "plugin.json"))
+    assert newest == manifest["version"] == "0.20.0"
+    assert casa_google_signin.__version__ == "0.2.0"
+    assert _read("server", "casa_google_signin", "VERSION").strip() == "0.2.0"
+    assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
+
+
 def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():
     text = " ".join(_read(README).split())
     uninstalling = text.split("### Uninstalling")[1].split(" ## ")[0]

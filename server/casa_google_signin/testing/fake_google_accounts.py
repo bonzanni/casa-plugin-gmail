@@ -24,6 +24,10 @@ a session must never take the answer as a dead sign-in.
 
 Nothing here knows a revoke endpoint: a request to one falls through to the
 network guard, which fails the test.
+
+Every refresh token and access token the fake issues is registered with its
+leak guard (`leak_guard`, the one it was given or one of its own), so a test
+can ask whether any of them reached a text.
 """
 from __future__ import annotations
 
@@ -39,6 +43,7 @@ from google.auth.transport.requests import Request as AuthRequest
 
 from ..auth import TOKEN_URI
 from ..userinfo import USERINFO_URL
+from .leak_guard import LeakGuard
 
 LIVE, DEAD, RETRYABLE = "live", "dead", "retryable"
 
@@ -80,7 +85,8 @@ def _http_error(url: str, status: int, payload: dict) -> urllib.error.HTTPError:
 
 
 class FakeGoogleAccounts:
-    def __init__(self):
+    def __init__(self, leak_guard: LeakGuard | None = None):
+        self.leak_guard = LeakGuard() if leak_guard is None else leak_guard
         self.grants: dict[str, Grant] = {}
         self.refused_clients: set[str] = set()     # clients Google answers `invalid_client`
         self.exchange_down = False                 # the token endpoint answers 503 to an exchange
@@ -99,6 +105,8 @@ class FakeGoogleAccounts:
     def issue(self, token: str, account: str, *, client: str, scopes) -> None:
         """A live grant: `token`, issued to `client` for `account`."""
         self.grants[token] = Grant(account, client, tuple(scopes))
+        if isinstance(token, str):
+            self.leak_guard.remember(token)
 
     def kill(self, token: str) -> None:
         """The user removed the access: every refresh answers invalid_grant."""
@@ -192,6 +200,7 @@ class FakeGoogleAccounts:
         self._count += 1
         access = f"at-{self._count}"
         self._access[access] = refresh_token
+        self.leak_guard.remember(access)
         return access
 
     def _exchange(self, request):

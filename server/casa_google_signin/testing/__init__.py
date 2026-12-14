@@ -28,6 +28,10 @@ when the code under test swallowed the error.
 The guard covers the process it runs in. A test that starts a plugin's server
 as a separate process must give it nothing to sign in with, or run the guard
 inside that process too.
+
+`LeakGuard` (module `leak_guard`) is a different guard: it fails a test when
+a token the test's Google issued reaches a log record, the captured output
+or anything the test hands it. Its fixture is `leak_guard`, in `fixtures`.
 """
 from __future__ import annotations
 
@@ -53,11 +57,13 @@ from ..service import AUTH_SLOT
 from ..token_store import EPOCH_NAME
 from .fake_casa import FakeCasa, state_hash
 from .fake_google_accounts import FakeGoogleAccounts
+from .leak_guard import LeakGuard
 
 __all__ = [
     "network_guard", "NetworkGuard", "NetworkBlocked", "is_revoke", "is_this_machine",
     "collect_lock", "Owner", "state_hash", "AUTH_SLOT",
     "EPOCH_NAME", "SIGN_IN_FILES", "LOCK_NAME", "notice_key", "FakeGoogleAccounts", "FakeCasa",
+    "LeakGuard",
 ]
 
 

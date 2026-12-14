@@ -63,6 +63,30 @@ def test_a_send_whose_outcome_is_unknown_says_to_check_sent():
         "check Sent before trying again.")
 
 
+def test_a_send_google_did_not_answer_stays_unavailable_and_both_confirm_modes_stay():
+    """The two options library 0.2.0 added are left as they come. A send
+    that got no answer, or a 5xx, is "unavailable" with the sentence saying
+    to check Sent, not "sent_unconfirmed". A send answers Google's
+    confirmation once, an allowed read once or always."""
+    assert CONFIG.mcp.unanswered_write_is_unconfirmed is False
+    assert CONFIG.mcp.confirm_modes == frozenset({"once", "always"})
+
+
+def test_no_module_of_the_plugin_takes_the_access_token_itself():
+    """Every call to Google is the library's client's, or the Gmail API
+    client's with the credentials the library hands over: nothing asks the
+    sign-in for the token (`SignIn.access_token`), so nothing here has one
+    to look after."""
+    modules = sorted((ROOT / "server").glob("*.py"))
+    assert {"server.py", "signin_config.py", "gmail_client.py", "attachments.py"} <= {
+        path.name for path in modules}
+    found = [f"{path.name}:{number}: {line.strip()}"
+             for path in modules
+             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+             if "access_token" in line or ".reveal(" in line]
+    assert found == []
+
+
 def test_the_link_kind_the_settings_and_the_callback_are_the_plugins_own():
     assert CONFIG.mint_kind == "gmail-oauth"
     assert (CONFIG.client_id_env, CONFIG.client_secret_env, CONFIG.user_email_env) == (
