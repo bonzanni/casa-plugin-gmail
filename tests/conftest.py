@@ -2,7 +2,8 @@
 
 The sign-in fixtures are the shared library's (`casa_google_signin.testing`):
 `no_network`, which runs under every test of this directory (no connection
-leaves the machine, and a request to a revoke endpoint fails the test), and
+leaves the machine, and a request to a revoke endpoint fails the test),
+`leak_guard`, which `no_leaks` below turns on for every test, and
 `make_signin_world`, the real sign-in code on a temporary data directory
 with stand-ins for Google's account side and for Casa. The library's own
 tests are carried in `tests/signin/` and run with the plugin's.
@@ -27,6 +28,21 @@ sys.path.insert(1, os.path.join(_SERVER, "vendor"))
 
 from casa_google_signin import GoogleMcp  # noqa: E402  (needs the two paths above)
 from casa_google_signin.testing.fixtures import *  # noqa: E402,F401,F403
+
+
+@pytest.fixture(autouse=True)
+def no_leaks(leak_guard):
+    """Every test of this directory runs under the library's leak guard: a
+    refresh token or an access token the test's Google issued, in a log
+    record that reaches the root logger or in the output pytest captured,
+    fails the test. So does one in what a served tool answered or failed
+    with, for every call a test makes through `helpers.call` and
+    `helpers.call_error`. A test that catches an exception or reads output
+    any other way hands it to `leak_guard.check`."""
+    import helpers
+    helpers.GUARD = leak_guard
+    yield
+    helpers.GUARD = None
 
 
 class ServerWorld:

@@ -39,11 +39,24 @@ def run(fn, /, **kwargs):
     return anyio.run(functools.partial(fn, **kwargs))
 
 
+# The leak guard of the running test, set by conftest's `no_leaks`. What a
+# served tool answers, and what it fails with, is what the agent reads: both
+# are handed to the guard, which fails the test on a token its Google issued.
+GUARD = None
+
+
+def _read_by_the_agent(thing):
+    if GUARD is not None:
+        GUARD.check(thing)
+    return thing
+
+
 def call(name: str, arguments: dict):
     """One call of a served tool, as the SDK makes it: the parsed result."""
     import server
     result = asyncio.run(server.mcp.call_tool(name, arguments))
     assert not result.is_error, result
+    _read_by_the_agent([block.text for block in result.content])
     return json.loads(result.content[0].text)
 
 
@@ -53,6 +66,7 @@ def call_error(name: str, arguments: dict) -> str:
     import server
     with pytest.raises(ToolError) as info:
         asyncio.run(server.mcp.call_tool(name, arguments))
+    _read_by_the_agent(info.value)
     return str(info.value)
 
 
