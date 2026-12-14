@@ -416,6 +416,33 @@ _MessageListVisibility = Literal["MESSAGE_LIST_VISIBILITY_UNSPECIFIED", "SHOW", 
 _DraftView = Literal["DRAFT_VIEW_UNSPECIFIED", "DRAFT_VIEW_METADATA_ONLY", "DRAFT_VIEW_FULL"]
 
 
+# What a change says when Google may have made it and did not confirm it:
+# where to look before making it again. A repeat is never called harmless:
+# a label or trash change repeated after another change undoes that one,
+# and a draft or label update overwrites a later edit.
+_CHANGE_UNCONFIRMED = ("Google did not confirm whether it made this change; check "
+                       "the current state before making it again.")
+_UNCONFIRMED_CHANGES = {
+    "create_label": ("Google did not confirm whether it created the label; check "
+                     "list_labels before trying again."),
+    "create_draft": ("Google did not confirm whether it created the draft; check "
+                     "list_drafts before trying again."),
+    "update_label": ("Google did not confirm whether it updated the label; check "
+                     "list_labels before updating it again."),
+    "update_draft": ("Google did not confirm whether it updated the draft; read it "
+                     "with get_draft before updating it again."),
+    **{tool: _CHANGE_UNCONFIRMED for tool in (
+        "label_message", "unlabel_message", "update_message_labels", "label_thread",
+        "unlabel_thread", "untrash_message", "untrash_thread")},
+}
+FILTER_UNCONFIRMED = ("Google did not confirm whether it created the filter; check "
+                      "list_filters before trying again.")
+FILTER_LABEL_UNCONFIRMED = ('Google did not confirm whether it created the label '
+                            '"{name}", and the filter was not attempted; check '
+                            'list_labels before trying again.')
+FILTER_LABEL_MADE = 'The label "{name}" was created. '
+
+
 async def _passthrough(tool: str, arguments: dict) -> str:
     """Google's `tool` with the agent's arguments; one left unset (None, or an
     empty string) is left out, so Google applies its own default. Each tool
@@ -433,6 +460,8 @@ async def _passthrough(tool: str, arguments: dict) -> str:
         raise ValueError(
             "Google asked for a confirmation this plugin does not relay, so "
             f"{tool} did nothing.") from None
+    except GoogleWriteUnconfirmed as exc:
+        raise ValueError(_UNCONFIRMED_CHANGES.get(tool, str(exc))) from None
 
 
 @_tool
@@ -662,21 +691,35 @@ async def create_filter(criteria: CriteriaArgument, action: ActionArgument,
         raise ValueError("Give the filter an action: action.addLabelIds, "
                          "action.removeLabelIds or label_name. Nothing was created.")
     _signin.require()
-    result, names = {}, {}
+    result, names, label = {}, {}, None
     if label_name.strip():
-        label, names = await _filter_label(label_name.strip())
+        try:
+            label, names = await _filter_label(label_name.strip())
+        except GoogleWriteUnconfirmed:
+            raise ValueError(FILTER_LABEL_UNCONFIRMED.format(name=label_name.strip())) from None
         if label["labelId"] not in add_ids:
             add_ids.append(label["labelId"])
         action = {**action, "addLabelIds": add_ids}
+    # A label this call created stays whatever becomes of the filter, so a
+    # failure of the filter step says so first.
+    made_label = FILTER_LABEL_MADE.format(name=label["name"]) if label and label["created"] else ""
     try:
-        made = await _google.call("create_filter", {"criteria": criteria, "action": action},
-                                  confirm="once")
-        result = {"created": True, "filter_id": made.get("id", "")}
-    except GoogleToolError as exc:
-        if "Filter already exists" not in str(exc):
+        try:
+            made = await _google.call("create_filter",
+                                      {"criteria": criteria, "action": action},
+                                      confirm="once")
+            result = {"created": True, "filter_id": made.get("id", "")}
+        except GoogleToolError as exc:
+            if "Filter already exists" not in str(exc):
+                raise
+            result = {"created": False,
+                      "note": "An identical filter already exists; list_filters gives its id."}
+    except GoogleWriteUnconfirmed:
+        raise ValueError(made_label + FILTER_UNCONFIRMED) from None
+    except Exception as exc:
+        if not made_label:
             raise
-        result = {"created": False,
-                  "note": "An identical filter already exists; list_filters gives its id."}
+        raise ValueError(f"{made_label}Creating the filter failed: {exc}") from None
     if label_name.strip():
         result["label"] = label
     result["applied_to_existing"] = (

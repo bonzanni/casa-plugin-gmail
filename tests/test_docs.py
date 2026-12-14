@@ -1112,8 +1112,12 @@ def test_readme_names_the_changes_of_0_20_0():
                    "A send with `from_address` goes through the Gmail API and is unchanged",
                    "The sent log, the locks and the erase are unchanged"):
         assert phrase in section, phrase
-    # The messages, quoted whole, as the configuration and the library say them.
-    for said in (CONFIG.mcp.unconfirmed_text, CONFIG.mcp.check_suffix, T.mcp_unreadable,
+    # The messages, quoted whole, as the configuration and the library said
+    # them in 0.20.0 (the first two changed in 0.21.0).
+    for said in ("Google may have sent it, but its answer could not be read; "
+                 "check Sent before trying again.",
+                 "Nothing confirms whether it went out: check Sent before trying again.",
+                 T.mcp_unreadable,
                  T.mcp_tool_refused.format(tool="send_message", status=200, detail="..."),
                  T.mcp_no_answer.format(detail="..."), T.mcp_unavailable.format(status=503)):
         assert f'"{said}"' in section, said

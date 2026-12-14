@@ -25,6 +25,15 @@ SCOPES = (
 # Google's tools whose completed call may have sent an email.
 SENDING_TOOLS = frozenset({"send_message", "reply", "forward"})
 
+# Google's other tools that change something in the mailbox. An answer that
+# does not settle one of them means Google may have made the change; the
+# server says so in each tool's own sentence (server.py).
+CHANGING_TOOLS = frozenset({
+    "create_label", "update_label", "label_message", "unlabel_message",
+    "update_message_labels", "label_thread", "unlabel_thread", "create_draft",
+    "update_draft", "untrash_message", "untrash_thread", "create_filter",
+})
+
 # The sent log, by its name in the data directory. Its locks are found from
 # its place there, so an erase needs the path and no log object.
 SENT_LOG_NAME = "sent_log.json"
@@ -77,14 +86,19 @@ CONFIG = PluginConfig(
     mcp=McpConfig(
         url="https://gmailmcp.googleapis.com/mcp/v1",
         server_name="Gmail",
-        maybe_done_tools=SENDING_TOOLS,
-        # A send that got no answer after the request may have left (no
-        # status, or a 5xx that does not say it was not run) may have gone
-        # out: it is unconfirmed, and the send path keeps a pending receipt.
+        maybe_done_tools=SENDING_TOOLS | CHANGING_TOOLS,
+        # A send or change that got no answer after the request may have
+        # left (no status, or a 5xx that does not say it was not run) may
+        # have been made: it is unconfirmed, and a send keeps a pending
+        # receipt.
         unanswered_write_is_unconfirmed=True,
-        check_suffix="Nothing confirms whether it went out: check Sent before trying again.",
-        unconfirmed_text=("Google may have sent it, but its answer could not be read; "
-                          "check Sent before trying again."),
+        # Appended when the request never left, or Google says it did not
+        # run it. That judgement can be wrong, so the sentence hedges.
+        check_suffix=("The request was not run, so most likely nothing was sent or "
+                      "changed; check before trying again."),
+        # Only a fallback: every send and change catches the unconfirmed
+        # outcome and says its own sentence.
+        unconfirmed_text="Google did not confirm whether it did this; check before trying again.",
     ),
     erase=EraseConfig(
         # The two lock files are never deleted: other processes may hold or
