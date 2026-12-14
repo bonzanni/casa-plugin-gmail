@@ -434,11 +434,12 @@ def test_download_refuses_an_inline_attachment_over_the_limit_before_decoding(
     assert decoded == []
 
 
-def _inline_part(data: bytes | None, size: int) -> dict:
-    """A root part sent inline, its content `data` (None: no data at all),
-    with the size Gmail declares for it."""
+def _inline_part(data: bytes | str | None, size: int) -> dict:
+    """A root part sent inline, its content `data` (None: no data at all; a
+    str: the encoded text as it is), with the size Gmail declares for it."""
     from test_gmail_client import _b64_bytes
-    body = {"size": size} if data is None else {"data": _b64_bytes(data), "size": size}
+    encoded = data if isinstance(data, str) else _b64_bytes(data) if data is not None else None
+    body = {"size": size} if encoded is None else {"data": encoded, "size": size}
     return {"partId": "", "mimeType": "application/pdf", "filename": "scan.pdf",
             "headers": [], "body": body}
 
@@ -475,6 +476,21 @@ def test_an_inline_attachment_declared_with_bytes_but_sent_without_is_refused(
     import casa_handoff
     import server
     _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(data, 3))
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.download_attachment("msg1", "root")
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert file_broker.deposits == []
+
+
+@pytest.mark.parametrize("encoded", ["====", "JV*E", "J"], ids=["padding-only", "not-base64url", "one-character"])
+def test_an_inline_attachment_declared_with_bytes_whose_content_is_none_is_refused(
+        monkeypatch, tmp_path, handoff, outbox, file_broker, encoded):
+    """Content that decodes to no bytes, or is not base64url, is no content:
+    until now "====" was handed over as an empty file (inside a zip in the
+    chat), and text with other characters was decoded leniently."""
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, 3))
     with pytest.raises(ValueError, match="sent no content for it"):
         server.download_attachment("msg1", "root")
     with pytest.raises(ValueError, match="sent no content for it"):
