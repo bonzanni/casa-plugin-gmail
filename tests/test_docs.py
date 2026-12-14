@@ -1361,11 +1361,15 @@ def test_readme_names_the_changes_of_0_21_1():
                    "a send answers `sent_unconfirmed` and keeps a pending receipt",
                    "A send or change that may have run is never reported as refused or over "
                    "the request limit",
-                   "only when Google's status says so (`RESOURCE_EXHAUSTED`)",
+                   "a result on HTTP 201 or 202",
+                   "only when its status is exactly `RESOURCE_EXHAUSTED`",
+                   "An HTTP 429, and an error result whose text names `RESOURCE_EXHAUSTED`, "
+                   "are still the request limit",
                    "No call is posted twice",
                    "the tool listing that checks the result of a send already made",
                    "a header-mismatch error answered to the call itself is a refusal",
                    "Redirects are not followed",
+                   "a 307 or 308 redirect to the same server",
                    "A read whose answer could not be understood says so",
                    "a send with `from_address` goes through the Gmail API and is unchanged",
                    "No message is new or reworded"):
