@@ -63,8 +63,15 @@ def test_a_send_is_posted_once_after_a_header_mismatch_on_the_listing(
     """The tools/list that validates the send's completed result is answered
     with a header-mismatch error. 0.21.0 had the SDK post the send again,
     and the email went out twice. Now it goes out once, and is recorded."""
-    google.fault("tools/list", "status", status=400, body=_mismatch)
+    served_at = []                  # what was sent when the mismatch was served
+
+    def mismatch(request_id):
+        served_at.append(list(google.sent))
+        return _mismatch(request_id)
+
+    google.fault("tools/list", "status", status=400, body=mismatch)
     out = call(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert served_at == [[tool]]    # served once, after the send was made
     assert out == {"message_id": "sent-1", "already_sent": False}
     assert google.sent == [tool]
     assert len(google.calls(tool)) == 2             # the prompt and the answered round
