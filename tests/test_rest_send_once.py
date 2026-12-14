@@ -146,6 +146,33 @@ def test_a_cut_off_401_still_refreshes_and_sends(rest):
     assert [r["message_id"] for r in _receipts(rest.log, "r-1")] == ["m-2"]
 
 
+def test_a_401_on_a_connection_said_to_stay_open_still_refreshes_and_sends(rest):
+    """Google answers the first POST 401 and says the connection stays open,
+    then closes it while the token is refreshed. The refreshed POST is made
+    on a new connection, so it reaches Google and its answer confirms the
+    send; on the old connection it would have gone nowhere, and the send
+    would have read as unconfirmed."""
+    rest.plan = {"send": [http_answer(401, "{}", close=False)]}
+    assert call("send_message", SEND) == {"message_id": "m-2", "already_sent": False}
+    assert len(rest.sends()) == 2 and len(rest.tokens()) == 1
+    assert [r["message_id"] for r in _receipts(rest.log, "r-1")] == ["m-2"]
+
+
+@pytest.mark.parametrize("tool", sorted(CALLS))
+def test_a_send_cut_off_while_its_body_goes_out_is_pending(rest, tool):
+    """The connection is closed by Google's side once the request's head
+    arrived, while its body is still being written: the request may have
+    reached Google, so the send is unconfirmed and its request_id pending,
+    as when the answer is lost."""
+    rest.plan = {"send": [RestGoogle.CUT]}
+    big = CALLS[tool] | {"body": "x" * 4_000_000}
+    assert call(tool, big) == UNCONFIRMED
+    assert len(rest.sends()) == 1
+    assert len(_pending(_receipts(rest.log, "r-1"))) == 1
+    assert call_error(tool, big) == _told(tool, REFUSED)
+    assert len(rest.sends()) == 1
+
+
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
 
 @pytest.mark.parametrize("encoding", ["plain", "gzip"])

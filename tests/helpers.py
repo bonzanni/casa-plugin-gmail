@@ -308,13 +308,16 @@ class RestGoogle:
     users.messages.send POSTs, the token refreshes and the GETs. `plan`
     says, per kind ("send", "token", "get"), the raw answers to the 1st,
     2nd, ... request of that kind: bytes to write, `b""` to close without
-    a status line, or `HANG` to stay silent for `hang_seconds` and then
-    close. A request past the plan is answered as Google would: a send
+    a status line, `HANG` to stay silent for `hang_seconds` and then
+    close, or `CUT` to close as soon as the request's head is read, while
+    its body is still coming (that request is listed with body `b""`).
+    The connection is closed after each answer, whatever the answer says. A request past the plan is answered as Google would: a send
     with a new message id (`m-<n>`), a refresh with a new token, a GET
     with the message a reply answers. `refuse` makes every connection
     fail before anything is sent."""
 
     HANG = object()
+    CUT = object()
     GET_ANSWER = {"id": "msg-1", "threadId": "thr-1", "payload": {"headers": [
         {"name": "Subject", "value": "Hello"},
         {"name": "From", "value": "Sender <b@example.com>"},
@@ -371,6 +374,14 @@ class RestGoogle:
                 data += chunk
             head, _, body = data.partition(b"\r\n\r\n")
             lines = head.split(b"\r\n")
+            method, path, _ = lines[0].decode().split(" ", 2)
+            kind = self.kind(host, method, path)
+            with self._lock:
+                answers = self.plan.get(kind, [])
+                nth = len(self.of_kind(kind)) + 1
+                if nth <= len(answers) and answers[nth - 1] is self.CUT:
+                    self.received.append((host, method, path, b""))
+                    return
             length = next((int(line.split(b":", 1)[1]) for line in lines[1:]
                            if line.lower().startswith(b"content-length")), 0)
             while len(body) < length:
@@ -378,12 +389,9 @@ class RestGoogle:
                 if not chunk:
                     return
                 body += chunk
-            method, path, _ = lines[0].decode().split(" ", 2)
             with self._lock:
                 self.received.append((host, method, path, body))
-                kind = self.kind(host, method, path)
                 nth = len(self.of_kind(kind))
-            answers = self.plan.get(kind, [])
             answer = answers[nth - 1] if nth <= len(answers) else self._default(kind, nth)
             if answer is self.HANG:
                 time.sleep(self.hang_seconds)
@@ -408,15 +416,18 @@ _REASONS = {200: "OK", 202: "Accepted", 204: "No Content", 303: "See Other",
             503: "Service Unavailable"}
 
 
-def http_answer(status: int, body: bytes | str = b"", headers=(), length=None) -> bytes:
-    """A raw HTTP/1.1 answer that closes its connection. `length` sets a
-    Content-Length other than the body's, for a body cut off on the way."""
+def http_answer(status: int, body: bytes | str = b"", headers=(), length=None,
+                close: bool = True) -> bytes:
+    """A raw HTTP/1.1 answer that closes its connection; with `close` False
+    it says the connection stays open (the stand-in closes it all the same).
+    `length` sets a Content-Length other than the body's, for a body cut
+    off on the way."""
     if isinstance(body, str):
         body = body.encode()
     head = [f"HTTP/1.1 {status} {_REASONS.get(status, 'Status')}",
             "Content-Type: application/json",
             f"Content-Length: {len(body) if length is None else length}",
-            "Connection: close", *headers]
+            *(["Connection: close"] if close else ["Connection: keep-alive"]), *headers]
     return "\r\n".join(head).encode() + b"\r\n\r\n" + body
 
 
