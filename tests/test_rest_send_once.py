@@ -185,6 +185,31 @@ def test_a_second_401_after_the_refresh_is_the_refusal(rest):
     assert _receipts(rest.log, "r-1") == []
 
 
+@pytest.mark.parametrize("tool", sorted(CALLS))
+def test_an_expired_token_and_two_401s_still_make_two_send_posts(rest, tool):
+    """An expired token is refreshed before the first POST, as always; after
+    a 401 it is refreshed once more at most. Two POSTs, the second 401 is
+    the refusal, nothing recorded."""
+    rest.use(expired=True)
+    rest.plan = {"send": [http_answer(401, "{}"), http_answer(401, "{}")]}
+    text = call_error(tool, CALLS[tool])
+    assert "Gmail API error 401" in text and text.endswith(" " + CHECK_SENT)
+    assert len(rest.sends()) == 2 and len(rest.tokens()) == 2
+    assert _receipts(rest.log, "r-1") == []
+
+
+def test_an_error_of_the_send_that_is_no_value_error_says_to_check_sent(rest):
+    """After a 401 the token is refreshed and the reconnection is refused:
+    the send step ends in a connection error, not a refusal Google worded.
+    It carries the sentence too, and nothing is recorded."""
+    rest.plan = {"send": [http_answer(401, "{}")]}
+    rest.refuse_after_sends = 1
+    text = call_error("send_message", SEND)
+    assert "Connection refused" in text and text.endswith(" " + CHECK_SENT)
+    assert len(rest.sends()) == 1 and len(rest.tokens()) == 1
+    assert _receipts(rest.log, "r-1") == []
+
+
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
 
 @pytest.mark.parametrize("encoding", ["plain", "gzip"])

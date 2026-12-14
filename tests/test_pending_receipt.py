@@ -413,6 +413,19 @@ def test_every_error_of_a_send_says_to_check_sent(served, google, log, tool, err
     assert _receipts(log, "r-1") == []
 
 
+@pytest.mark.parametrize("tool", SENDS)
+def test_a_confirmation_the_plugin_cannot_give_says_nothing_was_sent(
+        served, google, log, monkeypatch, tool):
+    """Regression control (0.20.0 did the same): Google's question offers no
+    one-time yes, so the send was not made. The error says so, without the
+    sentence on Sent, and nothing is recorded."""
+    import test_server_google_send
+    monkeypatch.setattr(test_server_google_send, "SEND_CHOICES", ["ALLOW_ALWAYS", "DENY_ONCE"])
+    text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert text == _told(tool, CONFIG.texts.confirmation + " Nothing was sent.")
+    assert google.sent == [] and _receipts(log, "r-1") == []
+
+
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
 
 def test_control_a_confirmed_send_is_recorded_and_answers_its_retry(served, google, log):

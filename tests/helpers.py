@@ -314,7 +314,8 @@ class RestGoogle:
     The connection is closed after each answer, whatever the answer says. A request past the plan is answered as Google would: a send
     with a new message id (`m-<n>`), a refresh with a new token, a GET
     with the message a reply answers. `refuse` makes every connection
-    fail before anything is sent."""
+    fail before anything is sent; `refuse_after_sends` = n makes every
+    connection to the Gmail API fail once n send POSTs were received."""
 
     HANG = object()
     CUT = object()
@@ -327,6 +328,7 @@ class RestGoogle:
         self.received = []
         self.plan = {}
         self.refuse = False
+        self.refuse_after_sends = None
         self.hang_seconds = 2.0
         self._lock = threading.Lock()
 
@@ -335,7 +337,9 @@ class RestGoogle:
         google = self
 
         def connect(conn):
-            if google.refuse:
+            after = google.refuse_after_sends
+            if google.refuse or (after is not None and not conn.host.startswith("oauth2.")
+                                 and len(google.sends()) >= after):
                 raise ConnectionRefusedError(111, "Connection refused")
             ours, theirs = socket.socketpair()
             ours.settimeout(conn.timeout)
