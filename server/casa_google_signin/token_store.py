@@ -68,7 +68,7 @@ class TokenStore:
         except FileNotFoundError:
             return _ABSENT
         except OSError as exc:
-            raise SignInUnreadable(self._read_fault_text) from exc
+            raise SignInUnreadable(self._read_fault_text) from None
         try:
             return json.loads(data)
         except (ValueError, RecursionError):      # not JSON, or nested too deep to be a record

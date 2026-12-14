@@ -514,7 +514,8 @@ def test_a_file_that_is_there_and_cannot_be_read_is_not_absent(store, monkeypatc
         read()
     assert str(caught.value) == READ_FAULT
     assert isinstance(caught.value, OSError)
-    assert isinstance(caught.value.__cause__, PermissionError)
+    # The operating system's error names the file; it does not travel along.
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__ is True
 
 
 @pytest.mark.parametrize("name, read", [

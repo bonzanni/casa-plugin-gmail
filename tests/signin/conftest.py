@@ -59,6 +59,14 @@ def signin_home() -> SignInHome:
     return _HOME
 
 
+@pytest.fixture(autouse=True)
+def no_leaks(leak_guard):
+    """Every test of the library runs under the leak guard: a token the
+    test's Google issued, or one the test registered, in a log record or in
+    the captured output fails it."""
+    yield
+
+
 
 @pytest.fixture
 def serve():

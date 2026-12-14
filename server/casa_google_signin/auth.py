@@ -538,8 +538,10 @@ class GoogleAuth:
 
         google-auth sends the request, and repeats it up to three times
         while the endpoint is busy or failing, so the answer that counts is
-        the last one. What google-auth raises decides nothing: it is kept as
-        the cause, for whoever reads the log.
+        the last one. What google-auth raises decides nothing, and it does
+        not travel with the error raised here, neither as its cause nor as
+        its context: it can hold the endpoint's answer, tokens included, and
+        a rendered traceback would print it.
         """
         endpoint = _TokenEndpoint()
         failure = None
@@ -561,11 +563,13 @@ class GoogleAuth:
             # A usable answer that google-auth still raised on (it takes a
             # 200 only, and expects `expires_in` to be a number) is not a
             # refreshed grant: retryable, like every answer that settles
-            # nothing. What google-auth says about it may quote the tokens.
-            text = f"the token endpoint's answer ({answer[0]}) could not be taken as a refreshed grant"
+            # nothing. What google-auth says about it may quote the tokens,
+            # so only the type of its error is named.
+            text = (f"the token endpoint's answer ({answer[0]}) could not be taken as a "
+                    f"refreshed grant ({type(failure).__name__})")
         else:
             text = f"the token endpoint answered {answer[0]}: {_answer_detail(REFRESH, answer)}"
-        raise _REFRESH_ERRORS.get(kind, RefreshRetryable)(text) from failure
+        raise _REFRESH_ERRORS.get(kind, RefreshRetryable)(text) from None
 
     def refresh_and_verify(self, refresh_token: str) -> str:
         """Refresh, then ask whose grant it is: the address Google verified,
@@ -575,6 +579,8 @@ class GoogleAuth:
         it is. What the grant covers is judged from its recorded scopes.
         Anything the plugin's identity call raises that is not one of the
         refresh errors is retryable: the grant itself has just refreshed.
+        The error raised for it names the type of what the call raised and
+        nothing else.
         """
         credentials = self._refresh(refresh_token, ())
         try:
@@ -582,7 +588,12 @@ class GoogleAuth:
         except (RefreshTerminal, RefreshRetryable, RefreshConfigError):
             raise
         except Exception as exc:
-            raise RefreshRetryable(str(exc)) from exc
+            # Its type, never its text and never the error itself: an
+            # identity call that goes through google-auth can raise that
+            # library's refresh error, whose text holds the token endpoint's
+            # answer, tokens included.
+            raise RefreshRetryable(
+                f"the identity check failed ({type(exc).__name__})") from None
         if not isinstance(account, str):
             raise RefreshRetryable("the identity check did not answer with an address")
         return records.normalise(account)
@@ -651,10 +662,10 @@ class GoogleAuth:
             return f"Token exchange {what} ({answer[0]}): {_answer_detail(EXCHANGE, answer)}"
 
         if kind in (DEAD, TERMINAL):
-            raise ExchangeTerminal(text("failed")) from failure
+            raise ExchangeTerminal(text("failed")) from None
         if kind == RETRYABLE:
-            raise ExchangeRetryable(text("retryable")) from failure
+            raise ExchangeRetryable(text("retryable")) from None
         # Not every refusal means the code is dead. After a rotated client
         # secret Google answers `invalid_client`, and with a wrong redirect
         # URI `redirect_uri_mismatch`: the code is still good.
-        raise ExchangeConfigError(text("refused this OAuth client")) from failure
+        raise ExchangeConfigError(text("refused this OAuth client")) from None

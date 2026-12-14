@@ -21,6 +21,7 @@ machine.
 import io
 import json
 import socket
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 from google.auth import _exponential_backoff
 from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import AuthorizedSession
 from google.auth.transport.requests import Request as AuthRequest
 from google.oauth2.credentials import Credentials
 
@@ -714,6 +716,71 @@ def test_a_refresh_is_judged_by_the_token_endpoints_answer_alone(signin_world, t
     assert "at-1" not in str(caught.value) and "rt-new" not in str(caught.value)   # no token in a message
 
 
+def _what_a_traceback_says(error) -> str:
+    """Every exception a rendered traceback of `error` prints, as it prints
+    it: the error, its cause, its context unless suppressed, the members of
+    a group, and theirs. Without the source lines, which quote this file."""
+    said, seen = [], set()
+    pending = [traceback.TracebackException.from_exception(error)]
+    while pending:
+        printed = pending.pop()
+        if printed is None or id(printed) in seen:
+            continue
+        seen.add(id(printed))
+        said.extend(printed.format_exception_only())
+        pending.append(printed.__cause__)
+        if not printed.__suppress_context__:
+            pending.append(printed.__context__)
+        pending.extend(printed.exceptions or ())
+    return "".join(said)
+
+
+def _travels_alone(error, *secrets):
+    """A library error raised in place of another's: nothing of that one
+    travels with it, neither as its cause nor as its context, so no
+    rendered traceback prints what it held."""
+    assert error.__cause__ is None and error.__suppress_context__ is True
+    said = _what_a_traceback_says(error)
+    assert said == "".join(traceback.format_exception_only(error))
+    for secret in secrets:
+        assert secret not in said and secret not in repr(error)
+
+
+@pytest.mark.parametrize("name, answer", [
+    (row[0], row[1]) for row in TOKEN_ANSWERS
+    if _ONLY_A_200_REFRESHES.get(row[0], row[3]) != "success"],
+    ids=[row[0] for row in TOKEN_ANSWERS
+         if _ONLY_A_200_REFRESHES.get(row[0], row[3]) != "success"])
+def test_a_failed_refresh_carries_nothing_of_what_google_auth_raised(signin_world, token_endpoint,
+                                                                    name, answer):
+    """google-auth's error can hold the token endpoint's whole answer, the
+    tokens in it included (the 201 row: a usable answer it refuses to
+    take), and a rendered traceback prints a cause. Every row that fails a
+    refresh, through google-auth and over real HTTP."""
+    world = signin_world
+    world.active("rt-1")
+    for issued in ("at-1", "rt-new", world.SECRET):      # what the answers here hold
+        world.leak_guard.remember(issued)
+    token_endpoint(answer)
+    with pytest.raises((RefreshTerminal, RefreshRetryable, RefreshConfigError)) as caught:
+        world.auth.probe_refresh("rt-1", SCOPES)
+    world.leak_guard.check(caught.value)
+    _travels_alone(caught.value, "at-1", "rt-new", "rt-1", world.SECRET)
+
+
+def test_a_usable_answer_google_auth_refuses_is_named_by_the_type_of_its_error(signin_world,
+                                                                             token_endpoint):
+    """What google-auth says about the answer may quote the tokens, so only
+    the type of its error is kept, in the text."""
+    world = signin_world
+    world.active("rt-1")
+    token_endpoint((201, _TOKENS))
+    with pytest.raises(RefreshRetryable) as caught:
+        world.auth.probe_refresh("rt-1", SCOPES)
+    assert str(caught.value) == ("the token endpoint's answer (201) could not be taken as a "
+                                 "refreshed grant (RefreshError)")
+
+
 @pytest.mark.parametrize("answers, asked, kind", [
     ([(503, _GRANT_REFUSED), (400, _GRANT_REFUSED)], 2, RefreshTerminal),
     ([(400, _body(error="server_error")), (502, _GRANT_REFUSED)], 2, RefreshRetryable),
@@ -805,7 +872,9 @@ def test_an_error_with_no_answer_from_the_token_endpoint_behind_it_is_retryable(
     _refresh_raising(monkeypatch, exc)
     with pytest.raises(RefreshRetryable) as caught:
         auth.probe_refresh("rt-1", SCOPES)
-    assert type(caught.value) is RefreshRetryable and caught.value.__cause__ is exc
+    assert type(caught.value) is RefreshRetryable
+    assert str(caught.value) == f"no answer from the token endpoint ({exc})"
+    _travels_alone(caught.value)
 
 
 def test_a_refused_scope_is_on_the_configuration_side(auth, answering):
@@ -930,7 +999,107 @@ def test_an_error_of_the_plugins_identity_call_is_retryable(signin_world, raised
     auth = _with_identity(world, identity)
     with pytest.raises(RefreshRetryable) as caught:
         auth.refresh_and_verify("rt-1")
-    assert caught.value.__cause__ is raised
+    assert str(caught.value) == f"the identity check failed ({type(raised).__name__})"
+    _travels_alone(caught.value)
+
+
+def test_an_identity_failure_carries_nothing_of_what_the_plugin_raised(signin_world):
+    """What the identity call raised can have the access token just made
+    below it (a client library's error that quotes the request), and a
+    rendered traceback prints a cause and its causes."""
+    world = signin_world
+    world.google.issue("rt-1", OP, client=CLIENT, scopes=SCOPES)
+    made = []
+
+    def identity(credentials):
+        made.append(credentials.token)
+        try:
+            raise ConnectionError(f"GET /profile with Bearer {credentials.token} failed")
+        except ConnectionError as below:
+            raise ValueError("profile answered 403") from below
+    auth = _with_identity(world, identity)
+    with pytest.raises(RefreshRetryable) as caught:
+        auth.refresh_and_verify("rt-1")
+    assert str(caught.value) == "the identity check failed (ValueError)"
+    assert made and made[0]
+    world.leak_guard.check(caught.value)                 # it knows the token just made
+    with pytest.raises(AssertionError):
+        world.leak_guard.check(made[0])
+    _travels_alone(caught.value, made[0], "rt-1", world.SECRET)
+
+
+def test_an_identity_failure_is_named_by_its_type_whatever_it_says(signin_world):
+    """The text of what the identity call raised is the plugin's, or a
+    client library's: it is never quoted."""
+    world = signin_world
+    world.google.issue("rt-1", OP, client=CLIENT, scopes=SCOPES)
+
+    for raised in (TimeoutError(), TimeoutError("GET /profile timed out")):
+        def identity(credentials):
+            raise raised
+        with pytest.raises(RefreshRetryable) as caught:
+            _with_identity(world, identity).refresh_and_verify("rt-1")
+        assert str(caught.value) == "the identity check failed (TimeoutError)"
+        assert caught.value.args == ("the identity check failed (TimeoutError)",)
+
+
+_ROTATED = _body(access_token="at-second", refresh_token="rt-rotated", expires_in=3600,
+                token_type="Bearer")
+
+
+def _asking_through_google_auth(world, token_endpoint, serve):
+    """A session whose identity call goes through google-auth's own session,
+    against two servers on this machine: the product answers 401, so
+    google-auth refreshes by itself, and the token endpoint answers that
+    second refresh with tokens under a status google-auth refuses. Returns
+    the session, what the token endpoint was asked and what the product was
+    asked."""
+    refreshes = token_endpoint((200, _TOKENS), (201, _ROTATED))
+    profile, asked = serve((401, b"{}"))
+    for issued in ("at-1", "rt-new", "at-second", "rt-rotated"):
+        world.leak_guard.remember(issued)
+
+    def identity(credentials):
+        response = AuthorizedSession(credentials).get(profile, timeout=5)
+        response.raise_for_status()
+        return response.json()["emailAddress"]
+    return _with_identity(world, identity), refreshes, asked
+
+
+def test_an_identity_call_google_auth_refreshed_for_leaves_no_token_in_the_error(
+        signin_world, token_endpoint, serve):
+    """google-auth's error for a token answer it refuses holds that answer,
+    tokens included, in its text and in its arguments. The identity call
+    raises it; what is raised here says the type and nothing else."""
+    world = signin_world
+    auth, refreshes, asked = _asking_through_google_auth(world, token_endpoint, serve)
+    with pytest.raises(RefreshRetryable) as caught:
+        auth.refresh_and_verify("rt-1")
+    assert len(refreshes) == 2 and len(asked) == 1          # google-auth refreshed by itself
+    error = caught.value
+    assert str(error) == "the identity check failed (RefreshError)"
+    assert error.args == ("the identity check failed (RefreshError)",)
+    rendered = "".join(traceback.format_exception(error))
+    for token in ("at-second", "rt-rotated"):
+        assert token not in str(error) and token not in repr(error.args)
+        assert token not in rendered
+    world.leak_guard.check(error)
+    _travels_alone(error, "at-second", "rt-rotated", "at-1", "rt-1", world.SECRET)
+
+
+def test_a_sign_in_whose_identity_call_failed_that_way_is_kept_for_later(
+        signin_world, token_endpoint, serve):
+    """What the sign-in flow reports does not quote the failure: the stage
+    is kept and the sentence says to try later."""
+    world = signin_world
+    world.stage("rt-1")
+    _asking_through_google_auth(world, token_endpoint, serve)
+    before = world.files()
+    out = world.collect()
+    assert out == {"status": "retry_later", "messages": [EXAMPLE_CONFIG.texts.stage_retry],
+                   "promoted": False}
+    assert world.files() == before and world.casa.acked == []
+    world.leak_guard.check(out)
 
 
 @pytest.mark.parametrize("kind", [RefreshTerminal, RefreshRetryable, RefreshConfigError, RefreshScopeError])
@@ -1029,6 +1198,21 @@ def test_no_answer_from_userinfo_is_retryable(endpoint, exc):
     endpoint.respond(exc=exc)
     with pytest.raises(RefreshRetryable):
         userinfo.account_email(_granted())
+
+
+@pytest.mark.parametrize("exc, text", [
+    (TimeoutError(), "TimeoutError"),
+    (urllib.error.URLError("no route"), "<urlopen error no route>"),
+    (ValueError("not JSON"), "not JSON"),
+], ids=["says-nothing", "url-error", "not-json"])
+def test_a_userinfo_failure_keeps_its_text_and_not_the_error(endpoint, exc, text):
+    """The error is not chained: a traceback would print it and whatever is
+    below it. One that says nothing is named by its type."""
+    endpoint.respond(exc=exc)
+    with pytest.raises(RefreshRetryable) as caught:
+        userinfo.account_email(_granted("at-1"))
+    assert str(caught.value) == text
+    _travels_alone(caught.value, "at-1")
 
 
 def test_a_userinfo_body_that_is_not_an_object_is_retryable(endpoint):
@@ -1174,6 +1358,25 @@ def test_no_connection_to_the_token_endpoint_is_retryable(auth, monkeypatch):
     with pytest.raises(ExchangeRetryable) as caught:
         auth.exchange_code("code-1", REDIRECT)
     assert str(caught.value).startswith("Token exchange transport failure: ")
+    _travels_alone(caught.value, "code-1", "client-secret")
+
+
+@pytest.mark.parametrize("kind, judged", [(ExchangeTerminal, "terminal"),
+                                          (ExchangeRetryable, "retryable"),
+                                          (ExchangeConfigError, "configuration")])
+def test_an_exchange_failure_carries_nothing_of_the_transports_error(auth, monkeypatch, kind,
+                                                                    judged):
+    """Whichever of its three errors an exchange raises: the failure of the
+    transport is in its text and does not travel with it."""
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        port = taken.getsockname()[1]
+    monkeypatch.setattr(auth_module, "TOKEN_URI", f"http://127.0.0.1:{port}/token")
+    monkeypatch.setattr(auth_module, "classify_token_answer", lambda asked, answer: judged)
+    with pytest.raises(kind) as caught:
+        auth.exchange_code("code-1", REDIRECT)
+    assert str(caught.value).startswith("Token exchange transport failure: ")
+    _travels_alone(caught.value, "code-1", "client-secret")
 
 
 def test_no_answer_to_an_exchange_is_judged_by_the_one_rule_too(auth, monkeypatch):

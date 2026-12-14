@@ -1,7 +1,10 @@
 """Pytest fixtures for the library's tests and every plugin's tests.
 
 A plugin's root conftest takes them all with
-`from casa_google_signin.testing.fixtures import *`.
+`from casa_google_signin.testing.fixtures import *`. That also takes the
+one pytest hook defined here, which reads the output pytest captured for a
+test that uses the `leak_guard` fixture; for every other test it does
+nothing.
 """
 from __future__ import annotations
 
@@ -23,8 +26,80 @@ from .example import EXAMPLE_CONFIG
 from .fake_casa import FakeCasa, state_hash
 from .fake_google_accounts import FakeGoogleAccounts
 from .interleave import Hooks, Interleave, Suspended
+from .leak_guard import _FOUND, LeakGuard
 
-__all__ = ["no_network", "signin_world", "make_signin_world"]
+__all__ = ["no_network", "signin_world", "make_signin_world", "leak_guard",
+           "pytest_runtest_makereport"]
+
+# The guard of a test, and whether the test runs under it (the `leak_guard`
+# fixture is in use), kept on the test item.
+_GUARD = pytest.StashKey[LeakGuard]()
+_WATCHED = pytest.StashKey[bool]()
+
+
+def _guard_of(item) -> LeakGuard:
+    """The one guard of a test: the world's and the fixture's are the same."""
+    if _GUARD not in item.stash:
+        item.stash[_GUARD] = LeakGuard()
+    return item.stash[_GUARD]
+
+
+@pytest.fixture
+def leak_guard(request) -> LeakGuard:
+    """The test's leak guard, watching: from here to the end of the test a
+    log record that reaches the root logger with a remembered value in it
+    fails the test at teardown, and so does such a value in the output
+    pytest captured (a failure of the phase that printed it). A sign-in
+    world of the same test registers its Google's tokens with this guard;
+    `remember` adds the test's own, `check` looks into what the test hands
+    it.
+
+    A suite runs every test under it with one autouse fixture that asks
+    for this one."""
+    guard = _guard_of(request.node)
+    request.node.stash[_WATCHED] = True
+    with guard._watching():
+        yield guard
+    if guard.leaks:
+        raise AssertionError(_FOUND + "; ".join(guard.leaks))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Reads the stdout and stderr pytest captured in this phase of a test
+    that runs under the leak guard, and fails the phase on a remembered
+    value. (Output a test read itself with `capsys` is not in the report.)
+
+    A leak fails a test marked xfail too. pytest counts no failure for a
+    report that says the failure was expected (`wasxfail`), and it takes
+    an error at the teardown of such a test, the `leak_guard` fixture's
+    for a log record included, for the expected failure. So a report with
+    a leak is made a plain failure: the run ends with a status that is not
+    0. Without a leak a report is left as pytest made it."""
+    outcome = yield
+    report = outcome.get_result()
+    if not item.stash.get(_WATCHED, False) or getattr(report, "_leak_guard_read", False):
+        return
+    report._leak_guard_read = True      # two conftests may both have taken this hook
+    guard = _guard_of(item)
+    found = [said for name, text in list(report.sections)
+             for stream in ("stdout", "stderr") if name == f"Captured {stream} {report.when}"
+             for said in [guard._output(f"the captured {stream} of the {report.when}", text)]
+             if said]
+    # What the fixture raised on at its teardown: the report of that phase
+    # already says it, unless pytest took the error for an expected failure.
+    logged = report.when == "teardown" and bool(guard.leaks)
+    if not found and not logged:
+        return
+    if hasattr(report, "wasxfail"):
+        del report.wasxfail             # an expected failure does not excuse a leak
+    if report.outcome == "failed":
+        if found:
+            report.sections.append(("leak guard", "\n".join(found)))
+    else:
+        report.outcome = "failed"
+        if found or not report.longrepr:
+            report.longrepr = "\n".join(found or [_FOUND + "; ".join(guard.leaks)])
 
 _SLOT_FILES = {
     "active": token_store.ACTIVE_NAME,
@@ -87,13 +162,16 @@ class SignInWorld:
 
     SECRET = "client-secret"
 
-    def __init__(self, config, root: Path, monkeypatch, *, on_activate=None, on_leave=None):
+    def __init__(self, config, root: Path, monkeypatch, *, on_activate=None, on_leave=None,
+                 leak_guard: LeakGuard | None = None):
         self.config = config
+        # Knows every token `google` issues; `check` looks for them.
+        self.leak_guard = LeakGuard() if leak_guard is None else leak_guard
         self.dir = Path(root) / "data"
         self.operator = "operator@example.com"
         self.client = "client-example"
         self._monkeypatch = monkeypatch
-        self.google = FakeGoogleAccounts().install(monkeypatch)
+        self.google = FakeGoogleAccounts(leak_guard=self.leak_guard).install(monkeypatch)
         self.casa = FakeCasa(Path(root), monkeypatch, product=config.product, plugin=config.slug)
         self.cb = self.casa.cb
         # Every link handed to Casa goes to the stand-in broker, which
@@ -399,7 +477,7 @@ class SignInWorld:
 
 
 @pytest.fixture
-def make_signin_world(tmp_path, monkeypatch):
+def make_signin_world(tmp_path, monkeypatch, request):
     """Builds the sign-in world for a plugin's own configuration:
     `make_signin_world(config)`, with the plugin's `on_activate` and
     `on_leave` hooks when it has them. `world.signin()` is then the object
@@ -409,7 +487,8 @@ def make_signin_world(tmp_path, monkeypatch):
 
     def make(config, *, on_activate=None, on_leave=None) -> SignInWorld:
         made.append(SignInWorld(config, tmp_path, monkeypatch,
-                                on_activate=on_activate, on_leave=on_leave))
+                                on_activate=on_activate, on_leave=on_leave,
+                                leak_guard=_guard_of(request.node)))
         return made[-1]
     yield make
     for world in made:

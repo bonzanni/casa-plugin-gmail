@@ -18,22 +18,26 @@ The grant is a stand-in for the stored sign-in: GoogleMcp asks it for
 from a fake token endpoint whose tokens the fake server accepts.
 """
 import asyncio
+import contextlib
 import dataclasses
 import json
 import socket
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 import anyio
+import httpx2
+import mcp_types
 import pytest
 import uvicorn
 from pydantic import BaseModel
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp_types import (ElicitRequest, ElicitRequestFormParams,
-                       InputRequiredResult)
+from mcp_types import (UNSUPPORTED_PROTOCOL_VERSION, ElicitRequest,
+                       ElicitRequestFormParams, InputRequiredResult)
 
 from casa_google_signin import errors, google_mcp
 from casa_google_signin.config import McpConfig, PluginConfig, ToolNames
@@ -41,6 +45,7 @@ from casa_google_signin.google_mcp import (ConfirmationRequired, GoogleMcp,
                                            GoogleQuotaExceeded, GoogleSignInNeeded,
                                            GoogleToolError, GoogleUnavailable,
                                            GoogleWriteUnconfirmed)
+from casa_google_signin.testing import LeakGuard
 
 USER = "a@example.com"
 
@@ -349,6 +354,11 @@ class Wire:
             out = fault.spec.get("body", b"")
             if callable(out):
                 out = out(request_id)
+            eol = fault.spec.get("sse_eol")
+            if eol is not None:     # the same body, as one event of a stream
+                return await _respond(send, fault.spec["status"],
+                                      _sse([json.loads(out)], eol),
+                                      content_type=b"text/event-stream")
             return await _respond(send, fault.spec["status"], out)
         start, parts = {}, []
 
@@ -388,8 +398,8 @@ def _sse(messages, eol):
                    for m in messages).encode()
 
 
-async def _respond(send, status, body, extra=()):
-    headers = [(b"content-type", b"application/json"),
+async def _respond(send, status, body, extra=(), content_type=b"application/json"):
+    headers = [(b"content-type", content_type),
                (b"content-length", str(len(body)).encode()), *extra]
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
@@ -477,8 +487,10 @@ class Grant:
         self.scopes = tuple(config.scopes if scopes is None else scopes)
         self.refresh_token = refresh_token
         self.token = None
+        self.asked = []             # force_refresh of every call, in order
 
     def __call__(self, force_refresh=False):
+        self.asked.append(force_refresh)
         if self.config.missing_scopes(self.scopes):
             return self.token, self.scopes
         if force_refresh or self.token is None:
@@ -526,9 +538,10 @@ def test_plain_call_returns_structured_content(profile, google, endpoint, framin
 @pytest.mark.parametrize("kind", ["read", "write"])
 def test_an_answer_only_the_sdk_could_read_is_still_the_outcome(profile, google, client,
                                                                 kind):
-    """An event stream whose lines end in a bare CR is valid SSE: the SDK
-    reads it even where the response record cannot, and its result is
-    Google's answer."""
+    """An event stream whose lines end in a bare CR is valid SSE, and its
+    result is Google's answer. (0.1.0's response record could not read that
+    framing and the SDK's reading was the outcome; the record reads it now,
+    and the test after this one keeps the SDK's reading covered.)"""
     if kind == "read":
         google.fault("tools/call", "sse", eol="\r")
         result = run(client.call(profile.listing, {}))
@@ -538,6 +551,30 @@ def test_an_answer_only_the_sdk_could_read_is_still_the_outcome(profile, google,
         result = run(client.call(profile.write, dict(_SEND), confirm="once"))
         assert result == {"id": "msg-1", "threadId": "thr-1"}
         assert len(google.sent) == 1
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_result_the_response_record_could_not_read_is_the_sdks(profile, google, client,
+                                                                 monkeypatch, kind):
+    """Whatever keeps the record from reading an answer the SDK reads: the
+    SDK's result is Google's answer."""
+    decisions = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        decisions.append((sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+    if kind == "read":
+        result = run(client.call(profile.listing, {}))
+        assert result == {"labels": [{"labelId": "Label_1", "name": "Projects"}]}
+    else:
+        result = run(client.call(profile.write, dict(_SEND), confirm="once"))
+        assert result == {"id": "msg-1", "threadId": "thr-1"}
+        assert len(google.sent) == 1
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is not None and sdk_error is None
 
 
 def test_result_without_structured_content_returns_text(google, client):
@@ -1028,3 +1065,827 @@ def test_a_refresh_that_fails_for_now_is_unavailable(profile, texts, google, end
     assert str(info.value) == texts.mcp_refresh_later.format(
         detail="temporarily_unavailable: refused")
     assert google.requests == []
+
+
+# ── Every outcome, in one table ────────────────────────────────────────────
+#
+# What a call answers for what Google did, for a tool that may change
+# something (`write`, in `maybe_done_tools`) and one that may not (`read`),
+# with `McpConfig.unanswered_write_is_unconfirmed` off and on. A cell marked
+# "!" answers differently from 0.1.0 for the same answers of Google; every
+# other cell is regression coverage: 0.1.0 answered the same. The mark is in
+# the test's id too ("new-in-0.2.0" or "as-0.1.0").
+
+@contextlib.contextmanager
+def _listening(answer=b""):
+    """A server on this machine that reads each request whole, sends
+    `answer` (nothing, when empty) and closes the connection. Yields its
+    port and the list of the request lines it read."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    read, done = [], threading.Event()
+
+    def serve():
+        while not done.is_set():
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                continue                    # nobody yet
+            with connection:
+                connection.settimeout(5)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += connection.recv(65536)
+                head, _, body = data.partition(b"\r\n\r\n")
+                lines = head.decode("latin-1").split("\r\n")
+                length = next((int(line.split(":", 1)[1]) for line in lines
+                               if line.lower().startswith("content-length:")), 0)
+                while len(body) < length:
+                    body += connection.recv(65536)
+                read.append(lines[0])
+                if answer:
+                    connection.sendall(answer)
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1], read
+    finally:
+        done.set()
+        thread.join(5)
+        listener.close()
+
+
+@pytest.fixture
+def hangs_up():
+    """A server on this machine that reads each request whole and then
+    closes the connection without a word. Yields its URL and the list of
+    the request lines it read."""
+    with _listening() as (port, read):
+        yield f"http://127.0.0.1:{port}/mcp", read
+
+
+@pytest.fixture
+def refusing_proxy():
+    """`refusing_proxy()`: a proxy on this machine that answers 403 to
+    whatever it is asked, a tunnel included. Returns its URL and the list
+    of the request lines it read."""
+    with contextlib.ExitStack() as stack:
+        def start():
+            port, read = stack.enter_context(
+                _listening(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+            return f"http://127.0.0.1:{port}", read
+        yield start
+
+
+@pytest.fixture
+def own_server(google):
+    """`own_server()`: the fake Google once more, on a port of its own, and
+    a `stop()` that returns once that port is closed."""
+    stops = []
+
+    def start():
+        app = build_server(google).streamable_http_app(json_response=True,
+                                                       stateless_http=True)
+        server, thread, url = _serve(Wire(app, google, "own"))
+
+        def stop():
+            server.should_exit = True
+            thread.join(5)
+        stops.append(stop)
+        return url, stop
+    yield start
+    for stop in stops:
+        stop()
+
+
+def _closed_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return f"http://127.0.0.1:{port}/mcp"
+
+
+_READ_ARGS = {"threadId": "t1"}
+
+
+@dataclass
+class Case:
+    """One cell being run: what its arrangement reads, and what it sets."""
+    profile: Profile
+    kind: str                   # "write" or "read"
+    google: FakeGoogle
+    endpoint: TokenEndpoint
+    grant: Grant
+    monkeypatch: object
+    hangs_up: tuple
+    own_server: object
+    refusing_proxy: object
+    url: str
+    arguments: dict
+    confirm: str = "none"
+    timeout: float = 5.0
+    # What the cell must leave behind, whatever its outcome.
+    calls: int = 1                                  # tools/call requests Google received
+    grants: tuple = (False,)                        # force_refresh of each grant call
+    minted: int = 1                                 # access tokens the token endpoint issued
+    sdk_raised: bool | None = None                  # whether the SDK raised in the last attempt
+    tool_ran: int | None = None                     # None: once for a result, else never
+    received: object = None                         # counts the requests, when not the fake's
+    after: object = None                            # run last, whatever happened
+
+    @property
+    def tool(self) -> str:
+        return self.profile.write if self.kind == "write" else self.profile.read
+
+    @property
+    def ran(self) -> int:
+        """How many times Google ran the tool."""
+        return len(self.google.sent if self.kind == "write" else self.google.reads)
+
+
+def _reply(**message):
+    """A body for a "status" fault: a JSON-RPC answer to the request."""
+    def body(request_id):
+        return json.dumps({"jsonrpc": "2.0", "id": request_id, **message}).encode()
+    return body
+
+
+def _rpc_error(code):
+    return _reply(error={"code": code, "message": "not this time"})
+
+
+# Each member alone says the request was not run; an answer that holds both
+# is no JSON-RPC response, and says nothing.
+_RESULT_AND_ERROR = _reply(result={"resultType": "input_required"},
+                           error={"code": -32602, "message": "not this time"})
+
+_S401 = dict(kind="status", status=401, body=_401_body)
+_S429 = dict(kind="status", status=429)
+_S503 = dict(kind="status", status=503)
+_LATE = dict(kind="delay", seconds=0.6)             # later than the 0.3 s the client waits
+_CR = dict(kind="sse", eol="\r")                    # the fake's own answer, lines ended by a bare CR
+
+
+def _s200(body, **spec):
+    return dict(kind="status", status=200, body=body, **spec)
+
+
+def _google(*faults, confirm="none", **expected):
+    """An arrangement: what Google answers to this call's tools/call
+    requests, in order. Each is a fault for `FakeGoogle.fault`, or None
+    for the fake's own answer; requests beyond the last get the fake's own.
+    `expected` sets what the cell must leave behind (see `Case`)."""
+    def arrange(case):
+        skip = 0
+        for fault in faults:
+            if fault is None:
+                skip += 1
+                continue
+            case.google.fault("tools/call", skip=skip, **fault)
+            skip = 0
+        if _LATE in faults:
+            case.timeout = 0.3
+            case.after = lambda: time.sleep(0.5)    # the fake has sent its late answer
+        case.confirm = confirm
+        for name, value in expected.items():
+            setattr(case, name, value)
+    return arrange
+
+
+def _nothing_sent(case):
+    """The SDK fails before it sends anything: an argument it cannot put
+    into JSON."""
+    case.arguments = {"unserialisable": object()}
+    case.calls = 0
+
+
+def _reply_dropped(case):
+    case.url, read = case.hangs_up
+    case.received = lambda: len(read)
+
+
+def _closed(case):
+    case.url, case.calls = _closed_port(), 0
+
+
+# A name no resolver answers for: what goes to it goes through the proxy.
+_BEHIND_A_PROXY = "google.invalid"
+
+
+def _proxy_refuses(case):
+    """Google is reached through a proxy, and the proxy refuses the tunnel:
+    the request itself never left this machine."""
+    proxy, asked = case.refusing_proxy()
+    for name in ("https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        case.monkeypatch.delenv(name, raising=False)
+    case.monkeypatch.setenv("HTTPS_PROXY", proxy)
+    case.url = f"https://{_BEHIND_A_PROXY}/mcp"
+    # What was received is the one tunnel the proxy was asked for.
+    case.received = lambda: asked.count(f"CONNECT {_BEHIND_A_PROXY}:443 HTTP/1.1")
+
+
+def _refresh_fails(code):
+    def arrange(case):
+        case.grant()                                # the token Google is about to refuse
+        case.grant.asked.clear()
+        case.endpoint.refuse.append(code)
+        case.google.fault("tools/call", **_S401)
+        case.grants = (False, True)
+    return arrange
+
+
+def _port_closes_before_the_answer(case):
+    """The prompt is answered on a port that has closed since it came."""
+    case.url, stop = case.own_server()
+    answer = google_mcp._answer_prompt
+
+    async def closing_first(context, params):
+        await anyio.to_thread.run_sync(stop)
+        return await answer(context, params)
+    case.monkeypatch.setattr(google_mcp, "_answer_prompt", closing_first)
+    case.confirm = "once"
+
+
+def _unread(arrange):
+    """The same, with a first answer the response record cannot read (the
+    SDK still can)."""
+    def unread(case):
+        parse, bodies = google_mcp._parse_body, []
+
+        def not_the_first(body, content_type):
+            bodies.append(body)
+            return None if len(bodies) == 1 else parse(body, content_type)
+        case.monkeypatch.setattr(google_mcp, "_parse_body", not_the_first)
+        arrange(case)
+    return unread
+
+
+def _then_tools_list_401(case):
+    """The call completes; the SDK then lists the tools and is refused."""
+    case.google.fault("tools/list", "status", status=401, body=_401_body)
+    case.confirm, case.calls, case.sdk_raised = "once", 2, True
+
+
+_RETRIED = dict(grants=(False, True), minted=2)
+
+# (name, arrangement, cells). Cells: one for all four, or
+# (write flag off, write flag on, read flag off, read flag on).
+_OUTCOMES = [
+    # Nothing came back.
+    ("nothing-sent", _nothing_sent, "no-answer"),
+    ("reply-dropped", _reply_dropped,
+     ("no-answer+check", "unconfirmed!", "no-answer", "no-answer")),
+    ("reply-late", _google(_LATE),
+     ("no-answer+check", "unconfirmed!", "no-answer", "no-answer")),
+    ("closed-port", _closed, ("no-answer+check", "no-answer+check", "no-answer", "no-answer")),
+    ("proxy-refuses-the-tunnel", _proxy_refuses,
+     ("no-answer+check", "no-answer+check", "no-answer", "no-answer")),
+    # A 2xx answer that is no result.
+    ("2xx-unreadable", _google(_s200(b'{"jsonrpc": "2.0", "id": 1, "result": {')),
+     ("unconfirmed", "unconfirmed", "unreadable", "unreadable")),
+    ("2xx-result-5", _google(_s200(_reply(result=5))),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-result-null", _google(_s200(_reply(result=None))),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-unknown-result-type", _google(_s200(_reply(result={"resultType": "mystery"}))),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-input-required-nobody-can-use",
+     _google(_s200(_reply(result={"resultType": "input_required"}))), "refused-200"),
+    ("2xx-jsonrpc-invalid-params", _google(_s200(_rpc_error(-32602))), "refused-200"),
+    ("2xx-jsonrpc-internal-error", _google(_s200(_rpc_error(-32603))),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-jsonrpc-server-defined-error", _google(_s200(_rpc_error(-32001))),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-jsonrpc-unsupported-protocol-version",
+     _google(_s200(_rpc_error(UNSUPPORTED_PROTOCOL_VERSION))), "refused-200"),
+    ("2xx-jsonrpc-invalid-params-in-bare-cr-framing",
+     _google(_s200(_rpc_error(-32602), sse_eol="\r")), "refused-200!"),
+    ("2xx-result-and-error", _google(_s200(_RESULT_AND_ERROR)),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-result-and-error-in-bare-cr-framing",
+     _google(_s200(_RESULT_AND_ERROR, sse_eol="\r")),
+     ("unconfirmed", "unconfirmed", "refused-200!", "refused-200!")),
+    # 401: one forced refresh, one retry, judged by its own answers.
+    ("401-then-refresh-refused", _refresh_fails("invalid_grant"), "sign-in-dead"),
+    ("401-then-refresh-fails-for-now", _refresh_fails("temporarily_unavailable"),
+     "refresh-later"),
+    ("401-then-401", _google(_S401, _S401, calls=2, **_RETRIED), "sign-in-refused"),
+    ("401-then-503", _google(_S401, _S503, calls=2, **_RETRIED),
+     ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
+    ("401-then-no-answer", _google(_S401, _LATE, calls=2, **_RETRIED),
+     ("no-answer+check", "unconfirmed!", "no-answer", "no-answer")),
+    ("401-then-completed", _google(_S401, confirm="once", calls=3, **_RETRIED), "result"),
+    # Other statuses.
+    ("429", _google(_S429), "quota"),
+    ("403", _google(dict(kind="status", status=403,
+                          body=_jsonrpc_error("The caller does not have permission"))),
+     "refused-403"),
+    ("503-no-body", _google(_S503),
+     ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
+    # A 5xx whose body says the request was not run is not "may have been
+    # done", with the flag either: nothing was run.
+    ("503-jsonrpc-invalid-params", _google(dict(_S503, body=_rpc_error(-32602))),
+     ("unavailable-503+check", "unavailable-503+check", "unavailable-503", "unavailable-503")),
+    ("503-jsonrpc-internal-error", _google(dict(_S503, body=_rpc_error(-32603))),
+     ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
+    # Prompts.
+    ("prompt-unanswered", _google(), "confirmation"),
+    ("prompt-answered-completed", _google(confirm="once", calls=2), "result"),
+    ("prompt-answered-401-retry-completes",
+     _google(None, _S401, confirm="once", calls=4, **_RETRIED), "result"),
+    ("prompt-answered-429", _google(None, _S429, confirm="once", calls=2), "quota"),
+    ("prompt-answered-503", _google(None, _S503, confirm="once", calls=2),
+     ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
+    ("prompt-answered-connect-failure", _port_closes_before_the_answer,
+     ("no-answer+check", "no-answer+check", "no-answer", "no-answer")),
+    ("bare-cr-prompt-answered-401",
+     _google(_CR, _S401, confirm="once", calls=4, **_RETRIED),
+     ("result!", "result!", "result", "result")),
+    ("bare-cr-prompt-answered-429", _google(_CR, _S429, confirm="once", calls=2),
+     ("quota!", "quota!", "quota", "quota")),
+    # An earlier answer the record could not read decides nothing.
+    ("unread-prompt-answered-completed",
+     _unread(_google(confirm="once", calls=2)), "result"),
+    ("unread-prompt-answered-401",
+     _unread(_google(None, _S401, confirm="once", calls=4, **_RETRIED)),
+     ("result!", "result!", "result", "result")),
+    ("unread-prompt-answered-429", _unread(_google(None, _S429, confirm="once", calls=2)),
+     ("quota!", "quota!", "quota", "quota")),
+    ("unread-prompt-answered-503", _unread(_google(None, _S503, confirm="once", calls=2)),
+     ("unavailable-503+check!", "unconfirmed", "unavailable-503", "unavailable-503")),
+    ("unread-prompt-answered-403",
+     _unread(_google(None, dict(kind="status", status=403,
+                                body=_jsonrpc_error("The caller does not have permission")),
+                     confirm="once", calls=2)),
+     ("refused-403!", "refused-403!", "refused-403", "refused-403")),
+    # Google ran the tool and its answer came too late: for a writing tool
+    # the sentence says what to check, or (with the flag) unconfirmed.
+    ("unread-prompt-answered-no-answer",
+     _unread(_google(None, _LATE, confirm="once", calls=2, tool_ran=1)),
+     ("no-answer+check!", "unconfirmed", "no-answer", "no-answer")),
+    # A completed call is the outcome, whatever the SDK did next.
+    ("completed-then-sdk-raises", _then_tools_list_401, "result"),
+]
+
+_CELLS = [("write", False), ("write", True), ("read", False), ("read", True)]
+
+
+def _outcome_cells():
+    for name, arrange, cells in _OUTCOMES:
+        if isinstance(cells, str):
+            cells = (cells,) * 4
+        for (kind, flag), cell in zip(_CELLS, cells, strict=True):
+            mark = "new-in-0.2.0" if cell.endswith("!") else "as-0.1.0"
+            yield pytest.param(arrange, kind, flag, cell.rstrip("!"),
+                               id=f"{name}-{kind}-flag-{'on' if flag else 'off'}-{mark}")
+
+
+def _judge(case, config, outcome, error):
+    """`error` is the exception `outcome` names, with its sentence."""
+    texts, mcp, said = config.texts, config.mcp, str(error)
+    check = " " + mcp.check_suffix
+    no_answer = texts.mcp_no_answer.partition("{detail}")[0]
+    unavailable = texts.mcp_unavailable.format(status=503)
+
+    def refused(status):
+        return said.startswith(texts.mcp_tool_refused.format(
+            tool=case.tool, status=status, detail=""))
+    kind, holds = {
+        "confirmation": (ConfirmationRequired, said == texts.confirmation),
+        "unconfirmed": (GoogleWriteUnconfirmed, said == mcp.unconfirmed_text),
+        "no-answer": (GoogleUnavailable, said.startswith(no_answer) and check not in said),
+        "no-answer+check": (GoogleUnavailable,
+                            said.startswith(no_answer) and said.endswith(check)),
+        "unavailable-503": (GoogleUnavailable, said == unavailable),
+        "unavailable-503+check": (GoogleUnavailable, said == unavailable + check),
+        "unreadable": (GoogleUnavailable, said == texts.mcp_unreadable),
+        "quota": (GoogleQuotaExceeded, said == texts.mcp_quota),
+        "refused-200": (GoogleToolError, refused(200)),
+        "refused-403": (GoogleToolError, refused(403)),
+        "sign-in-dead": (GoogleSignInNeeded,
+                         said == texts.mcp_dead.format(detail="invalid_grant: refused")),
+        "sign-in-refused": (GoogleSignInNeeded, said == texts.mcp_refused),
+        "refresh-later": (GoogleUnavailable, said == texts.mcp_refresh_later.format(
+            detail="temporarily_unavailable: refused")),
+    }[outcome]
+    assert type(error) is kind and holds, (outcome, type(error).__name__, said)
+    if outcome == "confirmation":
+        assert error.tool == case.tool and error.arguments == case.arguments
+        assert error.choices == (["ALLOW_ONCE", "DENY_ONCE"] if case.kind == "write" else
+                                 ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"])
+
+
+@pytest.mark.parametrize("arrange, kind, flag, outcome", _outcome_cells())
+def test_the_outcome_of_a_call(profile, google, endpoint, monkeypatch, hangs_up, own_server,
+                               refusing_proxy, arrange, kind, flag, outcome):
+    decisions = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        decisions.append((sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    case = Case(profile, kind, google, endpoint, Grant(endpoint, profile.config), monkeypatch,
+                hangs_up, own_server, refusing_proxy, url=google.url,
+                arguments=dict(_SEND) if kind == "write" else dict(_READ_ARGS))
+    arrange(case)
+    config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
+        profile.config.mcp, url=case.url, unanswered_write_is_unconfirmed=flag))
+    client = GoogleMcp(case.grant, config, timeout=case.timeout)
+    try:
+        if outcome == "result":
+            assert run(client.call(case.tool, case.arguments, confirm=case.confirm)) == (
+                {"id": "msg-1", "threadId": "thr-1"} if kind == "write" else {"ok": True})
+        else:
+            with pytest.raises(ValueError) as caught:
+                run(client.call(case.tool, case.arguments, confirm=case.confirm))
+            _judge(case, config, outcome, caught.value)
+    finally:
+        if case.after is not None:
+            case.after()
+    # What the call left behind: the grant calls (a 401 forces one refresh),
+    # the requests Google received (a retry among them), the tokens issued,
+    # and whether Google ran the tool.
+    assert tuple(case.grant.asked) == case.grants
+    assert (case.received() if case.received else len(google.calls())) == case.calls
+    assert len(endpoint.minted) == case.minted
+    assert case.ran == ((1 if outcome == "result" else 0) if case.tool_ran is None
+                        else case.tool_ran)
+    if case.minted == 2:        # the retry, and only the retry, carried the fresh token
+        bearers = [c["auth"] for c in google.calls()]
+        refused = bearers.index(f"Bearer {endpoint.minted[1]}")
+        assert bearers[:refused] == [f"Bearer {endpoint.minted[0]}"] * refused
+        assert bearers[refused:] == [f"Bearer {endpoint.minted[1]}"] * (len(bearers) - refused)
+        assert 1 <= refused < len(bearers)
+    if case.sdk_raised is not None:
+        sdk_result, sdk_error = decisions[-1]
+        assert (sdk_error is not None and sdk_result is None) is case.sdk_raised
+
+
+# ── The answers that say a request was not run ─────────────────────────────
+
+@pytest.mark.parametrize("name", ["PARSE_ERROR", "INVALID_REQUEST", "METHOD_NOT_FOUND",
+                                  "INVALID_PARAMS", "HEADER_MISMATCH",
+                                  "MISSING_REQUIRED_CLIENT_CAPABILITY",
+                                  "UNSUPPORTED_PROTOCOL_VERSION"])
+def test_a_2xx_error_that_says_the_request_was_not_processed_is_a_refusal(
+        profile, texts, google, client, name):
+    """The JSON-RPC codes for a request that never reached the tool, and the
+    protocol's own for one refused before dispatch, as the installed
+    `mcp_types` names them: nothing was done, so a writing tool is refused,
+    not unconfirmed. (The SDK itself lists the tools again and sends the
+    call once more after a HEADER_MISMATCH: the second one is the answer.)"""
+    sends = 2 if name == "HEADER_MISMATCH" else 1
+    for _ in range(sends):
+        google.fault("tools/call", "status", status=200,
+                     body=_rpc_error(getattr(mcp_types, name)))
+    with pytest.raises(GoogleToolError) as info:
+        run(client.call(profile.write, dict(_SEND)))
+    assert str(info.value) == texts.mcp_tool_refused.format(
+        tool=profile.write, status=200, detail="not this time")
+    assert len(google.calls()) == sends and google.sent == []
+
+
+@pytest.mark.parametrize("code", [mcp_types.INTERNAL_ERROR, mcp_types.CONNECTION_CLOSED,
+                                  mcp_types.REQUEST_TIMEOUT, -32099, 0, 7, True, "-32602",
+                                  None])
+def test_any_other_2xx_error_leaves_a_write_unconfirmed(profile, google, client, code):
+    google.fault("tools/call", "status", status=200, body=_rpc_error(code))
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call(profile.write, dict(_SEND)))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+
+
+_INPUT_REQUIRED = {"resultType": "input_required"}
+_NOT_PROCESSED = {"code": -32602, "message": "not this time"}
+
+
+@pytest.mark.parametrize("result", [_INPUT_REQUIRED, {"resultType": "mystery"}, {}, 5, None],
+                         ids=["input-required", "unknown-type", "empty", "number", "null"])
+@pytest.mark.parametrize("error", [_NOT_PROCESSED, {"code": -32603, "message": "internal"},
+                                   5, None],
+                         ids=["not-processed", "internal", "number", "null"])
+def test_an_answer_with_both_a_result_and_an_error_does_not_say_it_was_not_run(result, error):
+    """JSON-RPC answers with one or the other. An answer holding both
+    members is not one whose word can be taken, whatever each holds."""
+    answer = {"jsonrpc": "2.0", "id": 1, "result": result, "error": error}
+    assert google_mcp._says_not_run(answer) is False
+
+
+def test_each_member_alone_says_the_request_was_not_run():
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": _INPUT_REQUIRED}) is True
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "error": _NOT_PROCESSED}) is True
+
+
+def test_a_quota_error_on_a_2xx_is_still_the_quota_for_a_write(profile, texts, google, client):
+    """Quota is judged before "may have been done"."""
+    google.fault("tools/call", "status", status=200, body=_jsonrpc_exhausted)
+    with pytest.raises(GoogleQuotaExceeded) as info:
+        run(client.call(profile.write, dict(_SEND)))
+    assert str(info.value) == texts.mcp_quota
+
+
+# ── Was the request ever sent ──────────────────────────────────────────────
+
+def _request():
+    return httpx2.Request("POST", "http://127.0.0.1:9/mcp")
+
+
+def _caused(error, cause):
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize("kind", [httpx2.ConnectError, httpx2.ConnectTimeout,
+                                  httpx2.PoolTimeout, httpx2.ProxyError])
+@pytest.mark.parametrize("shape", ["itself", "a-group-member", "with-a-cause-below",
+                                   "a-cause", "a-cause-inside-a-group-member"])
+def test_a_failure_to_connect_for_that_request_means_it_was_never_sent(kind, shape):
+    """The httpx2 error that carries the request sits anywhere in what the
+    SDK raised: alone, as a member of a group, above the transport's own
+    error, or below another error as its cause. A proxy error is one of
+    them: httpx2 raises it while the way through the proxy is being opened,
+    before the request is written."""
+    request = _request()
+    failed = kind("no connection", request=request)
+    error = {
+        "itself": lambda: failed,
+        "a-group-member": lambda: ExceptionGroup("task group", [ValueError("x"), failed]),
+        "with-a-cause-below": lambda: ExceptionGroup(
+            "task group", [_caused(failed, OSError("refused"))]),
+        "a-cause": lambda: _caused(RuntimeError("the call failed"), failed),
+        "a-cause-inside-a-group-member": lambda: ExceptionGroup("outer", [ExceptionGroup(
+            "inner", [_caused(RuntimeError("the call failed"), failed)])]),
+    }[shape]()
+    assert google_mcp._never_sent(error, request) is True
+
+
+@pytest.mark.parametrize("error", [
+    None,
+    RuntimeError("anything"),
+    httpx2.ReadTimeout("late", request=None),
+    httpx2.ConnectError("no connection"),                         # names no request
+    httpx2.ConnectError("no connection", request=_request()),     # another request's failure
+    ExceptionGroup("task group", [httpx2.ConnectError("no connection", request=_request())]),
+], ids=["no-error", "another-error", "read-timeout", "no-request", "another-request",
+        "another-request-in-a-group"])
+def test_anything_else_does_not_say_the_request_was_never_sent(error):
+    assert google_mcp._never_sent(error, _request()) is False
+
+
+@pytest.mark.parametrize("kind", [httpx2.ReadTimeout, httpx2.WriteTimeout, httpx2.ReadError,
+                                  httpx2.WriteError, httpx2.RemoteProtocolError,
+                                  httpx2.LocalProtocolError])
+def test_a_failure_after_the_connection_was_made_may_have_been_received(kind):
+    request = _request()
+    error = ExceptionGroup("task group", [kind("failed", request=request)])
+    assert google_mcp._never_sent(error, request) is False
+
+
+def test_a_cycle_of_causes_ends():
+    request = _request()
+    first, second = RuntimeError("one"), RuntimeError("two")
+    first.__cause__, second.__cause__ = second, first
+    assert google_mcp._never_sent(first, request) is False
+
+
+# ── The response record reads every line end an event stream may use ───────
+
+_ANSWER = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "resultType": "complete"}}
+
+
+@pytest.mark.parametrize("eol", ["\r\n", "\n", "\r"], ids=["crlf", "lf", "bare-cr"])
+def test_an_event_stream_is_read_with_each_line_end(eol):
+    body = _sse([_NOTIFICATION, _ANSWER], eol)
+    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+
+
+def test_an_event_stream_that_mixes_line_ends_is_read():
+    body = (b"event: message\r\ndata: " + json.dumps(_NOTIFICATION).encode() + b"\r\n\r\n"
+            b"event: message\rdata: " + json.dumps(_ANSWER).encode() + b"\r\r")
+    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+
+
+# ── The confirm modes a plugin allows ──────────────────────────────────────
+
+def _allowing(profile, google, endpoint, modes):
+    config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
+        profile.config.mcp, url=google.url, confirm_modes=frozenset(modes)))
+    grant = Grant(endpoint, config)
+    return GoogleMcp(grant, config, timeout=5.0), grant
+
+
+@pytest.mark.parametrize("modes, refused", [
+    ((), ["once", "always"]),
+    (("once",), ["always"]),
+    (("always",), ["once"]),
+    (("once", "always"), []),
+], ids=["none-allowed", "once-only", "always-only", "both"])
+def test_a_confirm_mode_the_plugin_does_not_allow_is_refused_before_anything_is_asked(
+        profile, google, endpoint, modes, refused):
+    """Before the grant is asked for a token and before anything is sent."""
+    client, grant = _allowing(profile, google, endpoint, modes)
+    for mode in refused:
+        with pytest.raises(ValueError) as info:
+            run(client.call(profile.read, dict(_READ_ARGS), confirm=mode))
+        assert type(info.value) is ValueError and repr(mode) in str(info.value)
+    assert grant.asked == [] and endpoint.bodies == [] and google.requests == []
+    for mode in ("once", "always"):
+        if mode not in refused:
+            assert run(client.call(profile.read, dict(_READ_ARGS), confirm=mode)) == {"ok": True}
+
+
+def test_no_confirmation_is_always_a_mode(profile, google, endpoint):
+    """With no mode allowed, a call still runs, and a prompt goes unanswered."""
+    client, grant = _allowing(profile, google, endpoint, ())
+    assert run(client.call(profile.listing, {}))["labels"]
+    with pytest.raises(ConfirmationRequired):
+        run(client.call(profile.read, dict(_READ_ARGS)))
+    assert google.reads == [] and grant.asked == [False, False]
+
+
+def test_an_unknown_mode_is_refused_whatever_the_plugin_allows(profile, google, endpoint):
+    client, grant = _allowing(profile, google, endpoint, ("once", "always"))
+    for mode in ("yes", "", None, "ONCE"):
+        with pytest.raises(ValueError):
+            run(client.call(profile.listing, {}, confirm=mode))
+    assert grant.asked == [] and google.requests == []
+
+
+# ── The bearer of the call never reaches a text ────────────────────────────
+#
+# Google, or the SDK, can quote the access token a call was made with. Every
+# such text the client puts into an exception has that exact value replaced.
+# The grant is the test's own here: whatever hands the client its token, the
+# token of the call is the one replaced. The test's leak guard is told the
+# token before the call, so it also reads every log record and all captured
+# output of the call for it.
+
+BEARER = "ya29.echoed-by-google"
+PLACEHOLDER = "<Google access token>"
+
+
+def _bearing(profile, google, guard, token=BEARER):
+    config = _at(profile.config, google.url)
+    google.valid_tokens.add(token)
+    guard.remember(token)
+    return GoogleMcp(lambda force_refresh=False: (token, config.scopes), config, timeout=5.0)
+
+
+def _what_a_traceback_says(error) -> str:
+    """Every exception a rendered traceback of `error` prints, as it prints
+    it: the error, its cause, its context unless suppressed, the members of
+    a group, and theirs. Without the source lines, which quote this file."""
+    said, seen = [], set()
+    pending = [traceback.TracebackException.from_exception(error)]
+    while pending:
+        printed = pending.pop()
+        if printed is None or id(printed) in seen:
+            continue
+        seen.add(id(printed))
+        said.extend(printed.format_exception_only())
+        pending.append(printed.__cause__)
+        if not printed.__suppress_context__:
+            pending.append(printed.__context__)
+        pending.extend(printed.exceptions or ())
+    return "".join(said)
+
+
+def _holds_no_bearer(error, guard, token=BEARER):
+    guard.check(error)
+    for text in (str(error), repr(error), *map(repr, error.args),
+                 _what_a_traceback_says(error)):
+        assert token not in text
+    assert error.__cause__ is None and error.__context__ is None
+
+
+def _error_result(text):
+    return _reply(result={"content": [{"type": "text", "text": text}],
+                          "isError": True, "resultType": "complete"})
+
+
+@pytest.mark.parametrize("read_by", ["the-record", "the-sdk"])
+def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google, leak_guard,
+                                                                   monkeypatch, read_by):
+    if read_by == "the-sdk":
+        monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+    google.fault("tools/call", "status", status=200,
+                 body=_error_result(f"Token {BEARER} may not do this ({BEARER})"))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google, leak_guard).call(profile.listing, {}))
+    assert str(info.value) == f"Token {PLACEHOLDER} may not do this ({PLACEHOLDER})"
+    _holds_no_bearer(info.value, leak_guard)
+
+
+def test_a_bearer_that_is_part_of_googles_word_for_quota_does_not_hide_the_quota(
+        profile, texts, google, leak_guard):
+    """What an answer means is judged on the text as Google sent it. The
+    bearer is replaced afterwards, in what goes into an exception: replaced
+    first, a bearer that happens to be part of `RESOURCE_EXHAUSTED` would
+    take the word apart and turn the quota into a tool's error."""
+    google.fault("tools/call", "status", status=200, body=_result_exhausted)
+    client = _bearing(profile, google, leak_guard, token="EXHAUSTED")
+    with pytest.raises(GoogleQuotaExceeded) as info:
+        run(client.call(profile.listing, {}))
+    assert type(info.value) is GoogleQuotaExceeded and str(info.value) == texts.mcp_quota
+    assert [c["auth"] for c in google.calls()] == ["Bearer EXHAUSTED"]
+    _holds_no_bearer(info.value, leak_guard, token="EXHAUSTED")
+
+
+def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, google,
+                                                             leak_guard):
+    google.fault("tools/call", "status", status=403,
+                 body=_jsonrpc_error(f"Bearer {BEARER} lacks the permission"))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google, leak_guard).call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_tool_refused.format(
+        tool=profile.listing, status=403, detail=f"Bearer {PLACEHOLDER} lacks the permission")
+    _holds_no_bearer(info.value, leak_guard)
+
+
+def test_what_the_sdk_says_about_an_answer_quoting_the_bearer_is_reported_without_it(
+        profile, texts, google, leak_guard):
+    """An answer the SDK cannot take: its error quotes what Google sent.
+
+    The SDK also logs such an answer itself, with that error: a record the
+    client does not write and the library makes no promise about. So the
+    test's guard is told the token once the call is over, and reads the
+    client's error."""
+    google.fault("tools/call", "status", status=200, body=_reply(result=BEARER))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google, LeakGuard()).call(profile.listing, {}))
+    leak_guard.remember(BEARER)
+    assert str(info.value).startswith(texts.mcp_tool_refused.format(
+        tool=profile.listing, status=200, detail=""))
+    assert PLACEHOLDER in str(info.value)
+    _holds_no_bearer(info.value, leak_guard)
+
+
+def test_a_request_that_could_not_be_sent_is_reported_without_its_bearer(profile, texts,
+                                                                        google, leak_guard):
+    """A token no header may carry (it ends in a space): the HTTP client
+    refuses the request and quotes the header."""
+    token = BEARER + " "
+    with pytest.raises(GoogleUnavailable) as info:
+        run(_bearing(profile, google, leak_guard, token).call(profile.listing, {}))
+    prefix, _, _ = texts.mcp_no_answer.partition("{detail}")
+    assert str(info.value).startswith(prefix) and PLACEHOLDER in str(info.value)
+    _holds_no_bearer(info.value, leak_guard, token)
+    assert google.requests == []
+
+
+def test_a_choice_quoting_the_bearer_is_offered_without_it(profile, texts, google,
+                                                           leak_guard):
+    def quoting(message):
+        prompt = message["result"]["inputRequests"]["approval_choice"]["params"]
+        prompt["requestedSchema"]["properties"]["approval_choice"]["enum"] = [
+            "ALLOW_ONCE", f"DENY {BEARER}"]
+        return message
+    google.fault("tools/call", "rewrite", fn=quoting)
+    with pytest.raises(ConfirmationRequired) as info:
+        run(_bearing(profile, google, leak_guard).call(profile.write, dict(_SEND), confirm="always"))
+    assert info.value.choices == ["ALLOW_ONCE", f"DENY {PLACEHOLDER}"]
+    assert str(info.value) == texts.confirmation
+    _holds_no_bearer(info.value, leak_guard)
+    assert google.sent == []
+
+
+def test_a_result_is_returned_as_google_gave_it(profile, google):
+    """Only the texts of errors are touched: a result is Google's answer.
+    (It holds the token, so the guard here is one that watches nothing.)"""
+    leak_guard = LeakGuard()
+    google.fault("tools/call", "status", status=200, body=_reply(result={
+        "content": [{"type": "text", "text": f"made with {BEARER}"}],
+        "structuredContent": {"note": f"made with {BEARER}"}, "resultType": "complete"}))
+    assert run(_bearing(profile, google, leak_guard).call(profile.listing, {})) == {
+        "note": f"made with {BEARER}"}
+
+
+def test_a_grant_that_hands_out_no_token_leaves_the_texts_alone(profile, texts, google,
+                                                                leak_guard):
+    """Nothing to replace: the text is not rewritten around an empty value.
+    (The HTTP client refuses the header of an empty token.)"""
+    with pytest.raises(GoogleUnavailable) as info:
+        run(_bearing(profile, google, leak_guard, "").call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_no_answer.format(
+        detail="LocalProtocolError: Illegal header value b'Bearer '")
+
+
+@pytest.mark.parametrize("code, kind", [("invalid_grant", GoogleSignInNeeded),
+                                        ("invalid_scope", GoogleSignInNeeded),
+                                        ("invalid_client", GoogleSignInNeeded),
+                                        ("temporarily_unavailable", GoogleUnavailable)])
+def test_a_refresh_failure_is_reported_without_the_error_behind_it(profile, google, endpoint,
+                                                                  client, code, kind):
+    """The sentence quotes the refresh error's text; the error itself does
+    not travel with it, neither as its cause nor as its context."""
+    endpoint.refuse.append(code)
+    with pytest.raises(kind) as info:
+        run(client.call(profile.listing, {}))
+    assert f"{code}: refused" in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__ is True
+    assert _what_a_traceback_says(info.value) == "".join(
+        traceback.format_exception_only(info.value))
