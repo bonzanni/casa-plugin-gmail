@@ -305,8 +305,9 @@ class RestGoogle:
 
     `received` lists every request read in full, in order, as `(host,
     method, path, body)`; `sends()`, `tokens()` and `gets()` pick out the
-    users.messages.send POSTs, the token refreshes and the GETs. `plan`
-    says, per kind ("send", "token", "get"), the raw answers to the 1st,
+    users.messages.send POSTs, the token refreshes and the GETs; any other
+    request (a DELETE, a batchModify) is of kind "other". `plan`
+    says, per kind ("send", "token", "get", "other"), the raw answers to the 1st,
     2nd, ... request of that kind: bytes to write, `b""` to close without
     a status line, `HANG` to stay silent for `hang_seconds` and then
     close, or `CUT` to close as soon as the request's head is read, while

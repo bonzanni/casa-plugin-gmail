@@ -1,0 +1,177 @@
+"""`delete_label`, `delete_filter` and the backfill of `create_filter`
+(`apply_to_existing`) are made once each through the Gmail API, and are
+reported by Google's answer to that one request (#41).
+
+The vendored httplib2 sends a request again when the connection drops
+before a status line comes back. A delete Google had run then got 404 on
+the second request, and the tool answered "not found" for its own delete;
+a batchModify Google applied but answered with a 5xx was reported as
+`processed: 0`. Now each request is made once, on the transport a send
+with `from_address` uses (test_rest_send_once.py): a 2xx confirms it, a 4xx
+is what it says (a 404 is "not found"), and anything else that may have
+reached Google (no answer, a 5xx) says Google did not confirm it.
+
+Each test calls the served tool over the real GmailClient,
+googleapiclient, google_auth_httplib2 and httplib2, with only the
+connection's socket replaced by the stand-in of helpers.py (`RestGoogle`).
+Counted: the DELETE and batchModify requests Google received.
+"""
+import json
+
+import pytest
+
+import gmail_client
+from helpers import RestGoogle, call, call_error, http_answer, rest_credentials
+from test_server_google_filters import _filter_server, google, served  # noqa: F401
+
+LABELS = http_answer(200, json.dumps({"labels": [
+    {"id": "INBOX", "name": "INBOX", "type": "system"},
+    {"id": "Label_1", "name": "News", "type": "user"}]}))
+FILTER = http_answer(200, json.dumps({
+    "id": "F5", "criteria": {"from": "news@example.com"},
+    "action": {"addLabelIds": ["Label_1"], "removeLabelIds": ["INBOX"]}}))
+FILTER_DESCRIPTION = "from=news@example.com → label News, skip inbox"
+MATCHED = http_answer(200, json.dumps({"messages": [{"id": "m1"}, {"id": "m2"}]}))
+DONE = http_answer(204)
+GONE = http_answer(404, '{"error": {"code": 404, "message": "Not Found"}}')
+
+LABEL_UNCONFIRMED = ("Google did not confirm whether it deleted the label; check "
+                     "list_labels before trying again.")
+FILTER_UNCONFIRMED = ("Google did not confirm whether it deleted the filter; check "
+                      "list_filters before trying again.")
+BATCH_UNCONFIRMED = ("Google did not confirm whether it changed the other 2 messages; "
+                     "check the current state before making the change again.")
+
+# Each delete: its tool's arguments, the reads before the DELETE, and what
+# it says when Google deleted, did not find, or did not confirm.
+DELETES = {
+    "delete_label": ({"name": "News"}, [LABELS], {"deleted": True, "name": "News"},
+                     {"deleted": False, "reason": "not found (already deleted?)"},
+                     LABEL_UNCONFIRMED),
+    "delete_filter": ({"filter_id": "F5", "description": FILTER_DESCRIPTION}, [FILTER, LABELS],
+                      {"deleted": True, "description": FILTER_DESCRIPTION},
+                      {"deleted": False, "reason": "not found"}, FILTER_UNCONFIRMED),
+}
+
+# Google's answer to the one change request, lost or not settling it. The
+# second answer is what a request sent again would get: a 404 for a delete
+# Google already ran, a 204 for a batchModify (adding a label twice is no
+# change).
+LOST = {
+    "closed-without-a-status-line": [b""],
+    "no-answer-in-time": [RestGoogle.HANG],
+    "503": [http_answer(503, '{"error": {"code": 503, "message": "backend"}}')],
+}
+
+
+def _rest(monkeypatch) -> RestGoogle:
+    """The server's Gmail API client, the real one over the stand-in. A
+    change's own wait for an answer is cut to half a second."""
+    import server
+    google = RestGoogle()
+    google.install(monkeypatch)
+    monkeypatch.setattr(gmail_client, "SEND_TIMEOUT_SECONDS", 0.5, raising=False)
+    monkeypatch.setattr(server, "_client", gmail_client.GmailClient(rest_credentials()))
+    return google
+
+
+@pytest.fixture
+def rest(in_service, monkeypatch):
+    """The server in service, over the stand-in."""
+    return _rest(monkeypatch)
+
+
+@pytest.fixture
+def rest_filters(served, monkeypatch):
+    """The server in service, create_filter on the fake Google of
+    test_server_google_filters.py, and the backfill over the stand-in."""
+    return _rest(monkeypatch)
+
+
+def _changes(rest) -> list:
+    """The DELETE and batchModify requests Google received."""
+    return [r for r in rest.of_kind("other") if r[1] == "DELETE" or "batchModify" in r[2]]
+
+
+# ── delete_label, delete_filter ────────────────────────────────────────────
+
+@pytest.mark.parametrize("lost", sorted(LOST))
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_a_delete_whose_answer_is_lost_is_not_confirmed(rest, tool, lost):
+    """0.21.1 sent the DELETE again when the connection closed without a
+    status line (also after waiting for one in vain), and answered "not
+    found" from the 404 of that second request, for its own delete; a 503
+    was a tool error naming the status. Now one DELETE, and the tool says
+    Google did not confirm the delete and where to look."""
+    arguments, reads, _, _, unconfirmed = DELETES[tool]
+    rest.plan = {"get": reads, "other": LOST[lost] + [GONE]}
+    assert call_error(tool, arguments) == f"Error executing tool {tool}: {unconfirmed}"
+    assert len(_changes(rest)) == 1
+
+
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_a_404_on_the_one_delete_is_not_found(rest, tool):
+    arguments, reads, _, not_found, _ = DELETES[tool]
+    rest.plan = {"get": reads, "other": [GONE]}
+    assert call(tool, arguments) == not_found
+    assert len(_changes(rest)) == 1
+
+
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_control_a_confirmed_delete_is_deleted(rest, tool):
+    """Regression control (0.21.1 did the same)."""
+    arguments, reads, deleted, _, _ = DELETES[tool]
+    rest.plan = {"get": reads, "other": [DONE]}
+    assert call(tool, arguments) == deleted
+    assert len(_changes(rest)) == 1
+
+
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_control_a_401_refreshes_and_deletes(rest, tool):
+    """Regression control (0.21.1 did the same): a 401 is an answer; the
+    token is refreshed and the DELETE made again."""
+    arguments, reads, deleted, _, _ = DELETES[tool]
+    rest.plan = {"get": reads, "other": [http_answer(401, "{}"), DONE]}
+    assert call(tool, arguments) == deleted
+    assert len(_changes(rest)) == 2 and len(rest.tokens()) == 1
+
+
+# ── create_filter's backfill ───────────────────────────────────────────────
+
+BACKFILL = {"criteria": {"from": "news@example.com"}, "action": {"addLabelIds": ["STARRED"]},
+            "apply_to_existing": True}
+
+
+@pytest.mark.parametrize("lost", sorted(LOST))
+def test_a_backfill_batch_whose_answer_is_lost_is_not_confirmed(rest_filters, google, lost):
+    """0.21.1 sent the batchModify again when the connection closed without
+    a status line, and reported a 503 as `processed: 0` with the status as
+    its error, for messages Google may have changed. Now one batchModify:
+    the filter is created, `processed` counts what Google confirmed, and the
+    error says the rest were not confirmed."""
+    rest_filters.plan = {"get": [MATCHED], "other": LOST[lost] + [DONE]}
+    out = call("create_filter", BACKFILL)
+    assert out["created"] is True
+    assert out["applied_to_existing"] == {"matched": 2, "processed": 0, "more_remaining": False,
+                                          "error": BATCH_UNCONFIRMED}
+    assert len(_changes(rest_filters)) == 1
+
+
+def test_control_a_confirmed_backfill_is_processed(rest_filters, google):
+    """Regression control (0.21.1 did the same)."""
+    rest_filters.plan = {"get": [MATCHED], "other": [DONE]}
+    out = call("create_filter", BACKFILL)
+    assert out["applied_to_existing"] == {"matched": 2, "processed": 2, "more_remaining": False}
+    assert len(_changes(rest_filters)) == 1
+    assert json.loads(_changes(rest_filters)[0][3]) == {"ids": ["m1", "m2"],
+                                                        "addLabelIds": ["STARRED"]}
+
+
+def test_control_a_refused_backfill_batch_says_why(rest_filters, google):
+    """Regression control (0.21.1 did the same): a 4xx is Google's refusal."""
+    rest_filters.plan = {"get": [MATCHED],
+                         "other": [http_answer(400, '{"error": {"code": 400, "message": "Invalid label"}}')]}
+    out = call("create_filter", BACKFILL)
+    assert out["applied_to_existing"] == {"matched": 2, "processed": 0, "more_remaining": False,
+                                          "error": "Gmail API error 400: Invalid label"}
+    assert len(_changes(rest_filters)) == 1
