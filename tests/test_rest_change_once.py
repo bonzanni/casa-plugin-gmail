@@ -175,3 +175,68 @@ def test_control_a_refused_backfill_batch_says_why(rest_filters, google):
     assert out["applied_to_existing"] == {"matched": 2, "processed": 0, "more_remaining": False,
                                           "error": "Gmail API error 400: Invalid label"}
     assert len(_changes(rest_filters)) == 1
+
+
+# ── A failure between batches keeps what Google confirmed ──────────────────
+
+def _pages(n: int) -> list:
+    """The message list Google pages through for `n` matching messages, 500
+    to a page."""
+    ids = [f"m{i}" for i in range(1, n + 1)]
+    pages = [ids[i:i + 500] for i in range(0, n, 500)]
+    return [http_answer(200, json.dumps({"messages": [{"id": m} for m in page],
+                                         **({"nextPageToken": f"p{k + 2}"}
+                                            if k + 1 < len(pages) else {})}))
+            for k, page in enumerate(pages)]
+
+
+DEAD_GRANT = http_answer(400, '{"error": "invalid_grant", '
+                              '"error_description": "Token has been expired or revoked."}')
+
+
+def test_a_refused_refresh_on_the_second_batch_keeps_the_first(rest_filters, google):
+    """1001 messages: Google confirms the first batch of 1000, answers the
+    second with 401, and refuses the refresh (`invalid_grant`). 0.21.2 lost
+    both the confirmed 1000 and the created filter to the refresh's error.
+    Now the filter is reported created, `processed` is 1000, and the error
+    is the refresh's, as the tool would have said it."""
+    rest_filters.plan = {"get": _pages(1001), "other": [DONE, http_answer(401, "{}")],
+                         "token": [DEAD_GRANT]}
+    out = call("create_filter", BACKFILL)
+    assert out["created"] is True
+    applied = out["applied_to_existing"]
+    assert {k: applied[k] for k in ("matched", "processed", "more_remaining")} == {
+        "matched": 1001, "processed": 1000, "more_remaining": False}
+    assert "invalid_grant" in applied["error"]
+    assert len(_changes(rest_filters)) == 2 and len(rest_filters.tokens()) == 1
+
+
+def test_a_connection_refused_before_the_second_batch_keeps_the_first(rest_filters, google,
+                                                                      monkeypatch):
+    """The same when the second batch's connection cannot be opened: nothing
+    of it reached Google, the first 1000 did."""
+    import httplib2
+    connect = httplib2.HTTPSConnectionWithTimeout.connect
+
+    def refuse_after_one_change(conn):
+        if _changes(rest_filters):
+            raise ConnectionRefusedError(111, "Connection refused")
+        connect(conn)
+    monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "connect", refuse_after_one_change)
+    rest_filters.plan = {"get": _pages(1001), "other": [DONE]}
+    out = call("create_filter", BACKFILL)
+    assert out["created"] is True
+    assert out["applied_to_existing"] == {"matched": 1001, "processed": 1000,
+                                          "more_remaining": False,
+                                          "error": "[Errno 111] Connection refused"}
+    assert len(_changes(rest_filters)) == 1
+
+
+def test_bulk_manage_keeps_the_first_batch_when_the_refresh_is_refused(rest):
+    """bulk_manage shares the batch loop."""
+    rest.plan = {"get": _pages(1001), "other": [DONE, http_answer(401, "{}")],
+                 "token": [DEAD_GRANT]}
+    out = call("bulk_manage", {"query": "from:news@example.com", "action": "archive",
+                               "max_messages": 5000})
+    assert (out["matched"], out["processed"]) == (1001, 1000)
+    assert "invalid_grant" in out["error"]

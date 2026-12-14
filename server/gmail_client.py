@@ -772,7 +772,8 @@ class GmailClient:
         """Select every message matching `query` that still needs a change, then
         apply all the changes at once with batchModify (≤1000 IDs per call),
         each call made once. `processed` counts what Google confirmed; a call
-        it refused or did not confirm ends the run with `error`."""
+        it refused or did not confirm, or one that failed before reaching it
+        (a connection, a token refresh), ends the run with `error`."""
         try:
             ids, more = self._snapshot(hygiene.build_selector(query, needs), cap)
         except ValueError as exc:  # nothing has changed yet
@@ -795,6 +796,12 @@ class GmailClient:
                 return out
             except HttpError as exc:
                 out["error"] = str(_translate_error(exc))
+                return out
+            except Exception as exc:
+                # Nothing of this batch reached Google, or Google refused it
+                # (a refresh refused after a 401): the error as the tool
+                # would say it, with what Google confirmed before it.
+                out["error"] = str(exc) or type(exc).__name__
                 return out
             out["processed"] += len(chunk)
         return out
