@@ -195,18 +195,19 @@ DEAD_GRANT = http_answer(400, '{"error": "invalid_grant", '
 
 
 def test_a_refused_refresh_on_the_second_batch_keeps_the_first(rest_filters, google):
-    """1001 messages: Google confirms the first batch of 1000, answers the
+    """2001 messages: Google confirms the first batch of 1000, answers the
     second with 401, and refuses the refresh (`invalid_grant`). 0.21.2 lost
     both the confirmed 1000 and the created filter to the refresh's error.
-    Now the filter is reported created, `processed` is 1000, and the error
-    is the refresh's, as the tool would have said it."""
-    rest_filters.plan = {"get": _pages(1001), "other": [DONE, http_answer(401, "{}")],
+    Now the filter is reported created, `processed` is 1000, the error is
+    the refresh's, as the tool would have said it, and the third batch is
+    not sent."""
+    rest_filters.plan = {"get": _pages(2001), "other": [DONE, http_answer(401, "{}")],
                          "token": [DEAD_GRANT]}
     out = call("create_filter", BACKFILL)
     assert out["created"] is True
     applied = out["applied_to_existing"]
     assert {k: applied[k] for k in ("matched", "processed", "more_remaining")} == {
-        "matched": 1001, "processed": 1000, "more_remaining": False}
+        "matched": 2001, "processed": 1000, "more_remaining": False}
     assert "invalid_grant" in applied["error"]
     assert len(_changes(rest_filters)) == 2 and len(rest_filters.tokens()) == 1
 
@@ -233,13 +234,15 @@ def test_a_connection_refused_before_the_second_batch_keeps_the_first(rest_filte
 
 
 def test_bulk_manage_keeps_the_first_batch_when_the_refresh_is_refused(rest):
-    """bulk_manage shares the batch loop."""
-    rest.plan = {"get": _pages(1001), "other": [DONE, http_answer(401, "{}")],
+    """bulk_manage shares the batch loop: 2001 messages, the run ends at the
+    second batch."""
+    rest.plan = {"get": _pages(2001), "other": [DONE, http_answer(401, "{}")],
                  "token": [DEAD_GRANT]}
     out = call("bulk_manage", {"query": "from:news@example.com", "action": "archive",
                                "max_messages": 5000})
-    assert (out["matched"], out["processed"]) == (1001, 1000)
+    assert (out["matched"], out["processed"]) == (2001, 1000)
     assert "invalid_grant" in out["error"]
+    assert len(_changes(rest)) == 2 and len(rest.tokens()) == 1
 
 
 # ── The edges of a confirmation: a 200 confirms, a redirect does not ───────
