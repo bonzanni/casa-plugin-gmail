@@ -434,6 +434,65 @@ def test_download_refuses_an_inline_attachment_over_the_limit_before_decoding(
     assert decoded == []
 
 
+def _inline_part(data: bytes | None, size: int) -> dict:
+    """A root part sent inline, its content `data` (None: no data at all),
+    with the size Gmail declares for it."""
+    from test_gmail_client import _b64_bytes
+    body = {"size": size} if data is None else {"data": _b64_bytes(data), "size": size}
+    return {"partId": "", "mimeType": "application/pdf", "filename": "scan.pdf",
+            "headers": [], "body": body}
+
+
+def test_download_checks_an_inline_attachment_by_its_content_before_decoding(
+        monkeypatch, tmp_path, handoff):
+    """The size Gmail declares (1 byte) is below the limit, the content it
+    sent (4 bytes) is not: refused before anything is decoded, as for a
+    declared size over the limit. Until now the content was published."""
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"%PDF", 1))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="exceeds size limit of 3 bytes"):
+        server.download_attachment("msg1", "root", max_bytes=3)
+    assert decoded == []
+
+
+def test_the_chat_checks_an_inline_attachment_by_its_content_before_decoding(
+        monkeypatch, tmp_path, outbox, file_broker):
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"%PDF", 1))
+    monkeypatch.setattr(server, "CHAT_MAX_BYTES", 3)
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="20 MB"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert decoded == []
+    assert file_broker.deposits == [] and os.listdir(outbox) == []
+
+
+@pytest.mark.parametrize("data", [None, b""], ids=["no-data", "empty-data"])
+def test_an_inline_attachment_declared_with_bytes_but_sent_without_is_refused(
+        monkeypatch, tmp_path, handoff, outbox, file_broker, data):
+    """Until now it was published as an empty file."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(data, 3))
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.download_attachment("msg1", "root")
+    with pytest.raises(ValueError, match="sent no content for it"):
+        server.send_attachment_to_chat("msg1", "root")
+    assert file_broker.deposits == []
+
+
+def test_a_zero_byte_inline_attachment_is_downloaded(monkeypatch, tmp_path, handoff):
+    """Regression control (as in #7's first version): a part that is empty
+    and says so is a file of no bytes."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(b"", 0))
+    out = json.loads(server.download_attachment("msg1", "root"))
+    assert casa_handoff.capture(out["path"]) == ("scan.pdf", b"")
+    assert out["size_bytes"] == 0
+
+
 def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeypatch, tmp_path, handoff):
     import asyncio
     import casa_handoff
