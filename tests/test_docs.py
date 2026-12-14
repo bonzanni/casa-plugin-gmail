@@ -1208,7 +1208,9 @@ def test_readme_names_the_changes_of_0_21_0():
                    "Every other error of a send stays an error, and nothing is recorded",
                    "On both paths the error now ends",
                    "unless Google refuses its token with a 401",
-                   "a second 401 is Google's refusal: the token is refreshed once at most",
+                   "a second 401 is Google's refusal: after a 401 the token is refreshed once at most",
+                   "the library adds \"The request was not run",
+                   "a send's error then ends with the sentence on Sent",
                    "(at least 90 days, or until an erase)",
                    "keeps a pending receipt under its `request_id`",
                    "every send under that `request_id` is refused, whatever its recipients or subject",
@@ -1258,8 +1260,9 @@ def test_the_skill_says_what_a_pending_request_id_does():
     assert "then every send under it is refused." not in skill
     assert ("A call with a `request_id`, recipients (`to`, `cc`, `bcc`) and subject that "
             "Google confirmed sending is answered `already_sent` without sending, while that "
-            "confirmation is in the sent log (an answer with a `note` saying the sent log "
-            "could not be written is not guarded: do not send that email again)") in skill
+            "confirmation is in the sent log (if the answer carries a `note` that the sent "
+            "log could not be written, do not send that email again)") in skill
+    assert "not guarded:" not in skill
     assert "and subject already sent is answered" not in skill
 
 
@@ -1270,12 +1273,30 @@ def test_send_message_says_when_its_request_id_refuses_a_send():
     described = " ".join(server.send_message.__doc__.split())
     assert ("calling again with the same request_id and recipients and subject answers "
             "already_sent: true instead of sending it twice, while the sent log holds "
-            "Google's confirmation of that send (an answer whose note says the sent log "
-            "could not be written is not guarded: do not send that email again). "
+            "Google's confirmation of that send; if the answer carries a note that the sent "
+            "log could not be written, do not send that email again. "
             "After a send came back sent_unconfirmed without a note, every send under its "
             "request_id is refused while its pending receipt is in the sent log.") in described
     assert "does not send it twice" not in described
     assert "once Google confirmed it" not in described
+    assert "not guarded" not in described
+
+
+def test_troubleshooting_scopes_the_sentence_on_sent_to_the_send_itself():
+    """The sentence on Sent ends the errors that come out of the send itself,
+    not a refusal made before anything is sent; and a request limit is no
+    reason given to wait and send again."""
+    import server
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    entry = trouble.split(f"**`… {server.SEND_TOOL_ERROR}`**")[1].split(" **`")[0]
+    assert "Every error that comes out of the send itself ends with this sentence" in entry
+    assert "a refusal made before anything is sent" in entry
+    assert "does not carry it" in entry
+    assert "Otherwise, a request limit included, look in Sent first" in entry
+    assert "or wait" not in entry and "a size, a request limit)" not in entry
+    t7 = trouble.split(f"**`{server.CONFIG.mcp.check_suffix}`**")[1].split(" **`")[0]
+    assert t7.startswith(" (added to the error of a send or a change")
 
 
 def test_the_texts_of_an_unconfirmed_send_say_it_may_still_arrive():
