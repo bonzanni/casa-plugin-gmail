@@ -5,12 +5,13 @@ from unittest.mock import DEFAULT, MagicMock, patch
 
 
 def _answered(status, error=None):
-    """users.messages.send's execute() as googleapiclient runs it over the
-    send's own transport (`http`): the POST reaches Google, the transport
-    records its status, and the mock's return_value is the answer, or
-    `error` is raised. The transport, and how a send is judged from it, is
-    tested over a socket in test_rest_send_once.py; these tests are about
-    the message built."""
+    """users.messages.send's execute() (or a delete's, or a batchModify's)
+    as googleapiclient runs it over the call's own transport (`http`): the
+    request reaches Google, the transport records its status, and the
+    mock's return_value is the answer, or `error` is raised. The transport,
+    and how a call is judged from it, is tested over a socket in
+    test_rest_send_once.py and test_rest_change_once.py; these tests are
+    about the request built."""
     def execute(http=None, num_retries=0):
         http.http.sends.append(status)
         if error is not None:
@@ -29,6 +30,11 @@ def make_client():
     send = client._service.users.return_value.messages.return_value.send
     send.return_value.execute.side_effect = _answered(200)
     send.return_value.execute.return_value = {"id": "s"}
+    users = client._service.users.return_value
+    for change in (users.labels.return_value.delete,
+                   users.settings.return_value.filters.return_value.delete,
+                   users.messages.return_value.batchModify):
+        change.return_value.execute.side_effect = _answered(204)
     return client
 
 
@@ -923,7 +929,7 @@ def test_resolve_label_unknown_names_candidates():
 def test_delete_label_404_is_not_an_error():
     client = make_client()
     set_labels(client)
-    _labels_api(client).delete.return_value.execute.side_effect = _http_error(404)
+    _labels_api(client).delete.return_value.execute.side_effect = _answered(404, _http_error(404))
     out = client.delete_label("News")
     assert out["deleted"] is False and "not found" in out["reason"]
 
@@ -964,7 +970,8 @@ def test_bulk_snapshots_before_changing():
     log = []
     orig = _msgs(client).list.side_effect
     _msgs(client).list.side_effect = lambda **kw: (log.append("list"), orig(**kw))[1]
-    _msgs(client).batchModify.side_effect = lambda **kw: (log.append("modify"), MagicMock())[1]
+    _msgs(client).batchModify.side_effect = lambda **kw: (
+        log.append("modify"), _msgs(client).batchModify.return_value)[1]
     client.bulk_manage("from:x", "archive", max_messages=5000)
     assert log.index("modify") > max(i for i, e in enumerate(log) if e == "list")
 
@@ -1027,11 +1034,31 @@ def test_bulk_partial_failure_returns_counts():
     client = make_client()
     set_list_pages(client, 1500)
     ok = MagicMock()
+    ok.execute.side_effect = _answered(204)
     bad = MagicMock()
-    bad.execute.side_effect = _http_error(429)
+    bad.execute.side_effect = _answered(429, _http_error(429))
     _msgs(client).batchModify.side_effect = [ok, bad]
     out = client.bulk_manage("from:x", "archive", max_messages=5000)
     assert out["processed"] == 1000 and out["matched"] == 1500 and "error" in out
+
+
+@pytest.mark.parametrize("lost", [None, 503])
+def test_bulk_stops_at_a_batch_google_did_not_confirm(lost):
+    """A batch whose answer is lost or a 5xx counts as neither processed nor
+    failed: processed is what Google confirmed, and the error says the other
+    messages were not confirmed (the batch after it is not sent)."""
+    client = make_client()
+    set_list_pages(client, 2500)
+    ok, unconfirmed = MagicMock(), MagicMock()
+    ok.execute.side_effect = _answered(204)
+    unconfirmed.execute.side_effect = _answered(lost, OSError("connection closed")
+                                                if lost is None else _http_error(lost))
+    _msgs(client).batchModify.side_effect = [ok, unconfirmed, ok]
+    out = client.bulk_manage("from:x", "archive", max_messages=5000)
+    assert out == {"matched": 2500, "processed": 1000, "more_remaining": False,
+                   "error": "Google did not confirm whether it changed the other 1500 "
+                            "messages; check the current state before making the change again."}
+    assert _msgs(client).batchModify.call_count == 2
 
 
 def test_bulk_blank_query_refused():

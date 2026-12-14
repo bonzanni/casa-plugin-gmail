@@ -398,33 +398,59 @@ def _reason(e: HttpError) -> str:
         return str(e)
 
 
-# How long a send waits for Google's answer before it counts as unanswered.
+# How long a send or another change waits for Google's answer before it counts
+# as unanswered.
 SEND_TIMEOUT_SECONDS = 60
 
 _SEND_PATH = "/messages/send"
 
 
-class _SendOnce(httplib2.Http):
-    """The transport of one users.messages.send call: one request per
-    request, so no second POST when the answer is lost, and no redirect
-    followed (httplib2 would post a 308 again, and follow a 303 with a GET).
+def _is_send(method: str, uri: str) -> bool:
+    return method == "POST" and _SEND_PATH in uri
 
-    httplib2 itself reconnects and posts a request again when the status
+
+def _is_delete(method: str, uri: str) -> bool:
+    return method == "DELETE"
+
+
+def _is_batch_modify(method: str, uri: str) -> bool:
+    return method == "POST" and "/messages/batchModify" in uri
+
+
+# What a delete or a bulk change says when Google may have made it and did
+# not confirm it: where to look before making it again.
+LABEL_DELETE_UNCONFIRMED = ("Google did not confirm whether it deleted the label; check "
+                            "list_labels before trying again.")
+FILTER_DELETE_UNCONFIRMED = ("Google did not confirm whether it deleted the filter; check "
+                             "list_filters before trying again.")
+BATCH_UNCONFIRMED = ("Google did not confirm whether it changed the other {n} messages; "
+                     "check the current state before making the change again.")
+
+
+class _SendOnce(httplib2.Http):
+    """The transport of one call that changes something at Google (a
+    users.messages.send, a delete, a batchModify): one request per request,
+    so no second request when the answer is lost, and no redirect followed
+    (httplib2 would post a 308 again, and follow a 303 with a GET).
+
+    httplib2 itself reconnects and sends a request again when the status
     line does not come back, and fails on a body it cannot read or
     decompress, losing the status with it. This transport does neither, and
-    keeps in `sends`, for each send POST it handed to the connection, the
-    status of Google's answer, or None while none came. A token refresh
-    goes through it too, which is why a send is told apart by its path."""
+    keeps in `sends`, for each request of the change (`watched`, a send POST
+    unless told otherwise) it handed to the connection, the status of
+    Google's answer, or None while none came. A token refresh goes through
+    it too, which is why the change is told apart by its method and path."""
 
-    def __init__(self):
+    def __init__(self, watched=_is_send):
         super().__init__(timeout=SEND_TIMEOUT_SECONDS)
         self.follow_redirects = False
+        self.watched = watched
         self.sends: list[int | None] = []
 
     def _conn_request(self, conn, request_uri, method, body, headers):
         if conn.sock is None:
             conn.connect()                  # a failure here: nothing was posted
-        send = method == "POST" and _SEND_PATH in request_uri
+        send = self.watched(method, request_uri)
         if send:
             self.sends.append(None)         # from here, it may have been posted
         try:
@@ -443,9 +469,9 @@ class _SendOnce(httplib2.Http):
             conn.close()
             content = b""
         if send and raw.status == 401:
-            # The send is made again once the token is refreshed, which takes
-            # a while: on a new connection, not on one Google may have closed
-            # meanwhile.
+            # The request is made again once the token is refreshed, which
+            # takes a while: on a new connection, not on one Google may have
+            # closed meanwhile.
             conn.close()
         return response, content
 
@@ -454,6 +480,42 @@ class GmailClient:
     def __init__(self, credentials):
         self._credentials = credentials
         self._service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
+
+    def _once(self, request, watched=_is_send):
+        """Runs `request` once over its own transport (`_SendOnce`): its
+        answer, the error it raised, and the status of Google's last answer
+        to the watched request (None when none came). The error as it is
+        when nothing was posted (the connection or a token refresh failed)."""
+        once = _SendOnce(watched)
+        # One refresh at most: a 401, then the one request with the refreshed
+        # token; a second 401 is Google's refusal.
+        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once,
+                                                   max_refresh_attempts=1)
+        answer = error = None
+        try:
+            answer = request.execute(http=http)
+        except Exception as exc:
+            error = exc
+        finally:
+            try:
+                once.close()
+            except OSError:
+                pass        # the answer is recorded; closing changes nothing at Google
+        if error is not None and not once.sends:
+            raise error
+        return answer, error, (once.sends[-1] if once.sends else None)
+
+    def _change(self, request, watched, unconfirmed: str) -> None:
+        """Runs a delete or a batchModify once. Returns when Google answered
+        2xx; raises what Google's 4xx raised (a 404 or a refusal), and
+        GoogleWriteUnconfirmed(`unconfirmed`) for anything else that may
+        have reached Google: no answer, a 3xx, a 5xx."""
+        _, error, last = self._once(request, watched)
+        if last is not None and 200 <= last < 300:
+            return
+        if error is not None and last is not None and 400 <= last < 500:
+            raise error
+        raise GoogleWriteUnconfirmed(unconfirmed)
 
     def _send(self, body: dict) -> dict:
         """users.messages.send, posted once. Judged by what the transport
@@ -465,24 +527,10 @@ class GmailClient:
         GoogleWriteUnconfirmed for anything else that may have reached
         Google: no answer, a 3xx, a 5xx, a 2xx other than 200, or a 200
         whose body could not be read."""
-        once = _SendOnce()
-        # One refresh at most: a 401, then the one POST with the refreshed
-        # token; a second 401 is Google's refusal.
-        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once,
-                                                   max_refresh_attempts=1)
-        answer = error = None
-        try:
-            answer = self._service.users().messages().send(
-                userId="me", body=body).execute(http=http)
-        except Exception as exc:
-            error = exc
-        finally:
-            once.close()
-        last = once.sends[-1] if once.sends else None
+        answer, error, last = self._once(
+            self._service.users().messages().send(userId="me", body=body))
         if error is None and last == 200:
             return answer
-        if error is not None and not once.sends:
-            raise error
         if last is not None and 400 <= last < 500:
             raise _translate_error(error) if isinstance(error, HttpError) else error
         raise GoogleWriteUnconfirmed("Google did not confirm whether it sent this email.")
@@ -689,7 +737,8 @@ class GmailClient:
         if target["type"] == "system":
             raise ValueError(f"Label {target['name']} is a system label and cannot be changed by this plugin.")
         try:
-            self._service.users().labels().delete(userId="me", id=target["id"]).execute()
+            self._change(self._service.users().labels().delete(userId="me", id=target["id"]),
+                         _is_delete, LABEL_DELETE_UNCONFIRMED)
         except HttpError as exc:
             if exc.resp.status == 404:
                 return {"deleted": False, "reason": "not found (already deleted?)"}
@@ -724,7 +773,10 @@ class GmailClient:
     def apply_to_matching(self, query: str, add_ids: list[str], remove_ids: list[str],
                           needs: list[str], cap: int) -> dict:
         """Select every message matching `query` that still needs a change, then
-        apply all the changes at once with batchModify (≤1000 IDs per call)."""
+        apply all the changes at once with batchModify (≤1000 IDs per call),
+        each call made once. `processed` counts what Google confirmed; a call
+        it refused or did not confirm, or one that failed before reaching it
+        (a connection, a token refresh), ends the run with `error`."""
         try:
             ids, more = self._snapshot(hygiene.build_selector(query, needs), cap)
         except ValueError as exc:  # nothing has changed yet
@@ -739,9 +791,20 @@ class GmailClient:
         for start in range(0, len(ids), 1000):
             chunk = ids[start:start + 1000]
             try:
-                msgs.batchModify(userId="me", body={"ids": chunk, **body}).execute()
+                self._change(msgs.batchModify(userId="me", body={"ids": chunk, **body}),
+                             _is_batch_modify,
+                             BATCH_UNCONFIRMED.format(n=len(ids) - out["processed"]))
+            except GoogleWriteUnconfirmed as exc:
+                out["error"] = str(exc)
+                return out
             except HttpError as exc:
                 out["error"] = str(_translate_error(exc))
+                return out
+            except Exception as exc:
+                # Nothing of this batch reached Google, or Google refused it
+                # (a refresh refused after a 401): the error as the tool
+                # would say it, with what Google confirmed before it.
+                out["error"] = str(exc) or type(exc).__name__
                 return out
             out["processed"] += len(chunk)
         return out
@@ -820,7 +883,8 @@ class GmailClient:
             raise ValueError(f"Filter {filter_id} is '{actual}', not '{description}'. Nothing was "
                              "deleted; call list_filters and pass that filter's description.")
         try:
-            api.delete(userId="me", id=filter_id).execute()
+            self._change(api.delete(userId="me", id=filter_id), _is_delete,
+                         FILTER_DELETE_UNCONFIRMED)
         except HttpError as exc:
             if exc.resp.status == 404:
                 return {"deleted": False, "reason": "not found"}

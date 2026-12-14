@@ -1153,7 +1153,7 @@ def test_the_newest_update_note_is_for_the_version_the_manifest_states():
     readme = _read(README)
     newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
     manifest = json.loads(_read(".claude-plugin", "plugin.json"))
-    assert newest == manifest["version"] == "0.21.1"
+    assert newest == manifest["version"] == "0.21.2"
     assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
 
 
@@ -1379,3 +1379,55 @@ def test_readme_names_the_changes_of_0_21_1():
         assert f'"{said}"' in section, said
     for tool in ("send_message", "reply", "forward"):
         assert f"`{tool}`" in section, tool
+
+
+# ── 0.21.2: a delete or bulk label change is made once (#41) ───────────────
+
+def _updating_to_0_21_2():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.21.2")
+    return readme[start:readme.index("#### Updating to 0.21.1", start)]
+
+
+def test_the_update_to_0_21_2_asks_for_no_new_sign_in():
+    section = " ".join(_updating_to_0_21_2().split())
+    assert ("**No new sign-in is needed when it replaces 0.19.0 or later, and nothing on "
+            "disk changes**") in section
+    assert "An install on a version before 0.21.0 also follows *Updating to 0.21.0* below" in section
+    for asked in ("needs one new sign-in", "setup_gmail", "Open the link", "grant access",
+                  "re-authoriz", "reauthoriz", "sign in again"):
+        assert asked not in section, asked
+
+
+def test_readme_names_the_changes_of_0_21_2():
+    """Each change of 0.21.2 has its sentence under "Updating to 0.21.2", the
+    messages quoted there are the ones the code says, and Troubleshooting
+    explains each; tests/test_rest_change_once.py holds their tests."""
+    import gmail_client
+    section = " ".join(_updating_to_0_21_2().split())
+    for phrase in ("`delete_label` and `delete_filter` make their delete once, and report "
+                   "Google's answer to it",
+                   "for a delete it had made",
+                   "The label changes of `create_filter` with `apply_to_existing` and of "
+                   "`bulk_manage` count only what Google confirmed",
+                   "`processed` counts the messages of the batches Google confirmed",
+                   "trashing with `bulk_manage` is unchanged",
+                   # "once" has one exception, in both notes: a 401 is refreshed once.
+                   "The one exception is a 401: Google refused the token, so it is refreshed "
+                   "and the delete made once more, and a second 401 is Google's refusal "
+                   "(one refresh at most; before, two)",
+                   "sent once, with the same exception for a 401 (one refresh, then the "
+                   "batch once more)",
+                   'a 5xx was reported as Google\'s error, for example "Gmail API error 503: …"',
+                   "A token refresh Google refuses, or a connection that cannot be opened, "
+                   "while a batch is being sent also ends the run with `processed` and the "
+                   "error",
+                   "The same failure while the matching messages are listed, before any "
+                   "batch is sent, still fails the call, as before"):
+        assert phrase in section, phrase
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    for said in (gmail_client.LABEL_DELETE_UNCONFIRMED, gmail_client.FILTER_DELETE_UNCONFIRMED,
+                 gmail_client.BATCH_UNCONFIRMED):
+        assert f'"{_quoted(said)}"' in section, said
+        assert _quoted(said) in trouble, said
