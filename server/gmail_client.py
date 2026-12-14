@@ -458,7 +458,10 @@ class GmailClient:
         Google: no answer, a 3xx, a 5xx, a 2xx other than 200, or a 200
         whose body could not be read."""
         once = _SendOnce()
-        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once)
+        # One refresh at most: a 401, then the one POST with the refreshed
+        # token; a second 401 is Google's refusal.
+        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once,
+                                                   max_refresh_attempts=1)
         answer = error = None
         try:
             answer = self._service.users().messages().send(

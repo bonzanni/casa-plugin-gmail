@@ -1208,6 +1208,7 @@ def test_readme_names_the_changes_of_0_21_0():
                    "Every other error of a send stays an error, and nothing is recorded",
                    "On both paths the error now ends",
                    "unless Google refuses its token with a 401",
+                   "a second 401 is Google's refusal: the token is refreshed once at most",
                    "(at least 90 days, or until an erase)",
                    "keeps a pending receipt under its `request_id`",
                    "every send under that `request_id` is refused, whatever its recipients or subject",
