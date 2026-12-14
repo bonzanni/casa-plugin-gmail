@@ -610,33 +610,44 @@ def test_send_reply_and_forward_take_optional_cc_and_bcc():
 
 
 # --- post-cap fix: a changed cc or bcc is a new send, not a duplicate ---
-# Real SentLog on disk, real GmailClient over a stub Gmail service (the
-# from_address path, which sends by REST): the Gmail send call count and the
-# captured MIME are the evidence. The same rules over Google are in
-# test_server_google_send.py.
+# Real SentLog on disk, real GmailClient (the from_address path, which sends
+# by REST) with only its socket replaced by the stand-in of helpers.py: the
+# send POSTs Google received and the MIME they carried are the evidence. The
+# same rules over Google's server are in test_server_google_send.py.
 
 ALIAS = "alias@b.com"
+
+
+class _Sends:
+    """The send POSTs the stand-in received, counted and read as the MIME
+    message each carried."""
+
+    def __init__(self, rest):
+        self._rest = rest
+
+    @property
+    def call_count(self) -> int:
+        return len(self._rest.sends())
+
+    def last_body(self) -> dict:
+        return json.loads(self._rest.sends()[-1][3])
 
 
 def _real_send_stack(monkeypatch, tmp_path):
     import server
     from gmail_client import GmailClient
+    from helpers import RestGoogle, rest_credentials
     from sent_log import SentLog
-    with patch("gmail_client.build") as mock_build:
-        client = GmailClient(MagicMock())
-    service = mock_build.return_value
-    client._service = service
-    send = service.users.return_value.messages.return_value.send
-    send.return_value.execute.side_effect = lambda: {"id": f"m{send.call_count}"}
-    service.users.return_value.messages.return_value.get.return_value.execute.return_value = {
-        "id": "x", "threadId": "thr1", "payload": {"headers": [
-            {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
-            {"name": "Message-ID", "value": "<orig@mail>"}]}}
+    rest = RestGoogle()
+    rest.install(monkeypatch)
+    rest.GET_ANSWER = {"id": "x", "threadId": "thr1", "payload": {"headers": [
+        {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
+        {"name": "Message-ID", "value": "<orig@mail>"}]}}
     log_path = tmp_path / "sent_log.json"
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_client", GmailClient(rest_credentials()))
     monkeypatch.setattr(server, "_log", SentLog(str(log_path)))
     monkeypatch.setattr(server, "_google", MagicMock())   # never reached by from_address
-    return server, send, log_path
+    return server, _Sends(rest), log_path
 
 
 def _send(server, **kwargs):
@@ -655,7 +666,7 @@ def _reply(server, **kwargs):
 def _cc_of_last_send(send):
     import base64
     from email import message_from_bytes, policy
-    raw = send.call_args.kwargs["body"]["raw"]
+    raw = send.last_body()["raw"]
     msg = message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=policy.default)
     return sorted(a.addr_spec for a in msg["Cc"].addresses) if msg["Cc"] else []
 

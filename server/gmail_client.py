@@ -5,10 +5,13 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import hygiene
+from casa_google_signin import GoogleWriteUnconfirmed
 
 
 SYSTEM_LABELS = {"INBOX", "SENT", "DRAFT", "TRASH", "SPAM", "UNREAD", "STARRED"}
@@ -381,9 +384,86 @@ def _reason(e: HttpError) -> str:
         return str(e)
 
 
+# How long a send waits for Google's answer before it counts as unanswered.
+SEND_TIMEOUT_SECONDS = 60
+
+_SEND_PATH = "/messages/send"
+
+
+class _SendOnce(httplib2.Http):
+    """The transport of one users.messages.send call: one request per
+    request, so no second POST when the answer is lost, and no redirect
+    followed (httplib2 would post a 308 again, and follow a 303 with a GET).
+
+    httplib2 itself reconnects and posts a request again when the status
+    line does not come back, and fails on a body it cannot read or
+    decompress, losing the status with it. This transport does neither, and
+    keeps in `sends`, for each send POST it handed to the connection, the
+    status of Google's answer, or None while none came. A token refresh
+    goes through it too, which is why a send is told apart by its path."""
+
+    def __init__(self):
+        super().__init__(timeout=SEND_TIMEOUT_SECONDS)
+        self.follow_redirects = False
+        self.sends: list[int | None] = []
+
+    def _conn_request(self, conn, request_uri, method, body, headers):
+        if conn.sock is None:
+            conn.connect()                  # a failure here: nothing was posted
+        send = method == "POST" and _SEND_PATH in request_uri
+        if send:
+            self.sends.append(None)         # from here, it may have been posted
+        try:
+            conn.request(method, request_uri, body, headers)
+            raw = conn.getresponse()
+        except BaseException:
+            conn.close()
+            raise
+        if send:
+            self.sends[-1] = raw.status
+        response = httplib2.Response(raw)
+        try:
+            content = httplib2._decompressContent(response, raw.read())
+        except Exception:
+            # The status line is Google's answer, with or without its body.
+            conn.close()
+            content = b""
+        return response, content
+
+
 class GmailClient:
     def __init__(self, credentials):
+        self._credentials = credentials
         self._service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
+
+    def _send(self, body: dict) -> dict:
+        """users.messages.send, posted once. Judged by what the transport
+        saw, not by what was raised on the way up: Google's answer to a 200,
+        for the caller to find the message id in; the error as it is when
+        nothing was posted (the connection or a token refresh failed) or
+        when Google answered 4xx (a refusal, also with its body cut off;
+        a 401 has been refreshed and tried again by then); and
+        GoogleWriteUnconfirmed for anything else that may have reached
+        Google: no answer, a 3xx, a 5xx, a 2xx other than 200, or a 200
+        whose body could not be read."""
+        once = _SendOnce()
+        http = google_auth_httplib2.AuthorizedHttp(self._credentials, http=once)
+        answer = error = None
+        try:
+            answer = self._service.users().messages().send(
+                userId="me", body=body).execute(http=http)
+        except Exception as exc:
+            error = exc
+        finally:
+            once.close()
+        last = once.sends[-1] if once.sends else None
+        if error is None and last == 200:
+            return answer
+        if error is not None and not once.sends:
+            raise error
+        if last is not None and 400 <= last < 500:
+            raise _translate_error(error) if isinstance(error, HttpError) else error
+        raise GoogleWriteUnconfirmed("Google did not confirm whether it sent this email.")
 
     def get_profile_email(self) -> str:
         """The address this credential actually authorizes."""
@@ -757,10 +837,7 @@ class GmailClient:
             bcc=bcc,
         )
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-        try:
-            return self._service.users().messages().send(userId="me", body={"raw": raw}).execute()
-        except HttpError as exc:
-            raise _translate_error(exc)
+        return self._send({"raw": raw})
 
     def reply_to_message(
         self,
@@ -812,10 +889,7 @@ class GmailClient:
         send_body = {"raw": raw}
         if original.get("threadId"):
             send_body["threadId"] = original["threadId"]
-        try:
-            return self._service.users().messages().send(userId="me", body=send_body).execute()
-        except HttpError as exc:
-            raise _translate_error(exc)
+        return self._send(send_body)
 
     def _build_message(
         self,

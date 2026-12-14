@@ -317,26 +317,27 @@ def test_from_address_rejects_html_signature_threading(served, google, tool, fie
 # ── from_address: the REST path, plain body only ───────────────────────────
 
 def _rest_stack(monkeypatch):
-    """A real GmailClient over a stub Gmail service."""
+    """A real GmailClient whose socket is the stand-in of helpers.py."""
     import server
     from gmail_client import GmailClient
-    with patch("gmail_client.build") as build:
-        client = GmailClient(MagicMock())
-    service = build.return_value
-    client._service = service
-    messages = service.users.return_value.messages.return_value
-    messages.send.return_value.execute.side_effect = lambda: {"id": f"rest-{messages.send.call_count}"}
-    messages.get.return_value.execute.return_value = {
+    from helpers import RestGoogle, rest_credentials
+    rest = RestGoogle()
+    rest.install(monkeypatch)
+    rest.GET_ANSWER = {
         "id": "msg-1", "threadId": "thr-1", "payload": {"headers": [
             {"name": "Subject", "value": "Hello"},
             {"name": "From", "value": "Odd ; Sender <odd@example.net>"},
             {"name": "Message-ID", "value": "<orig@mail.example>"}]}}
-    monkeypatch.setattr(server, "_client", client)
-    return messages
+    monkeypatch.setattr(server, "_client", GmailClient(rest_credentials()))
+    return rest
 
 
-def _mime(send_call):
-    raw = send_call.kwargs["body"]["raw"]
+def _sent_body(rest, nth=-1) -> dict:
+    return json.loads(rest.sends()[nth][3])
+
+
+def _mime(body):
+    raw = body["raw"]
     return message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
                               policy=policy.default)
 
@@ -346,13 +347,13 @@ def _addresses(msg, header):
 
 
 def test_from_address_sends_by_rest(served, google, monkeypatch):
-    messages = _rest_stack(monkeypatch)
+    rest = _rest_stack(monkeypatch)
     out = call("send_message", {"to": ["a@example.org", "Bob <b@example.org>"],
                                 "subject": "Invoice 7", "body": "plain body",
                                 "cc": ["c@example.org"], "bcc": ["d@example.org"],
                                 "from_address": "alias@example.com"})
-    assert out == {"message_id": "rest-1", "already_sent": False}
-    msg = _mime(messages.send.call_args)
+    assert out == {"message_id": "m-1", "already_sent": False}
+    msg = _mime(_sent_body(rest))
     assert _addresses(msg, "To") == ["a@example.org", "b@example.org"]
     assert _addresses(msg, "Cc") == ["c@example.org"]
     assert _addresses(msg, "Bcc") == ["d@example.org"]
@@ -362,10 +363,10 @@ def test_from_address_sends_by_rest(served, google, monkeypatch):
 
     out = call("reply", {"messageId": "msg-1", "to": ["a@example.org"], "body": "reply body",
                          "cc": ["c@example.org"], "from_address": "alias@example.com"})
-    assert out == {"message_id": "rest-2", "already_sent": False}
-    assert messages.get.call_args.kwargs["id"] == "msg-1"
-    assert messages.send.call_args.kwargs["body"]["threadId"] == "thr-1"
-    msg = _mime(messages.send.call_args)
+    assert out == {"message_id": "m-2", "already_sent": False}
+    assert [r[2].split("?")[0] for r in rest.gets()] == ["/gmail/v1/users/me/messages/msg-1"]
+    assert _sent_body(rest)["threadId"] == "thr-1"
+    msg = _mime(_sent_body(rest))
     # Exactly the approved recipients; the original sender is not added.
     assert _addresses(msg, "To") == ["a@example.org"]
     assert _addresses(msg, "Cc") == ["c@example.org"]

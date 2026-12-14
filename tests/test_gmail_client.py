@@ -1,7 +1,22 @@
 import re
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
+
+
+def _answered(status, error=None):
+    """users.messages.send's execute() as googleapiclient runs it over the
+    send's own transport (`http`): the POST reaches Google, the transport
+    records its status, and the mock's return_value is the answer, or
+    `error` is raised. The transport, and how a send is judged from it, is
+    tested over a socket in test_rest_send_once.py; these tests are about
+    the message built."""
+    def execute(http=None, num_retries=0):
+        http.http.sends.append(status)
+        if error is not None:
+            raise error
+        return DEFAULT
+    return execute
 
 
 def make_client():
@@ -11,6 +26,9 @@ def make_client():
         mock_build.return_value = MagicMock()
         client = GmailClient(creds)
         client._service = mock_build.return_value
+    send = client._service.users.return_value.messages.return_value.send
+    send.return_value.execute.side_effect = _answered(200)
+    send.return_value.execute.return_value = {"id": "s"}
     return client
 
 
@@ -357,7 +375,8 @@ def test_send_email_rate_limit_raises():
     from googleapiclient.errors import HttpError
     client = make_client()
     resp = MagicMock(status=429)
-    client._service.users.return_value.messages.return_value.send.return_value.execute.side_effect = HttpError(resp, b"rate limit")
+    client._service.users.return_value.messages.return_value.send.return_value.execute.side_effect = _answered(
+        429, HttpError(resp, b"rate limit"))
     with pytest.raises(ValueError, match="rate limit"):
         client.send_email("to@b.com", "Hello", "Body")
 
