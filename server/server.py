@@ -1004,9 +1004,6 @@ SEND_UNCONFIRMED_RETRY = ("Google did not confirm whether it sent this email, an
                           "request_id.")
 SEND_TOOL_ERROR = ("If this does not say why Google refused it, check Sent before "
                    "sending it again.")
-# How the sign-in library begins a refusal of a request Google's server says
-# it did not run (any other tool error is in Google's own words).
-_NOT_RUN_PREFIX = CONFIG.texts.mcp_tool_refused.partition("{tool}")[0]
 SEND_MAY_HAVE_GONE_OUT = ("Not sent: an earlier send with this request_id may have "
                           "gone out, or may still arrive; check Sent again after a "
                           "few minutes, and send what is still missing with a new "
@@ -1137,13 +1134,11 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                         return _ok(result)
                     except ConfirmationRequired as exc:
                         raise ValueError(f"{exc} Nothing was sent.") from None
-                    except GoogleToolError as exc:
-                        if str(exc).startswith(_NOT_RUN_PREFIX):
-                            raise               # Google says it did not run it
-                        # A tool error in Google's own words: usually why it
-                        # refused the email, but it can be a failure after
-                        # the email went out. Recorded nothing, so that the
-                        # corrected email can be sent under this request_id.
+                    except Exception as exc:
+                        # Any other error: usually Google's refusal, which
+                        # says why, but it can come after the email went
+                        # out. Nothing is recorded, so that the corrected
+                        # email can be sent under this request_id.
                         raise ValueError(f"{exc} {SEND_TOOL_ERROR}") from None
                     result = {"message_id": message_id, "already_sent": False}
                     if request_id:
