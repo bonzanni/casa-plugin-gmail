@@ -292,3 +292,139 @@ def serve(app):
         assert time.monotonic() < deadline, "the stand-in server did not start"
         time.sleep(0.01)
     return server, thread, f"http://127.0.0.1:{port}/mcp"
+
+
+# ── Google's Gmail API and token endpoint, on a socket ─────────────────────
+
+class RestGoogle:
+    """Google's Gmail API and its token endpoint as the REST path (a send
+    with `from_address`) meets them: the real GmailClient, googleapiclient,
+    google_auth_httplib2 and the vendored httplib2 run unchanged, and only
+    the connection's socket is replaced (`install`) by one end of a
+    socketpair whose other end a thread plays.
+
+    `received` lists every request read in full, in order, as `(host,
+    method, path, body)`; `sends()`, `tokens()` and `gets()` pick out the
+    users.messages.send POSTs, the token refreshes and the GETs. `plan`
+    says, per kind ("send", "token", "get"), the raw answers to the 1st,
+    2nd, ... request of that kind: bytes to write, `b""` to close without
+    a status line, or `HANG` to stay silent for `hang_seconds` and then
+    close. A request past the plan is answered as Google would: a send
+    with a new message id (`m-<n>`), a refresh with a new token, a GET
+    with the message a reply answers. `refuse` makes every connection
+    fail before anything is sent."""
+
+    HANG = object()
+    GET_ANSWER = {"id": "msg-1", "threadId": "thr-1", "payload": {"headers": [
+        {"name": "Subject", "value": "Hello"},
+        {"name": "From", "value": "Sender <b@example.com>"},
+        {"name": "Message-ID", "value": "<orig@mail.example>"}]}}
+
+    def __init__(self):
+        self.received = []
+        self.plan = {}
+        self.refuse = False
+        self.hang_seconds = 2.0
+        self._lock = threading.Lock()
+
+    def install(self, monkeypatch) -> None:
+        import httplib2
+        google = self
+
+        def connect(conn):
+            if google.refuse:
+                raise ConnectionRefusedError(111, "Connection refused")
+            ours, theirs = socket.socketpair()
+            ours.settimeout(conn.timeout)
+            threading.Thread(target=google._serve, args=(theirs, conn.host),
+                             daemon=True).start()
+            conn.sock = ours
+        monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "connect", connect)
+
+    @staticmethod
+    def kind(host: str, method: str, path: str) -> str:
+        if host.startswith("oauth2."):
+            return "token"
+        if method == "POST" and "/messages/send" in path:
+            return "send"
+        return "get" if method == "GET" else "other"
+
+    def of_kind(self, kind: str) -> list:
+        return [r for r in self.received if self.kind(*r[:3]) == kind]
+
+    def sends(self) -> list:
+        return self.of_kind("send")
+
+    def tokens(self) -> list:
+        return self.of_kind("token")
+
+    def gets(self) -> list:
+        return self.of_kind("get")
+
+    def _serve(self, sock, host):
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            lines = head.split(b"\r\n")
+            length = next((int(line.split(b":", 1)[1]) for line in lines[1:]
+                           if line.lower().startswith(b"content-length")), 0)
+            while len(body) < length:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                body += chunk
+            method, path, _ = lines[0].decode().split(" ", 2)
+            with self._lock:
+                self.received.append((host, method, path, body))
+                kind = self.kind(host, method, path)
+                nth = len(self.of_kind(kind))
+            answers = self.plan.get(kind, [])
+            answer = answers[nth - 1] if nth <= len(answers) else self._default(kind, nth)
+            if answer is self.HANG:
+                time.sleep(self.hang_seconds)
+            elif answer:
+                sock.sendall(answer)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    def _default(self, kind, nth):
+        if kind == "send":
+            return http_answer(200, json.dumps({"id": f"m-{nth}", "threadId": "thr-1"}))
+        if kind == "token":
+            return http_answer(200, json.dumps({"access_token": f"t-{nth + 1}",
+                                                "expires_in": 3600, "token_type": "Bearer"}))
+        return http_answer(200, json.dumps(self.GET_ANSWER))
+
+
+_REASONS = {200: "OK", 202: "Accepted", 204: "No Content", 303: "See Other",
+            308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized",
+            503: "Service Unavailable"}
+
+
+def http_answer(status: int, body: bytes | str = b"", headers=(), length=None) -> bytes:
+    """A raw HTTP/1.1 answer that closes its connection. `length` sets a
+    Content-Length other than the body's, for a body cut off on the way."""
+    if isinstance(body, str):
+        body = body.encode()
+    head = [f"HTTP/1.1 {status} {_REASONS.get(status, 'Status')}",
+            "Content-Type: application/json",
+            f"Content-Length: {len(body) if length is None else length}",
+            "Connection: close", *headers]
+    return "\r\n".join(head).encode() + b"\r\n\r\n" + body
+
+
+def rest_credentials(expired: bool = False):
+    """Credentials as the sign-in hands them to the Gmail API client: an
+    access token, and a refresh token for Google's token endpoint."""
+    from datetime import datetime, timedelta
+    from google.oauth2.credentials import Credentials
+    return Credentials(token="t-1", refresh_token="rt-rest", client_id="client-1",
+                       client_secret="secret-1", token_uri="https://oauth2.googleapis.com/token",
+                       expiry=datetime.utcnow() - timedelta(hours=1) if expired else None)
