@@ -272,3 +272,29 @@ def test_control_a_401_refreshes_and_sends(rest):
     assert call("send_message", SEND) == {"message_id": "m-2", "already_sent": False}
     assert len(rest.sends()) == 2 and len(rest.tokens()) == 1
     assert [r["message_id"] for r in _receipts(rest.log, "r-1")] == ["m-2"]
+
+
+# ── A failure to close the connection after Google's answer ────────────────
+
+def test_a_failed_close_after_a_confirmed_send_keeps_it_sent(rest, monkeypatch):
+    """Google answers the one POST with 200 and a message id on a connection
+    kept open, then closing it fails. The send stands: the message id, a
+    receipt, and the same request_id returns it without a second POST. Had
+    the close's error replaced the answer, no receipt would be written and
+    the retry would post the email again."""
+    import httplib2
+    close = httplib2.HTTPSConnectionWithTimeout.close
+    failed = []
+
+    def fail_once_after_the_send(conn):
+        close(conn)
+        if rest.sends() and not failed:
+            failed.append(conn)
+            raise OSError(9, "Bad file descriptor")
+    monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "close", fail_once_after_the_send)
+    rest.plan = {"send": [http_answer(200, '{"id": "m-1"}', close=False)]}
+    assert call("send_message", SEND) == {"message_id": "m-1", "already_sent": False}
+    assert failed
+    assert call("send_message", SEND) == {"message_id": "m-1", "already_sent": True}
+    assert len(rest.sends()) == 1
+    assert [r["message_id"] for r in _receipts(rest.log, "r-1")] == ["m-1"]
