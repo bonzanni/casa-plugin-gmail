@@ -1411,7 +1411,16 @@ def test_readme_names_the_changes_of_0_21_2():
                    "The label changes of `create_filter` with `apply_to_existing` and of "
                    "`bulk_manage` count only what Google confirmed",
                    "`processed` counts the messages of the batches Google confirmed",
-                   "trashing with `bulk_manage` is unchanged"):
+                   "trashing with `bulk_manage` is unchanged",
+                   # "once" has one exception, in both notes: a 401 is refreshed once.
+                   "The one exception is a 401: Google refused the token, so it is refreshed "
+                   "and the delete made once more, and a second 401 is Google's refusal "
+                   "(one refresh at most; before, two)",
+                   "sent once, with the same exception for a 401 (one refresh, then the "
+                   "batch once more)",
+                   'a 5xx was reported as Google\'s error, for example "Gmail API error 503: …"',
+                   "A token refresh Google refuses, or a connection that cannot be opened, "
+                   "also ends the run with `processed` and the error"):
         assert phrase in section, phrase
     readme = " ".join(_read(README).split())
     trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
