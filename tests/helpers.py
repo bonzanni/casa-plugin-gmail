@@ -7,8 +7,10 @@ path and the SDK's input-required loop all run for real under the server's
 tools. Faults Google can produce but an SDK server cannot (it validates its
 own output) are injected at the HTTP boundary by an ASGI wrapper around the
 app (`Wire`): a status before the tool runs, or a rewritten, garbled or late
-answer after it ran. Either can be framed as an event stream whose lines end
-as the fault says (CRLF, LF or a bare CR), and the stream can open with a
+answer after it ran, or (`then`) a status of the fault's choosing, or a
+dropped connection, after it ran. A status before the tool runs, and an
+answer after it, can be framed as an event stream whose lines end as the
+fault says (CRLF, LF or a bare CR), and the stream can open with a
 comment line of bytes the fault gives. Every fixture is synthetic; the shapes
 follow live captures. Google's 401 carries a JSON-RPC `result` with `isError: true`, so
 only the HTTP status tells it from a tool error.
@@ -220,6 +222,14 @@ class Wire:
 
         await self.app(scope, replay, capture)
         out = b"".join(parts)
+        if fault.kind == "then":
+            # The tool ran; Google's answer is lost or replaced after it.
+            if fault.spec.get("close"):
+                return await close(send)
+            body = fault.spec.get("body", b"")
+            if callable(body):
+                body = body(request_id)
+            return await respond(send, fault.spec["status"], body)
         if fault.kind == "delay":
             await asyncio.sleep(fault.spec["seconds"])
         elif fault.kind == "body":
@@ -249,6 +259,17 @@ def sse(messages, eol: str, comment: bytes | None = None) -> bytes:
     lead = b"" if comment is None else b": " + comment + eol.encode()
     return lead + "".join(f"event: message{eol}data: {json.dumps(m)}{eol}{eol}"
                           for m in messages).encode()
+
+
+async def close(send):
+    """Drop the connection without a status line. ASGI has no message for
+    that, so the server's own connection is closed (uvicorn's `send` is a
+    method of the request's cycle, which holds the transport); the loop then
+    turns once or twice, so the server sees the connection gone and sends
+    no 500 of its own."""
+    send.__self__.transport.close()
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 async def respond(send, status, body, extra=(), content_type=b"application/json"):

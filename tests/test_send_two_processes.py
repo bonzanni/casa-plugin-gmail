@@ -35,14 +35,15 @@ def no_sign_in_in_the_folder(tmp_path):
 
 
 def _server_process(data_dir, posts, name, arguments, hold, start, at_google, waiting,
-                    release, result):
+                    release, result, confirmed=True):
     """One Gmail server process: in service on `data_dir`, it calls the served
     send_message with `arguments` once `start` is set, and sends the tool's
-    result. An exception ends the process with its traceback and a non-zero
-    exit code instead.
+    result, or `{"error": <the text the agent reads>}`. An exception ends the
+    process with its traceback and a non-zero exit code instead.
 
     `at_google` is set when its send reaches Google, whose answer is held
-    until `release` when `hold`. `waiting` is set when the process is refused
+    until `release` when `hold`. Unless `confirmed`, Google's answer then
+    does not confirm the send. `waiting` is set when the process is refused
     a lock file in send-ids/, which is how it waits for a request_id's lock.
     """
     os.environ["CLAUDE_PLUGIN_DATA"] = data_dir
@@ -51,8 +52,11 @@ def _server_process(data_dir, posts, name, arguments, hold, start, at_google, wa
 
     import anyio
 
+    from mcp.server.mcpserver.exceptions import ToolError
+
     import sent_log
     import server
+    from casa_google_signin import GoogleWriteUnconfirmed
 
     class Google:
         async def call(self, tool, arguments, confirm=None):
@@ -64,6 +68,8 @@ def _server_process(data_dir, posts, name, arguments, hold, start, at_google, wa
             at_google.set()
             while hold and not release.is_set():
                 await anyio.sleep(0.01)
+            if not confirmed:
+                raise GoogleWriteUnconfirmed("Google's answer did not say")
             return {"id": f"sent-by-{name}"}
 
     def a_request_lock(fd) -> bool:
@@ -96,19 +102,23 @@ def _server_process(data_dir, posts, name, arguments, hold, start, at_google, wa
     server._google = Google()
     if not start.wait(_WAIT):
         raise SystemExit(2)
-    out = asyncio.run(server.mcp.call_tool("send_message", arguments))
-    result.send(json.loads(out.content[0].text))
+    try:
+        out = asyncio.run(server.mcp.call_tool("send_message", arguments))
+    except ToolError as exc:
+        result.send({"error": str(exc)})
+    else:
+        result.send(json.loads(out.content[0].text))
 
 
 class _Server:
     """A server process, the events it reports through, and its result."""
 
-    def __init__(self, tmp_path, name, arguments, release, hold=True):
+    def __init__(self, tmp_path, name, arguments, release, hold=True, confirmed=True):
         self.start, self.at_google, self.waiting = (_SPAWN.Event() for _ in range(3))
         self._result, sender = _SPAWN.Pipe(duplex=False)
         self.child = _SPAWN.Process(target=_server_process, args=(
             str(tmp_path / "data"), str(tmp_path / "posts"), name, arguments, hold,
-            self.start, self.at_google, self.waiting, release, sender))
+            self.start, self.at_google, self.waiting, release, sender, confirmed))
 
     def answered(self) -> bool:
         return self._result.poll(0)
@@ -130,13 +140,14 @@ def _posts(tmp_path) -> list[str]:
         return []
 
 
-def _one_request_id_from_two_processes(tmp_path, arguments):
+def _one_request_id_from_two_processes(tmp_path, arguments, confirmed=True):
     """Two processes send `arguments` (one request_id). The first one's
     answer from Google is held until the second is seen waiting for the
     request_id's lock, or, were there no such lock, until the second has sent
-    too. Returns both results and whether the second was seen waiting."""
+    too; unless `confirmed`, that answer does not confirm the send. Returns
+    both results and whether the second was seen waiting."""
     release = _SPAWN.Event()
-    first = _Server(tmp_path, "first", arguments, release)
+    first = _Server(tmp_path, "first", arguments, release, confirmed=confirmed)
     second = _Server(tmp_path, "second", arguments, release)
     try:
         first.child.start()
@@ -171,6 +182,24 @@ def test_two_processes_send_one_request_id_once(tmp_path):
     assert outs == [{"message_id": "sent-by-first", "already_sent": False},
                     {"message_id": "sent-by-first", "already_sent": True}]
     assert waited
+
+
+def test_two_processes_one_request_id_the_first_unconfirmed(tmp_path):
+    """#40: the first send comes back unconfirmed while the second waits for
+    the request_id's lock. 0.20.0 recorded nothing for it, so the second
+    process sent the email again. Now it finds the pending receipt and is
+    refused."""
+    outs, waited = _one_request_id_from_two_processes(
+        tmp_path, SEND | {"request_id": "r-1"}, confirmed=False)
+    assert _posts(tmp_path) == ["first send_message"]
+    assert outs[0]["status"] == "sent_unconfirmed"
+    assert outs[1] == {"error": "Error executing tool send_message: Not sent: an earlier "
+                       "send with this request_id may have gone out; check Sent, and send "
+                       "what is missing with a new request_id."}
+    assert waited
+    import sent_log
+    log = json.loads((tmp_path / "data" / "sent_log.json").read_text())
+    assert [r.get("pending") for r in sent_log._receipts(log["r-1"])] == [True]
 
 
 def test_two_processes_with_different_request_ids_do_not_wait(tmp_path):
