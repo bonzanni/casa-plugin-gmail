@@ -358,6 +358,33 @@ def test_an_erase_while_a_send_is_held_then_unconfirmed(served, google, log):
     assert not log.exists()
 
 
+@pytest.mark.parametrize("tool", SENDS)
+def test_a_send_google_answered_as_a_tool_error_says_to_check_sent(served, google, log, tool):
+    """Google performed the send and answered with a completed result that is
+    an error. Most such answers are real refusals (an address, a size), so
+    it stays a tool error with nothing recorded, and a corrected retry
+    under the same request_id is served; but the error may also be Google's
+    own failure after it sent, so the agent is told to check Sent when the
+    error does not say why it was refused. 0.20.0 gave Google's text alone."""
+    google.fault("tools/call", "rewrite", skip=1, fn=_answer(result={
+        "resultType": "complete", "isError": True,
+        "content": [{"type": "text", "text": "Internal error encountered."}]}))
+    text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert text == _told(tool, "Internal error encountered. If this does not say why "
+                         "Google refused it, check Sent before sending it again.")
+    assert _receipts(log, "r-1") == []
+
+
+def test_a_send_google_said_it_did_not_run_keeps_its_refusal_as_it_is(served, google, log):
+    """Regression control (0.20.0 did the same): Google's server says it did
+    not run the request; no sentence about Sent is added."""
+    google.fault("tools/call", "status", skip=1, status=200, body=lambda request_id: (
+        json.dumps({"jsonrpc": "2.0", "id": request_id,
+                    "error": {"code": -32602, "message": "Invalid params"}}).encode()))
+    text = call_error("send_message", SEND | {"request_id": "r-1"})
+    assert text == _told("send_message", "Google refused send_message (HTTP 200): Invalid params")
+
+
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
 
 def test_control_a_confirmed_send_is_recorded_and_answers_its_retry(served, google, log):
