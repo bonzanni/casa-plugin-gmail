@@ -7,8 +7,8 @@ streamable-HTTP endpoint (uvicorn on 127.0.0.1), so the bearer header, the
 2026-07-28 request path and the SDK's input-required loop all run for real.
 Faults Google can produce but an SDK server cannot (it validates its own
 output) are injected at the HTTP boundary by an ASGI wrapper around the app:
-a status before the tool runs, or a rewritten, garbled or late answer after
-it ran. Every fixture is synthetic; the shapes follow captures of Google's
+a status or a redirect before the tool runs, or a rewritten, garbled or late
+answer after it ran. Every fixture is synthetic; the shapes follow captures of Google's
 servers. Google's 401 carries a JSON-RPC `result` with `isError: true`
 (without `resultType` in older captures, with `resultType: "complete"` at
 2026-07-28), so only the HTTP status tells it from a tool error.
@@ -150,6 +150,7 @@ class FakeGoogle:
         # captures, "complete" as at 2026-07-28), or none.
         self.auth_envelope = "complete"
         self.faults = []
+        self.stages = []            # what `staged_send` answers, call by call
 
     def fault(self, method, kind, skip=0, **spec):
         self.faults.append(_Fault(method, kind, skip, **spec))
@@ -254,6 +255,26 @@ def build_server(fake):
         server.tool(name=profile.remove)(remove)
         server.tool(name=profile.read)(read)
 
+    @server.tool()
+    def staged_send(to: str, subject: str, body: str,
+                    ctx: Context) -> Sent | InputRequiredResult:
+        """Each call answers with the next of `fake.stages`: "prompt", "send"
+        (sends, then answers with the sent item), "send-then-state" (sends,
+        then answers with the state to post back alone), "state" (the state
+        alone), "receipt" (the sent item, sending nothing) or
+        "prompt-always" (a prompt that offers no ALLOW_ONCE). When they run
+        out, the state alone."""
+        step = fake.stages.pop(0) if fake.stages else "state"
+        if step == "prompt":
+            return _prompt("Send this?", ["ALLOW_ONCE", "DENY_ONCE"])
+        if step == "prompt-always":
+            return _prompt("Send this?", ["ALLOW_TOOL_ALWAYS", "DENY_ONCE"])
+        if step in ("send", "send-then-state"):
+            fake.sent.append({"to": to, "subject": subject, "choice": _choice(ctx)})
+        if step in ("state", "send-then-state"):
+            return InputRequiredResult(request_state=f"state-{len(fake.sent)}")
+        return Sent(id=f"msg-{len(fake.sent)}", threadId="thr-1")
+
     @server.tool(structured_output=False)
     def plain_text() -> str:
         return "just text"
@@ -350,6 +371,9 @@ class Wire:
         fault = self.fake.take_fault(method)
         if fault is None:
             return await self.app(scope, replay, send)
+        if fault.kind == "redirect":    # before the tool runs
+            return await _respond(send, fault.spec["status"], b"",
+                                  [(b"location", fault.spec["location"].encode())])
         if fault.kind == "status":
             out = fault.spec.get("body", b"")
             if callable(out):
@@ -359,7 +383,9 @@ class Wire:
                 return await _respond(send, fault.spec["status"],
                                       _sse([json.loads(out)], eol),
                                       content_type=b"text/event-stream")
-            return await _respond(send, fault.spec["status"], out)
+            return await _respond(send, fault.spec["status"], out,
+                                  content_type=fault.spec.get("content_type",
+                                                              b"application/json"))
         start, parts = {}, []
 
         async def capture(message):
@@ -377,6 +403,12 @@ class Wire:
         elif fault.kind == "rewrite":
             out = json.dumps(fault.spec["fn"](json.loads(out))).encode()
         drop, added = {b"content-length"}, []
+        if fault.kind == "resumed":     # the answer comes on the GET that resumes the stream
+            self.fake.fault(None, "status", status=200, body=_sse([json.loads(out)], "\r\n"),
+                            content_type=b"text/event-stream")
+            out = f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n".encode()
+            drop.add(b"content-type")
+            added.append((b"content-type", b"text/event-stream"))
         if fault.kind == "sse":     # the same answer, framed as an event stream
             out = _sse([json.loads(out), *fault.spec.get("then", ())],
                        fault.spec.get("eol", "\r\n"))
@@ -556,8 +588,10 @@ def test_an_answer_only_the_sdk_could_read_is_still_the_outcome(profile, google,
 @pytest.mark.parametrize("kind", ["read", "write"])
 def test_a_result_the_response_record_could_not_read_is_the_sdks(profile, google, client,
                                                                  monkeypatch, kind):
-    """Whatever keeps the record from reading an answer the SDK reads: the
-    SDK's result is Google's answer."""
+    """Whatever keeps the record from reading a 200 the SDK reads: for a
+    tool that changes nothing the SDK's result is Google's answer. For a
+    writing tool nothing on record confirms it, so the write is unconfirmed,
+    though Google made it."""
     decisions = []
     decide = GoogleMcp._decide
 
@@ -565,13 +599,14 @@ def test_a_result_the_response_record_could_not_read_is_the_sdks(profile, google
         decisions.append((sdk_result, sdk_error))
         return decide(self, tool, arguments, state, sdk_result, sdk_error)
     monkeypatch.setattr(GoogleMcp, "_decide", recording)
-    monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+    monkeypatch.setattr(google_mcp, "_parse_body", lambda response: None)
     if kind == "read":
         result = run(client.call(profile.listing, {}))
         assert result == {"labels": [{"labelId": "Label_1", "name": "Projects"}]}
     else:
-        result = run(client.call(profile.write, dict(_SEND), confirm="once"))
-        assert result == {"id": "msg-1", "threadId": "thr-1"}
+        with pytest.raises(GoogleWriteUnconfirmed) as info:
+            run(client.call(profile.write, dict(_SEND), confirm="once"))
+        assert str(info.value) == profile.config.mcp.unconfirmed_text
         assert len(google.sent) == 1
     sdk_result, sdk_error = decisions[-1]
     assert sdk_result is not None and sdk_error is None
@@ -926,8 +961,10 @@ def _result_exhausted(request_id):
 @pytest.mark.parametrize("status,body", [
     (429, b""),
     (200, _jsonrpc_exhausted),
+    (403, _jsonrpc_exhausted),
     (200, _result_exhausted),
-], ids=["http-429", "jsonrpc-resource-exhausted", "is-error-resource-exhausted"])
+], ids=["http-429", "jsonrpc-resource-exhausted", "jsonrpc-resource-exhausted-on-a-403",
+        "is-error-resource-exhausted"])
 def test_quota_exhausted_says_the_limit_was_reached(profile, texts, google, endpoint,
                                                     client, status, body):
     google.fault("tools/call", "status", status=status, body=body)
@@ -936,6 +973,33 @@ def test_quota_exhausted_says_the_limit_was_reached(profile, texts, google, endp
     assert str(info.value) == texts.mcp_quota
     assert len(google.calls()) == 1
     assert len(endpoint.minted) == 1
+
+
+# Where an error can name the quota without being Google's quota refusal:
+# its message, or its `data`, which can echo what the request held.
+_QUOTA_ELSEWHERE = {
+    "echoed-in-data": {"code": -32603, "message": "internal",
+                       "data": {"subject": "Re: RESOURCE_EXHAUSTED alert"}},
+    "in-the-message": {"code": -32603, "message": "RESOURCE_EXHAUSTED: quota"},
+    "in-a-status-that-says-more": {"code": -32603, "message": "internal",
+                                   "data": {"status": "RESOURCE_EXHAUSTED alert"}},
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_QUOTA_ELSEWHERE))
+def test_quota_is_read_only_from_the_status_field(profile, texts, google, client, shape):
+    """An internal error after a write ran may quote what was written: the
+    write is unconfirmed, not refused for quota."""
+    error = _QUOTA_ELSEWHERE[shape]
+    google.fault("tools/call", "status", status=200, body=_reply(error=error))
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    google.fault("tools/call", "status", status=200, body=_reply(error=error))
+    with pytest.raises(GoogleToolError) as info:
+        run(client.call(profile.listing, {}))
+    assert type(info.value) is GoogleToolError
+    assert str(info.value) == texts.mcp_tool_refused.format(
+        tool=profile.listing, status=200, detail=error["message"])
 
 
 # ── Unavailable: no retry ──────────────────────────────────────────────────
@@ -1072,9 +1136,10 @@ def test_a_refresh_that_fails_for_now_is_unavailable(profile, texts, google, end
 # What a call answers for what Google did, for a tool that may change
 # something (`write`, in `maybe_done_tools`) and one that may not (`read`),
 # with `McpConfig.unanswered_write_is_unconfirmed` off and on. A cell marked
-# "!" answers differently from 0.1.0 for the same answers of Google; every
-# other cell is regression coverage: 0.1.0 answered the same. The mark is in
-# the test's id too ("new-in-0.2.0" or "as-0.1.0").
+# "!" answers differently from 0.1.0 for the same answers of Google, one
+# marked "^" differently from 0.2.0; every other cell is regression coverage:
+# 0.1.0 answered the same. The mark is in the test's id too ("new-in-0.2.0",
+# "new-in-0.3.0" or "as-0.1.0").
 
 @contextlib.contextmanager
 def _listening(answer=b""):
@@ -1315,9 +1380,9 @@ def _unread(arrange):
     def unread(case):
         parse, bodies = google_mcp._parse_body, []
 
-        def not_the_first(body, content_type):
-            bodies.append(body)
-            return None if len(bodies) == 1 else parse(body, content_type)
+        def not_the_first(response):
+            bodies.append(response)
+            return None if len(bodies) == 1 else parse(response)
         case.monkeypatch.setattr(google_mcp, "_parse_body", not_the_first)
         arrange(case)
     return unread
@@ -1347,13 +1412,19 @@ _OUTCOMES = [
     ("2xx-unreadable", _google(_s200(b'{"jsonrpc": "2.0", "id": 1, "result": {')),
      ("unconfirmed", "unconfirmed", "unreadable", "unreadable")),
     ("2xx-result-5", _google(_s200(_reply(result=5))),
-     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+     ("unconfirmed!", "unconfirmed!", "unreadable^", "unreadable^")),
     ("2xx-result-null", _google(_s200(_reply(result=None))),
-     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+     ("unconfirmed!", "unconfirmed!", "unreadable^", "unreadable^")),
     ("2xx-unknown-result-type", _google(_s200(_reply(result={"resultType": "mystery"}))),
-     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+     ("unconfirmed!", "unconfirmed!", "unreadable^", "unreadable^")),
     ("2xx-input-required-nobody-can-use",
-     _google(_s200(_reply(result={"resultType": "input_required"}))), "refused-200"),
+     _google(_s200(_reply(result={"resultType": "input_required",
+                                  "inputRequests": {"approval_choice": 5}}))), "refused-200"),
+    # An input-required result that asks for nothing does not say the
+    # request was not run.
+    ("2xx-input-required-asking-nothing",
+     _google(_s200(_reply(result={"resultType": "input_required"}))),
+     ("unconfirmed^", "unconfirmed^", "unreadable^", "unreadable^")),
     ("2xx-jsonrpc-invalid-params", _google(_s200(_rpc_error(-32602))), "refused-200"),
     ("2xx-jsonrpc-internal-error", _google(_s200(_rpc_error(-32603))),
      ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
@@ -1364,10 +1435,10 @@ _OUTCOMES = [
     ("2xx-jsonrpc-invalid-params-in-bare-cr-framing",
      _google(_s200(_rpc_error(-32602), sse_eol="\r")), "refused-200!"),
     ("2xx-result-and-error", _google(_s200(_RESULT_AND_ERROR)),
-     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+     ("unconfirmed!", "unconfirmed!", "unreadable^", "unreadable^")),
     ("2xx-result-and-error-in-bare-cr-framing",
      _google(_s200(_RESULT_AND_ERROR, sse_eol="\r")),
-     ("unconfirmed", "unconfirmed", "refused-200!", "refused-200!")),
+     ("unconfirmed", "unconfirmed", "unreadable^", "unreadable^")),
     # 401: one forced refresh, one retry, judged by its own answers.
     ("401-then-refresh-refused", _refresh_fails("invalid_grant"), "sign-in-dead"),
     ("401-then-refresh-fails-for-now", _refresh_fails("temporarily_unavailable"),
@@ -1438,8 +1509,8 @@ def _outcome_cells():
         if isinstance(cells, str):
             cells = (cells,) * 4
         for (kind, flag), cell in zip(_CELLS, cells, strict=True):
-            mark = "new-in-0.2.0" if cell.endswith("!") else "as-0.1.0"
-            yield pytest.param(arrange, kind, flag, cell.rstrip("!"),
+            mark = {"!": "new-in-0.2.0", "^": "new-in-0.3.0"}.get(cell[-1], "as-0.1.0")
+            yield pytest.param(arrange, kind, flag, cell.rstrip("!^"),
                                id=f"{name}-{kind}-flag-{'on' if flag else 'off'}-{mark}")
 
 
@@ -1536,17 +1607,15 @@ def test_a_2xx_error_that_says_the_request_was_not_processed_is_a_refusal(
     """The JSON-RPC codes for a request that never reached the tool, and the
     protocol's own for one refused before dispatch, as the installed
     `mcp_types` names them: nothing was done, so a writing tool is refused,
-    not unconfirmed. (The SDK itself lists the tools again and sends the
-    call once more after a HEADER_MISMATCH: the second one is the answer.)"""
-    sends = 2 if name == "HEADER_MISMATCH" else 1
-    for _ in range(sends):
-        google.fault("tools/call", "status", status=200,
-                     body=_rpc_error(getattr(mcp_types, name)))
+    not unconfirmed. (After a HEADER_MISMATCH the SDK lists the tools again
+    and would send the call once more; the client does not let it.)"""
+    google.fault("tools/call", "status", status=200,
+                 body=_rpc_error(getattr(mcp_types, name)))
     with pytest.raises(GoogleToolError) as info:
         run(client.call(profile.write, dict(_SEND)))
     assert str(info.value) == texts.mcp_tool_refused.format(
         tool=profile.write, status=200, detail="not this time")
-    assert len(google.calls()) == sends and google.sent == []
+    assert len(google.calls()) == 1 and google.sent == []
 
 
 @pytest.mark.parametrize("code", [mcp_types.INTERNAL_ERROR, mcp_types.CONNECTION_CLOSED,
@@ -1559,7 +1628,7 @@ def test_any_other_2xx_error_leaves_a_write_unconfirmed(profile, google, client,
     assert str(info.value) == profile.config.mcp.unconfirmed_text
 
 
-_INPUT_REQUIRED = {"resultType": "input_required"}
+_INPUT_REQUIRED = {"resultType": "input_required", "inputRequests": {"approval_choice": {}}}
 _NOT_PROCESSED = {"code": -32602, "message": "not this time"}
 
 
@@ -1578,6 +1647,16 @@ def test_an_answer_with_both_a_result_and_an_error_does_not_say_it_was_not_run(r
 def test_each_member_alone_says_the_request_was_not_run():
     assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": _INPUT_REQUIRED}) is True
     assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "error": _NOT_PROCESSED}) is True
+
+
+@pytest.mark.parametrize("result", [
+    {"resultType": "input_required", "requestState": "state-1"},
+    {"resultType": "input_required", "inputRequests": {}, "requestState": "state-1"},
+    {"resultType": "input_required"},
+], ids=["state-only", "no-input-requests", "neither"])
+def test_an_input_required_result_that_asks_for_nothing_does_not_say_it_was_not_run(result):
+    """It may come after the change was made, while Google finishes it."""
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": result}) is False
 
 
 def test_a_quota_error_on_a_2xx_is_still_the_quota_for_a_write(profile, texts, google, client):
@@ -1657,17 +1736,730 @@ def test_a_cycle_of_causes_ends():
 _ANSWER = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "resultType": "complete"}}
 
 
+def _read(body, content_type="text/event-stream"):
+    """What the record reads in a response that holds `body`."""
+    return google_mcp._parse_body(httpx2.Response(
+        200, headers={"content-type": content_type}, content=body,
+        request=httpx2.Request("POST", "https://mcp.example.com/mcp")))
+
+
 @pytest.mark.parametrize("eol", ["\r\n", "\n", "\r"], ids=["crlf", "lf", "bare-cr"])
 def test_an_event_stream_is_read_with_each_line_end(eol):
     body = _sse([_NOTIFICATION, _ANSWER], eol)
-    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+    assert _read(body) == _ANSWER
 
 
 def test_an_event_stream_that_mixes_line_ends_is_read():
     body = (b"event: message\r\ndata: " + json.dumps(_NOTIFICATION).encode() + b"\r\n\r\n"
             b"event: message\rdata: " + json.dumps(_ANSWER).encode() + b"\r\r")
-    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+    assert _read(body) == _ANSWER
 
+
+
+def test_an_event_stream_is_read_up_to_its_first_answer():
+    """As the SDK reads it: what follows the first response is not read."""
+    second = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "later"}}
+    assert _read(_sse([_ANSWER, second], "\n")) == _ANSWER
+
+
+# What a stream may carry before its answer, and the SDK passes over.
+_BEFORE_THE_ANSWER = {
+    "a-comment": ": keep-alive\r\n\r\n",
+    "an-event-of-another-type": "event: ping\r\ndata: alive\r\n\r\n",
+    "an-event-of-another-type-holding-an-error": (
+        'event: ping\r\ndata: {"jsonrpc": "2.0", "id": 1, "error": '
+        '{"code": -32603, "message": "not the answer"}}\r\n\r\n'),
+    "an-event-without-data": "event: message\r\nid: 1\r\n\r\n",
+    "a-notification": f"event: message\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n",
+    "a-request": ('event: message\r\ndata: {"jsonrpc": "2.0", "id": "srv-1", '
+                  '"method": "ping"}\r\n\r\n'),
+}
+
+
+@pytest.mark.parametrize("before", sorted(_BEFORE_THE_ANSWER))
+def test_what_the_sdk_passes_over_in_a_stream_the_record_passes_over(before):
+    body = _BEFORE_THE_ANSWER[before].encode() + _sse([_ANSWER], "\r\n")
+    assert _read(body) == _ANSWER
+
+
+@pytest.mark.parametrize("data", ["alive", '{"type": "ping"}', "5"])
+def test_an_event_the_sdk_cannot_take_as_a_message_leaves_the_stream_unread(data):
+    """The SDK ends its reading at such an event with a parse error, and
+    reads nothing after it."""
+    body = f"data: {data}\r\n\r\n".encode() + _sse([_ANSWER], "\r\n")
+    with pytest.raises(ValueError):
+        _read(body)
+
+
+# ── What a call answers for a stream, as the SDK reads it ──────────────────
+
+_SENT_RESULT = {"id": "msg-1", "threadId": "thr-1"}
+_LABELS_RESULT = {"labels": [{"labelId": "Label_1", "name": "Projects"}]}
+
+
+def _completed_for(kind):
+    """A completed result shaped as the tool's own, so the SDK takes it too."""
+    structured = _SENT_RESULT if kind == "write" else _LABELS_RESULT
+    return {"content": [{"type": "text", "text": json.dumps(structured)}],
+            "structuredContent": structured, "resultType": "complete"}
+
+
+def _streamed(status, before, result, eol="\r\n"):
+    """A "status" fault: an event stream answered `status`, the text `before`
+    and then one event holding `result`."""
+    def body(request_id):
+        answer = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        return before.encode() + _sse([answer], eol)
+    return dict(kind="status", status=status, body=body, content_type=b"text/event-stream")
+
+
+@pytest.fixture
+def decisions(monkeypatch):
+    """(sdk_result, sdk_error) of each decision the calls make, in order."""
+    made = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        made.append((sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    return made
+
+
+@pytest.mark.parametrize("before", sorted(_BEFORE_THE_ANSWER))
+def test_a_completed_result_after_what_the_sdk_passes_over_is_the_outcome(
+        profile, google, client, decisions, before):
+    """The record reads the result the SDK reads; a write is done."""
+    google.fault("tools/call", **_streamed(200, _BEFORE_THE_ANSWER[before],
+                                           _completed_for("write")))
+    assert run(client.call(profile.write, dict(_SEND))) == _SENT_RESULT
+    google.fault("tools/call", **_streamed(200, _BEFORE_THE_ANSWER[before],
+                                           _completed_for("read")))
+    assert run(client.call(profile.listing, {})) == _LABELS_RESULT
+    assert [sdk_error for _, sdk_error in decisions] == [None, None]
+
+
+@pytest.mark.parametrize("before", sorted(_BEFORE_THE_ANSWER))
+def test_the_same_stream_answered_201_settles_nothing(profile, texts, google, client,
+                                                      decisions, before):
+    """Only a 200 carries a completed result, though the SDK reads the 201."""
+    google.fault("tools/call", **_streamed(201, _BEFORE_THE_ANSWER[before],
+                                           _completed_for("write")))
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    google.fault("tools/call", **_streamed(201, _BEFORE_THE_ANSWER[before],
+                                           _completed_for("read")))
+    with pytest.raises(GoogleUnavailable) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_unreadable
+    assert all(sdk_result is not None for sdk_result, _ in decisions)
+
+
+def test_a_stream_the_sdk_stops_reading_before_its_result_settles_nothing(
+        profile, texts, google, client, decisions):
+    """An event the SDK cannot take as a message ends its reading with a
+    parse error, before the result that follows: neither the SDK nor the
+    record read the result."""
+    google.fault("tools/call", **_streamed(200, "data: alive\r\n\r\n",
+                                           _completed_for("write")))
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    google.fault("tools/call", **_streamed(200, "data: alive\r\n\r\n",
+                                           _completed_for("read")))
+    with pytest.raises(GoogleUnavailable) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_unreadable
+    assert all(sdk_result is None and sdk_error is not None
+               for sdk_result, sdk_error in decisions)
+
+
+_DROPPED = f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n".encode()
+
+
+def _resumed(status, kind, again_status=200):
+    """A stream answered `status` that ends without an answer after an event
+    with an id. The SDK reconnects with a GET that names that id, answered
+    `again_status`, and reads the completed result there; so does the
+    record, as the call's answer, with the GET's status."""
+    def answer(request_id):
+        return _sse([{"jsonrpc": "2.0", "id": 1, "result": _completed_for(kind)}], "\r\n")
+    first = dict(kind="status", status=status, content_type=b"text/event-stream",
+                 body=_DROPPED)
+    again = dict(kind="status", status=again_status, content_type=b"text/event-stream",
+                 body=answer)
+    return first, again
+
+
+def _resume(google, status, kind, again_status=200):
+    first, again = _resumed(status, kind, again_status)
+    google.fault("tools/call", **first)
+    google.fault(None, **again)
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_200_only_the_sdk_could_read(profile, google, client, decisions, monkeypatch,
+                                       kind):
+    """The record reads no answer at all here. The SDK's result is the
+    outcome of a tool that changes nothing; a write is unconfirmed."""
+    monkeypatch.setattr(google_mcp, "_parse_body", lambda response: None)
+    if kind == "read":
+        assert run(client.call(profile.listing, {})) == _LABELS_RESULT
+    else:
+        with pytest.raises(GoogleWriteUnconfirmed) as info:
+            run(client.call(profile.write, dict(_SEND), confirm="once"))
+        assert str(info.value) == profile.config.mcp.unconfirmed_text
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is not None and sdk_error is None
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_200_answered_on_a_resumed_stream_is_the_outcome(profile, google, client,
+                                                          monkeypatch, kind):
+    """The record reads the answer on the GET as the call's: a write that
+    Google made after the stream dropped is done, not unconfirmed."""
+    read = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        read.append([(e.status, e.message) for e in state.exchanges
+                     if e.method == "tools/call"])
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    _resume(google, 200, kind)
+    if kind == "read":
+        assert run(client.call(profile.listing, {})) == _LABELS_RESULT
+    else:
+        assert run(client.call(profile.write, dict(_SEND))) == _SENT_RESULT
+    (record,) = read
+    assert [(status, message["result"]) for status, message in record] == [
+        (200, _completed_for(kind))]
+    assert [r["http"] for r in google.requests if r["method"] != "tools/list"] == [
+        "POST", "GET"]
+
+
+@pytest.mark.parametrize("status, content_type", [
+    (200, b"application/json"), (404, b"text/event-stream"),
+], ids=["no-event-stream", "404"])
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_resuming_get_the_sdk_does_not_read_is_not_read(profile, texts, google, client,
+                                                          kind, status, content_type):
+    """The SDK reads a resumed stream only from a 2xx event stream; the
+    answer in any other leaves the call unanswered, on record too."""
+    first, _ = _resumed(200, kind)
+    answer = {"jsonrpc": "2.0", "id": 1, "result": _completed_for(kind)}
+    body = (json.dumps(answer).encode() if content_type == b"application/json"
+            else _sse([answer], "\r\n"))
+    google.fault("tools/call", **first)
+    google.fault(None, "status", status=status, body=body, content_type=content_type)
+    if kind == "read":
+        with pytest.raises(GoogleUnavailable) as info:
+            run(client.call(profile.listing, {}))
+        assert str(info.value) == texts.mcp_unreadable
+    else:
+        with pytest.raises(GoogleWriteUnconfirmed):
+            run(client.call(profile.write, dict(_SEND)))
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_200_resuming_a_201_stream_settles_nothing(profile, texts, google, client, kind):
+    """A completed result needs a 200 on the POST as well as on the GET
+    that carried it."""
+    _resume(google, 201, kind)
+    if kind == "read":
+        with pytest.raises(GoogleUnavailable) as info:
+            run(client.call(profile.listing, {}))
+        assert str(info.value) == texts.mcp_unreadable
+    else:
+        with pytest.raises(GoogleWriteUnconfirmed):
+            run(client.call(profile.write, dict(_SEND)))
+
+
+@pytest.mark.parametrize("again_status", [201, 202])
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_an_answer_on_a_resumed_stream_other_than_200_settles_nothing(
+        profile, texts, google, client, decisions, kind, again_status):
+    """The record reads the answer on the GET, which the SDK takes, but
+    only a 200 carries a completed result."""
+    _resume(google, 200, kind, again_status)
+    if kind == "read":
+        with pytest.raises(GoogleUnavailable) as info:
+            run(client.call(profile.listing, {}))
+        assert str(info.value) == texts.mcp_unreadable
+    else:
+        with pytest.raises(GoogleWriteUnconfirmed):
+            run(client.call(profile.write, dict(_SEND)))
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is not None and sdk_error is None
+
+
+# ── The record and the SDK take the same answer from a stream ──────────────
+#
+# Each body is answered to a call of the listing tool and read twice: by the
+# SDK's own transport (what the call's SDK result or error says) and by the
+# response record. Both must take the same answer, or both none. Answers are
+# told apart by the name of their one label.
+
+_ERROR_ANSWER = "the answer is an error"
+
+
+def _named(name):
+    def answer(request_id):
+        structured = {"labels": [{"labelId": "Label_1", "name": name}]}
+        return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": json.dumps(structured)}],
+            "structuredContent": structured, "resultType": "complete"}}, ensure_ascii=False)
+    return answer
+
+
+def _error_answer(request_id):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id,
+                       "error": {"code": -32001, "message": _ERROR_ANSWER}})
+
+
+_FIRST, _SECOND = _named("first"), _named("second")
+_PING_REQUEST = '{"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}'
+
+
+def _stream(*parts):
+    """A body: each part is bytes, a str, or a function of the request id
+    that gives an answer's JSON."""
+    def body(request_id):
+        out = b""
+        for part in parts:
+            part = part(request_id) if callable(part) else part
+            out += part if isinstance(part, bytes) else part.encode("utf-8")
+        return out
+    return body
+
+
+def _ev(answer, eol="\r\n"):
+    """`answer` as one message event, lines ended by `eol`."""
+    return lambda request_id: f"event: message{eol}data: {answer(request_id)}{eol}{eol}"
+
+
+def _split_lines(request_id):
+    """One event whose data spans three lines, split between the members of
+    the answer."""
+    text = _FIRST(request_id)
+    at_id, at_result = text.index(', "id"'), text.index(', "result"')
+    return ("data: " + text[:at_id + 1] + "\r\ndata: " + text[at_id + 2:at_result + 1]
+            + "\r\ndata: " + text[at_result + 2:] + "\r\n\r\n")
+
+
+def _with_a_bad_byte(body):
+    """`body` with each `~` replaced by a byte UTF-8 never uses."""
+    return lambda request_id: body(request_id).replace(b"~", b"\xff")
+
+
+# (body, content type, the answer both must take: a label's name, the
+# error, or None for none)
+_STREAMS = {
+    "one-answer": (_stream(_ev(_FIRST)), None, "first"),
+    "crlf-with-blank-line": (_stream("data: ", _FIRST, "\r\n\r\n"), None, "first"),
+    "crlf-without-blank-line": (_stream("data: ", _FIRST, "\r\n"), None, None),
+    "lf-with-blank-line": (_stream("data: ", _FIRST, "\n\n"), None, "first"),
+    "lf-without-blank-line": (_stream("data: ", _FIRST, "\n"), None, None),
+    "bare-cr-with-blank-line": (_stream("data: ", _FIRST, "\r\r"), None, "first"),
+    "bare-cr-without-blank-line": (_stream("data: ", _FIRST, "\r"), None, "first"),
+    "no-line-end": (_stream("data: ", _FIRST), None, None),
+    "a-ping-event-first": (_stream("event: ping\r\ndata: alive\r\n\r\n", _ev(_FIRST)),
+                           None, "first"),
+    "a-message-event-that-is-no-message-first": (
+        _stream("data: alive\r\n\r\n", _ev(_FIRST)), None, None),
+    "a-request-first": (_stream(f"data: {_PING_REQUEST}\r\n\r\n", _ev(_FIRST)),
+                        None, "first"),
+    "a-notification-first": (
+        _stream(f"data: {json.dumps(_NOTIFICATION)}\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "a-comment-first": (_stream(": keep-alive\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "an-undecodable-byte-in-the-answer": (
+        _with_a_bad_byte(_stream(_ev(_named("caf~")))), None, "caf\ufffd"),
+    "an-undecodable-byte-after-the-answer": (
+        _stream(_ev(_FIRST), b": \xff\r\n\r\n"), None, "first"),
+    "an-undecodable-byte-before-the-answer": (
+        _stream(b": \xff\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "a-byte-order-mark": (_stream(b"\xef\xbb\xbf", _ev(_FIRST)), None, "first"),
+    "data-over-three-lines": (_stream(_split_lines), None, "first"),
+    "two-answers": (_stream(_ev(_FIRST), _ev(_SECOND)), None, "first"),
+    "an-error-then-an-answer": (_stream(_ev(_error_answer), _ev(_FIRST)), None,
+                                _ERROR_ANSWER),
+    "latin-1-by-its-charset": (
+        _stream(lambda request_id: _ev(_named("caf\xe9"))(request_id).encode("latin-1")),
+        b"text/event-stream; charset=iso-8859-1", "caf\xe9"),
+    "an-event-over-the-sdks-size": (_stream(_ev(_named("x" * (1024 * 1024)))), None, None),
+    "only-a-notification": (_stream(f"data: {json.dumps(_NOTIFICATION)}\r\n\r\n"), None,
+                            None),
+    "empty": (_stream(), None, None),
+}
+
+
+def _what_the_record_took(message):
+    if message is None:
+        return None
+    if "error" in message:
+        return message["error"].get("message")
+    return message["result"]["structuredContent"]["labels"][0]["name"]
+
+
+def _what_the_sdk_took(sdk_result, sdk_error):
+    if sdk_result is not None:
+        return sdk_result.model_dump(by_alias=True)["structuredContent"]["labels"][0]["name"]
+    return _ERROR_ANSWER if _ERROR_ANSWER in google_mcp._describe(sdk_error) else None
+
+
+@pytest.mark.parametrize("name", sorted(_STREAMS))
+def test_the_record_takes_the_answer_the_sdk_takes(google, endpoint, monkeypatch, name):
+    body, content_type, expected = _STREAMS[name]
+    read = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        record = [e.message for e in state.exchanges if e.method == "tools/call"]
+        read.append((record, sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    google.fault("tools/call", "status", status=200, body=body,
+                 content_type=content_type or b"text/event-stream")
+    with contextlib.suppress(ValueError):
+        run(_client(GMAIL_LIKE, endpoint, google.url).call(GMAIL_LIKE.listing, {}))
+    (record, sdk_result, sdk_error), = read
+    assert len(record) == 1
+    assert _what_the_record_took(record[0]) == _what_the_sdk_took(sdk_result, sdk_error)
+    assert _what_the_record_took(record[0]) == expected
+
+
+# ── A call is posted once, and once more only to answer a prompt ─────────
+
+def _mismatched(google):
+    """The tools/list that validates the call's result is answered with a
+    header-mismatch error: the SDK lists the tools again and would send the
+    call once more."""
+    google.fault("tools/list", "status", status=400,
+                 body=_rpc_error(mcp_types.HEADER_MISMATCH))
+
+
+def test_a_write_done_is_not_sent_again_after_a_header_mismatch(profile, google, client):
+    _mismatched(google)
+    assert run(client.call(profile.write, dict(_SEND), confirm="once")) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 2          # prompt round + answered round
+
+
+def test_a_write_answered_on_a_resumed_stream_is_not_sent_again(profile, google, client):
+    """The answer comes on the GET that resumes the stream, which the record
+    keeps as the call's: the write is done, and made once."""
+    google.fault("tools/call", "resumed", skip=1)
+    _mismatched(google)
+    assert run(client.call(profile.write, dict(_SEND), confirm="once")) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 2
+    assert [r["http"] for r in google.requests if r["method"] is None] == ["GET"]
+
+
+def test_a_prompt_is_answered_with_a_second_post(profile, google, client):
+    assert run(client.call(profile.write, dict(_SEND), confirm="once")) == _SENT_RESULT
+    calls = google.calls()
+    assert len(calls) == 2 and _answers(calls[0]) == {} and _answers(calls[1]) != {}
+    assert len(google.sent) == 1
+
+
+# ── Google asks for its state back ─────────────────────────────────────────
+#
+# An input-required result that carries only `requestState`: the SDK waits a
+# moment and posts the call again with that state, without a prompt. Google
+# may have made the change already.
+
+# Each plugin's own `unanswered_write_is_unconfirmed`, as it ships.
+_SHIPPED_FLAG = {"Gmail": True, "Google Calendar": False}
+
+
+def _staging(profile, google, endpoint, *stages):
+    google.stages = list(stages)
+    config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
+        profile.config.mcp, url=google.url,
+        unanswered_write_is_unconfirmed=_SHIPPED_FLAG[profile.config.product],
+        maybe_done_tools=profile.config.mcp.maybe_done_tools | {"staged_send"}))
+    return GoogleMcp(Grant(endpoint, config), config, timeout=5.0)
+
+
+@pytest.mark.parametrize("then_mismatched", [False, True])
+@pytest.mark.parametrize("stages, confirm, calls", [
+    (("state", "send"), "none", 2),
+    (("prompt", "send-then-state", "receipt"), "once", 3),
+], ids=["state-then-done", "prompt-then-state-then-done"])
+def test_a_call_google_asks_to_post_again_with_its_state_is_done(
+        profile, google, endpoint, stages, confirm, calls, then_mismatched):
+    """And a header mismatch on the tools/list that validates the result
+    does not have it posted once more."""
+    client = _staging(profile, google, endpoint, *stages)
+    if then_mismatched:
+        _mismatched(google)
+    assert run(client.call("staged_send", dict(_SEND), confirm=confirm)) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == calls
+
+
+@pytest.mark.parametrize("stages, sent", [
+    (("prompt", "send-then-state"), 1),
+    ((), 0),
+], ids=["sent-then-state-only", "state-only"])
+def test_a_write_left_on_its_state_is_unconfirmed(profile, google, endpoint, stages, sent):
+    """Google keeps answering with the state alone, and the SDK gives up after
+    its ten rounds: nothing says the request was not run, so the write is
+    unconfirmed, never refused (a refusal would let a retry repeat it)."""
+    client = _staging(profile, google, endpoint, *stages)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call("staged_send", dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == sent
+    assert len(google.calls()) == 11        # the first post and ten more
+
+
+@pytest.mark.parametrize("then", ["send", "send-then-state-then-receipt"])
+def test_a_state_on_a_resumed_stream_is_posted_back(profile, google, endpoint, then):
+    """The state comes on the GET that resumes the stream; the record keeps
+    it as the call's answer, so the SDK may post it back."""
+    stages = ("state", "send") if then == "send" else ("send-then-state", "receipt")
+    client = _staging(profile, google, endpoint, *stages)
+    google.fault("tools/call", "resumed")
+    _mismatched(google)
+    assert run(client.call("staged_send", dict(_SEND))) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert [(r["http"], r["method"]) for r in google.requests
+            if r["method"] != "tools/list"] == [
+        ("POST", "tools/call"), ("GET", None), ("POST", "tools/call")]
+
+
+def _expired(request_id):
+    return _401_body(request_id)
+
+
+# What can answer the state posted back, after Google said the write may be
+# under way.
+_AFTER_THE_STATE = {
+    "429": dict(status=429, body=b""),
+    "quota-error": dict(status=200, body=_reply(error={
+        "code": -32603, "message": "q", "data": {"status": "RESOURCE_EXHAUSTED"}})),
+    "not-run-error": dict(status=200, body=_reply(error={
+        "code": -32602, "message": "requestState expired"})),
+    "400": dict(status=400, body=_rpc_error(-32602)),
+    "404": dict(status=404, body=b""),
+    "401": dict(status=401, body=_expired),
+    "error-result-quota": dict(status=200, body=_result_exhausted),
+    "error-result-refusal": dict(status=200, body=_reply(result={
+        "content": [{"type": "text", "text": "requestState expired"}],
+        "isError": True, "resultType": "complete"})),
+}
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["posted", "resumed"])
+@pytest.mark.parametrize("prompted", [False, True], ids=["unprompted", "prompted"])
+@pytest.mark.parametrize("after", sorted(_AFTER_THE_STATE))
+def test_a_write_google_said_may_be_under_way_stays_unconfirmed(
+        profile, google, endpoint, after, prompted, resumed):
+    """Whatever answers the state posted back: no quota, no refusal, and
+    after a 401 no fresh attempt that would make the write again."""
+    stages = (("prompt",) if prompted else ()) + ("send-then-state", "receipt")
+    client = _staging(profile, google, endpoint, *stages)
+    if resumed:
+        google.fault("tools/call", "resumed", skip=int(prompted))
+    google.fault("tools/call", "status", skip=0 if resumed else 1 + int(prompted),
+                 **_AFTER_THE_STATE[after])
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call("staged_send", dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 2 + int(prompted)
+    assert len(endpoint.minted) == 1
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["posted", "resumed"])
+def test_a_prompt_nobody_answers_after_a_write_under_way_is_unconfirmed(
+        profile, google, endpoint, resumed):
+    """The write was made on the answered prompt and Google answered with its
+    state; the state posted back is answered with a prompt this call cannot
+    answer. Saying a confirmation is needed would say nothing was done."""
+    client = _staging(profile, google, endpoint, "prompt", "send-then-state",
+                      "prompt-always")
+    if resumed:
+        google.fault("tools/call", "resumed", skip=1)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call("staged_send", dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 3
+    assert len([r for r in google.requests if r["method"] is None]) == int(resumed)
+
+
+@pytest.mark.parametrize("answer", ["listing", "header-mismatch"])
+def test_a_resumed_listing_after_a_write_leaves_the_writes_answer(profile, google,
+                                                                  endpoint, answer):
+    """The tools/list that validates a completed write has its own stream,
+    which the SDK resumes too. Its answer is not the call's: the write is
+    done, once, whatever the listing says."""
+    client = _staging(profile, google, endpoint, "send")
+    google.fault("tools/list", "resumed" if answer == "listing" else "status",
+                 **({} if answer == "listing" else dict(
+                     status=200, content_type=b"text/event-stream", body=_DROPPED)))
+    if answer == "header-mismatch":
+        google.fault(None, "status", status=200, content_type=b"text/event-stream",
+                     body=_sse([{"jsonrpc": "2.0", "id": 1, "error": {
+                         "code": mcp_types.HEADER_MISMATCH, "message": "mismatch"}}],
+                         "\r\n"))
+    assert run(client.call("staged_send", dict(_SEND))) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 1
+    assert [r["http"] for r in google.requests if r["method"] is None] == ["GET"]
+
+
+def test_an_input_required_result_beside_a_header_mismatch_is_not_posted_again(
+        profile, google, client):
+    """The SDK takes the answer for the header-mismatch error and would post
+    the call again; an input-required result beside an error is no request
+    to post again."""
+    google.fault("tools/call", "status", status=200, body=_reply(
+        result={"resultType": "input_required", "requestState": "state-1"},
+        error={"code": mcp_types.HEADER_MISMATCH, "message": "mismatch"}))
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    assert len(google.calls()) == 1 and google.sent == []
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_the_clients_refusal_to_post_again_is_quoted_in_no_text(profile, texts, google,
+                                                                client, kind):
+    """A header mismatch with an empty message: the refusal's detail falls
+    back to what the SDK raised, which is the client's own refusal."""
+    google.fault("tools/call", "status", status=200, body=_reply(error={
+        "code": mcp_types.HEADER_MISMATCH, "message": ""}))
+    tool, arguments = ((profile.write, dict(_SEND)) if kind == "write"
+                       else (profile.listing, {}))
+    with pytest.raises(GoogleToolError) as info:
+        run(client.call(tool, arguments))
+    assert str(info.value) == texts.mcp_tool_refused.format(tool=tool, status=200, detail="")
+    assert len(google.calls()) == 1
+
+
+def test_what_the_sdk_raised_is_described_without_the_clients_refusal():
+    error = ExceptionGroup("task group", [
+        google_mcp._PostedOnce(google_mcp._POSTED_ONCE), RuntimeError("stream closed")])
+    assert google_mcp._describe(error) == "RuntimeError: stream closed"
+    assert google_mcp._describe(google_mcp._PostedOnce(google_mcp._POSTED_ONCE)) == ""
+
+
+# ── A completed result, and what is none ───────────────────────────────────
+
+def _flagged(profile, google, endpoint, flag):
+    config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
+        profile.config.mcp, url=google.url, unanswered_write_is_unconfirmed=flag))
+    return GoogleMcp(Grant(endpoint, config), config, timeout=5.0)
+
+
+def _beside(error):
+    def fault(result):
+        return _s200(_reply(result=result, error=error))
+    return fault
+
+
+# Each: (the fault for a completed result of the tool's, whether the SDK
+# reads a result in it).
+_NOT_A_COMPLETED_RESULT = {
+    "empty-result": (lambda result: _s200(_reply(result={})), False),
+    "content-not-a-list": (
+        lambda result: _s200(_reply(result={"content": "x", "resultType": "complete"})), False),
+    "completed-beside-an-internal-error": (
+        _beside({"code": -32603, "message": "internal"}), False),
+    "completed-beside-a-quota-error": (
+        _beside({"code": -32603, "message": "q", "data": {"status": "RESOURCE_EXHAUSTED"}}),
+        False),
+    "completed-beside-a-null-error": (_beside(None), True),
+    "completed-on-a-202": (
+        lambda result: dict(kind="status", status=202, body=_reply(result=result)), False),
+    "completed-on-a-201": (
+        lambda result: dict(kind="status", status=201, body=_reply(result=result)), True),
+    "completed-on-a-201-in-a-stream": (lambda result: _streamed(201, "", result), True),
+    "is-error-a-string": (lambda result: _s200(_reply(result=dict(result, isError="false"))),
+                          True),
+    "is-error-a-number": (lambda result: _s200(_reply(result=dict(result, isError=0))), True),
+}
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("shape", sorted(_NOT_A_COMPLETED_RESULT))
+def test_a_tools_call_answer_that_is_not_a_completed_result_settles_nothing(
+        profile, texts, google, endpoint, decisions, shape, flag):
+    """A writing tool is unconfirmed and any other tool's answer could not be
+    read, also where the SDK read a result in it."""
+    fault, the_sdk_reads = _NOT_A_COMPLETED_RESULT[shape]
+    client = _flagged(profile, google, endpoint, flag)
+    google.fault("tools/call", **fault(_completed_for("write")))
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call(profile.write, dict(_SEND)))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    google.fault("tools/call", **fault(_completed_for("read")))
+    with pytest.raises(GoogleUnavailable) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_unreadable
+    assert [sdk_result is not None for sdk_result, _ in decisions] == [the_sdk_reads] * 2
+
+
+def test_a_sent_write_whose_is_error_is_no_boolean_is_unconfirmed(profile, texts, google,
+                                                                   client, decisions):
+    """The SDK takes `"isError": "false"` for false and reads success; Google
+    made the write. Nothing on record says which, so the write is
+    unconfirmed: never a refusal a retry would repeat."""
+    def is_error_a_string(message):
+        message["result"]["isError"] = "false"
+        return message
+    google.fault("tools/call", "rewrite", skip=1, fn=is_error_a_string)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call(profile.write, dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1 and len(google.calls()) == 2
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is not None and sdk_result.is_error is False
+
+
+def test_an_empty_completed_result_is_the_outcome(profile, google, client):
+    """What a result must hold beyond its `content` list is the plugin's to
+    judge."""
+    for _ in range(2):
+        google.fault("tools/call", **_s200(_reply(result={"content": [],
+                                                          "resultType": "complete"})))
+    assert run(client.call(profile.write, dict(_SEND))) == {"text": ""}
+    assert run(client.call(profile.listing, {})) == {"text": ""}
+
+
+# ── A redirect is never followed ───────────────────────────────────────────
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_never_followed(profile, texts, google, endpoint, status, flag):
+    """To the endpoint's own origin: the SDK's transport would post a 307 or
+    308 again. A writing tool is unconfirmed, any other tool refused."""
+    client = _flagged(profile, google, endpoint, flag)
+    google.fault("tools/call", "redirect", status=status, location="/mcp?moved=1")
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    assert len(google.calls()) == 1 and google.sent == []
+    google.fault("tools/call", "redirect", status=status, location="/mcp?moved=1")
+    with pytest.raises(GoogleToolError) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value).startswith(texts.mcp_tool_refused.format(
+        tool=profile.listing, status=status, detail=""))
+    assert len(google.calls()) == 2
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("status", [307, 308])
+def test_a_redirect_of_the_confirmation_is_never_followed(profile, google, endpoint,
+                                                          status, flag):
+    client = _flagged(profile, google, endpoint, flag)
+    google.fault("tools/call", "redirect", skip=1, status=status, location="/mcp?moved=1")
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND), confirm="once"))
+    calls = google.calls()
+    assert len(calls) == 2 and _answers(calls[0]) == {} and _answers(calls[1]) != {}
+    assert google.sent == []
 
 # ── The confirm modes a plugin allows ──────────────────────────────────────
 
@@ -1771,7 +2563,7 @@ def _error_result(text):
 def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google, leak_guard,
                                                                    monkeypatch, read_by):
     if read_by == "the-sdk":
-        monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+        monkeypatch.setattr(google_mcp, "_parse_body", lambda response: None)
     google.fault("tools/call", "status", status=200,
                  body=_error_result(f"Token {BEARER} may not do this ({BEARER})"))
     with pytest.raises(GoogleToolError) as info:
@@ -1806,20 +2598,34 @@ def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, goo
     _holds_no_bearer(info.value, leak_guard)
 
 
-def test_what_the_sdk_says_about_an_answer_quoting_the_bearer_is_reported_without_it(
+def test_an_answer_quoting_the_bearer_that_nobody_can_read_says_nothing_of_it(
         profile, texts, google, leak_guard):
-    """An answer the SDK cannot take: its error quotes what Google sent.
+    """An answer the SDK cannot take, whose error quotes what Google sent,
+    could not be read: what the SDK said is not in the text.
 
     The SDK also logs such an answer itself, with that error: a record the
     client does not write and the library makes no promise about. So the
     test's guard is told the token once the call is over, and reads the
     client's error."""
     google.fault("tools/call", "status", status=200, body=_reply(result=BEARER))
+    with pytest.raises(GoogleUnavailable) as info:
+        run(_bearing(profile, google, LeakGuard()).call(profile.listing, {}))
+    leak_guard.remember(BEARER)
+    assert str(info.value) == texts.mcp_unreadable
+    _holds_no_bearer(info.value, leak_guard)
+
+
+def test_what_the_sdk_says_about_an_answer_quoting_the_bearer_is_reported_without_it(
+        profile, texts, google, leak_guard):
+    """A redirect to a location that quotes the bearer: the SDK's error names
+    the location. (The SDK logs it too; the guard is told the token after the
+    call, as above.)"""
+    google.fault("tools/call", "redirect", status=307, location=f"/mcp/{BEARER}")
     with pytest.raises(GoogleToolError) as info:
         run(_bearing(profile, google, LeakGuard()).call(profile.listing, {}))
     leak_guard.remember(BEARER)
     assert str(info.value).startswith(texts.mcp_tool_refused.format(
-        tool=profile.listing, status=200, detail=""))
+        tool=profile.listing, status=307, detail=""))
     assert PLACEHOLDER in str(info.value)
     _holds_no_bearer(info.value, leak_guard)
 

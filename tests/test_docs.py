@@ -1146,16 +1146,14 @@ def test_the_update_to_0_20_0_asks_for_no_new_sign_in():
 
 def test_the_newest_update_note_is_for_the_version_the_manifest_states():
     """The plugin's version is stated in the manifest and in the heading of
-    the newest note; the note names the library release the plugin carries."""
+    the newest note; the note of 0.20.0 names the library release it carried
+    (the release carried now: test_the_plugin_carries_release_0_3_0)."""
     import json
 
-    import casa_google_signin
     readme = _read(README)
     newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
     manifest = json.loads(_read(".claude-plugin", "plugin.json"))
-    assert newest == manifest["version"] == "0.21.0"
-    assert casa_google_signin.__version__ == "0.2.0"
-    assert _read("server", "casa_google_signin", "VERSION").strip() == "0.2.0"
+    assert newest == manifest["version"] == "0.21.1"
     assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
 
 
@@ -1321,3 +1319,63 @@ def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():
     assert "waits up to 5 seconds for a sign-in step that is running in another session" in uninstalling
     assert "A complete report lists no files" in uninstalling
     assert "Deleted attachments" not in text
+
+
+# ── 0.21.1: release 0.3.0 of the sign-in library ───────────────────────────
+
+def _updating_to_0_21_1():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.21.1")
+    return readme[start:readme.index("#### Updating to 0.21.0", start)]
+
+
+def test_the_plugin_carries_release_0_3_0():
+    import casa_google_signin
+    assert casa_google_signin.__version__ == "0.3.0"
+    assert _read("server", "casa_google_signin", "VERSION").strip() == "0.3.0"
+    assert "carries release 0.3.0 of the sign-in library" in _updating_to_0_21_1()
+
+
+def test_the_update_to_0_21_1_asks_for_no_new_sign_in():
+    """Nothing on disk changes in library 0.3.0: the note says so, sends
+    nobody to `setup_gmail`, and leaves an install before 0.21.0 to the
+    0.21.0 note."""
+    section = " ".join(_updating_to_0_21_1().split())
+    assert ("**No new sign-in is needed when it replaces 0.19.0 or later, and nothing on "
+            "disk changes**") in section
+    assert "An install on a version before 0.21.0 also follows *Updating to 0.21.0* below" in section
+    for asked in ("needs one new sign-in", "setup_gmail", "Open the link", "grant access",
+                  "re-authoriz", "reauthoriz", "sign in again"):
+        assert asked not in section, asked
+
+
+def test_readme_names_the_changes_of_0_21_1():
+    """Each change of 0.21.1 has its sentence under "Updating to 0.21.1",
+    and the messages quoted there are the ones the code says;
+    tests/test_changed_in_0_21_1.py holds the test of two of them."""
+    section = " ".join(_updating_to_0_21_1().split())
+    for phrase in ("A send or a change whose answer does not settle it is reported unconfirmed "
+                   "in more cases",
+                   "only a plain completed result settles the call",
+                   "the string `\"false\"`",
+                   "a send answers `sent_unconfirmed` and keeps a pending receipt",
+                   "A send or change that may have run is never reported as refused or over "
+                   "the request limit",
+                   "a result on HTTP 201 or 202",
+                   "only when its status is exactly `RESOURCE_EXHAUSTED`",
+                   "An HTTP 429, and an error result whose text names `RESOURCE_EXHAUSTED`, "
+                   "are still the request limit",
+                   "No call is posted twice",
+                   "the tool listing that checks the result of a send already made",
+                   "a header-mismatch error answered to the call itself is a refusal",
+                   "Redirects are not followed",
+                   "a 307 or 308 redirect to the same server",
+                   "A read whose answer could not be understood says so",
+                   "a send with `from_address` goes through the Gmail API and is unchanged",
+                   "No message is new or reworded"):
+        assert phrase in section, phrase
+    for said in (T.mcp_unreadable,
+                 T.mcp_tool_refused.format(tool="<tool>", status=200, detail="...")):
+        assert f'"{said}"' in section, said
+    for tool in ("send_message", "reply", "forward"):
+        assert f"`{tool}`" in section, tool
