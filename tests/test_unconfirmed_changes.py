@@ -267,6 +267,43 @@ def test_create_filter_says_its_label_was_made_when_the_filter_is_refused(served
     assert google.performed == ["create_label"]
 
 
+# Google's server answers with a completed result that names nothing: text
+# only, as when it accepts a request for processing.
+ACCEPTED_ONLY = dict(kind="rewrite", fn=_answer(result={
+    "resultType": "complete",
+    "content": [{"type": "text", "text": "Request accepted for processing"}]}))
+
+
+def test_create_filter_without_a_filter_id_is_not_reported_created(served, google):
+    """0.20.0 answered created: true with an empty filter_id, and ran the
+    backfill for a filter nothing showed was there."""
+    google.fault("tools/call", **ACCEPTED_ONLY)
+    text = call_error("create_filter", CRITERIA | {"action": {"addLabelIds": ["STARRED"]},
+                                                   "apply_to_existing": True})
+    assert text == _told("create_filter", FILTER)
+    served._client.apply_to_matching.assert_not_called()
+
+
+def test_create_filter_without_a_filter_id_after_its_label_says_the_label_was_made(
+        served, google):
+    google.fault("tools/call", skip=2, **ACCEPTED_ONLY)
+    text = call_error("create_filter", CRITERIA | {"label_name": "Bills",
+                                                   "apply_to_existing": True})
+    assert text == _told("create_filter", LABEL_MADE.format(name="Bills") + FILTER)
+    served._client.apply_to_matching.assert_not_called()
+
+
+def test_create_filter_with_a_label_answer_without_its_id_is_the_label_sentence(
+        served, google):
+    """0.20.0 failed with the bare error 'labelId' once Google created the
+    label and answered without naming it. The filter is not asked for."""
+    google.fault("tools/call", skip=1, **ACCEPTED_ONLY)
+    text = call_error("create_filter", CRITERIA | {"label_name": "Bills"})
+    assert text == _told("create_filter", FILTER_LABEL.format(name="Bills"))
+    assert google.performed == ["create_label"]
+    assert google.calls("create_filter") == []
+
+
 # ── Which tools are which ──────────────────────────────────────────────────
 
 def _google_tools_called() -> set[str]:
