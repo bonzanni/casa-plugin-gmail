@@ -274,10 +274,16 @@ ACCEPTED_ONLY = dict(kind="rewrite", fn=_answer(result={
     "content": [{"type": "text", "text": "Request accepted for processing"}]}))
 
 
-def test_create_filter_without_a_filter_id_is_not_reported_created(served, google):
+EMPTY_ID = dict(kind="rewrite", fn=_answer(result={
+    "resultType": "complete", "content": [{"type": "text", "text": "{}"}],
+    "structuredContent": {"id": ""}}))
+
+
+@pytest.mark.parametrize("answer", [ACCEPTED_ONLY, EMPTY_ID], ids=["text-only", "empty-id"])
+def test_create_filter_without_a_filter_id_is_not_reported_created(served, google, answer):
     """0.20.0 answered created: true with an empty filter_id, and ran the
     backfill for a filter nothing showed was there."""
-    google.fault("tools/call", **ACCEPTED_ONLY)
+    google.fault("tools/call", **answer)
     text = call_error("create_filter", CRITERIA | {"action": {"addLabelIds": ["STARRED"]},
                                                    "apply_to_existing": True})
     assert text == _told("create_filter", FILTER)
