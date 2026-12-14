@@ -1420,7 +1420,10 @@ def test_readme_names_the_changes_of_0_21_2():
                    "batch once more)",
                    'a 5xx was reported as Google\'s error, for example "Gmail API error 503: …"',
                    "A token refresh Google refuses, or a connection that cannot be opened, "
-                   "also ends the run with `processed` and the error"):
+                   "while a batch is being sent also ends the run with `processed` and the "
+                   "error",
+                   "The same failure while the matching messages are listed, before any "
+                   "batch is sent, still fails the call, as before"):
         assert phrase in section, phrase
     readme = " ".join(_read(README).split())
     trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
