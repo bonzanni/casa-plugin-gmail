@@ -49,6 +49,12 @@ def _decode_bytes(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * missing)
 
 
+def _decoded_length(data: str) -> int:
+    """How many bytes Gmail's base64url `data` decodes to, read off its
+    length without decoding it."""
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decode_part_data(data: str) -> str:
     if not data:
         return ""
@@ -549,7 +555,15 @@ class GmailClient:
             if attachment_id == key or (gmail_id and attachment_id == gmail_id):
                 meta = {**_attachment_meta(key, part), "gmail_attachment_id": gmail_id}
                 if not gmail_id:
-                    meta["inline_data"] = part["body"].get("data", "")
+                    data = part["body"].get("data") or ""
+                    if meta["size_bytes"] and not data:
+                        raise ValueError(
+                            f"Gmail lists attachment {attachment_id} at {meta['size_bytes']} "
+                            "bytes but sent no content for it; nothing was handed over.")
+                    # The size checks run before decoding: on what the content
+                    # decodes to, when Gmail declares less.
+                    meta["size_bytes"] = max(meta["size_bytes"], _decoded_length(data))
+                    meta["inline_data"] = data
                 return meta
         raise ValueError(f"Attachment {attachment_id} not found on message {message_id}.")
 
