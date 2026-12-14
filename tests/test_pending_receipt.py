@@ -27,7 +27,7 @@ import pytest
 import sent_log
 from casa_google_signin import durable
 from helpers import FakeGoogleMcp, Wire, call, call_error, serve
-from signin_config import SENT_LOG_NAME
+from signin_config import CONFIG, SENT_LOG_NAME
 from test_server_google_send import build_send_server
 
 UNCONFIRMED = ("Google did not confirm whether it sent this email, and it may still "
@@ -361,31 +361,56 @@ def test_an_erase_while_a_send_is_held_then_unconfirmed(served, google, log):
     assert not log.exists()
 
 
-@pytest.mark.parametrize("tool", SENDS)
-def test_a_send_google_answered_as_a_tool_error_says_to_check_sent(served, google, log, tool):
-    """Google performed the send and answered with a completed result that is
-    an error. Most such answers are real refusals (an address, a size), so
-    it stays a tool error with nothing recorded, and a corrected retry
-    under the same request_id is served; but the error may also be Google's
-    own failure after it sent, so the agent is told to check Sent when the
-    error does not say why it was refused. 0.20.0 gave Google's text alone."""
-    google.fault("tools/call", "rewrite", skip=1, fn=_answer(result={
+CHECK_SENT = "If this does not say why Google refused it, check Sent before sending it again."
+
+
+def _tool_error(text):
+    return dict(kind="rewrite", skip=1, fn=_answer(result={
         "resultType": "complete", "isError": True,
-        "content": [{"type": "text", "text": "Internal error encountered."}]}))
+        "content": [{"type": "text", "text": text}]}))
+
+
+def _not_run(request_id):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id,
+                       "error": {"code": -32602, "message": "Invalid params"}}).encode()
+
+
+# Every error out of the send other than an unconfirmed outcome or a
+# confirmation the plugin cannot give, and what it says before the sentence.
+ERRORS = {
+    "tool-error": (_tool_error("Internal error encountered."),
+                   "Internal error encountered."),
+    "tool-error-in-the-librarys-words": (
+        _tool_error("Google refused to return the send result: internal error"),
+        "Google refused to return the send result: internal error"),
+    "quota": (_tool_error("RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Queries'"),
+              CONFIG.texts.mcp_quota),
+    "not-run": (dict(kind="status", skip=1, status=200, body=_not_run),
+                CONFIG.texts.mcp_tool_refused.format(tool="{tool}", status=200,
+                                                     detail="Invalid params")),
+    "sign-in": (None, CONFIG.texts.mcp_refused),
+}
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+@pytest.mark.parametrize("tool", SENDS)
+def test_every_error_of_a_send_says_to_check_sent(served, google, log, tool, error):
+    """Google may have performed the send before any error it answers with:
+    a completed result that is an error (in any words, a request limit
+    among them), or a sign-in it refused on the second try. Most such
+    errors are real refusals that say why, so each stays a tool error with
+    nothing recorded, and the corrected email is sent under the same
+    request_id; each ends with the sentence on Sent, harmless after a real
+    refusal. 0.20.0 gave the error alone; until now a request limit and a
+    text beginning "Google refused" did too."""
+    fault, said = ERRORS[error]
+    if fault is None:
+        google.reject_all = True
+    else:
+        google.fault("tools/call", **fault)
     text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert text == _told(tool, "Internal error encountered. If this does not say why "
-                         "Google refused it, check Sent before sending it again.")
+    assert text == _told(tool, said.format(tool=tool) + " " + CHECK_SENT)
     assert _receipts(log, "r-1") == []
-
-
-def test_a_send_google_said_it_did_not_run_keeps_its_refusal_as_it_is(served, google, log):
-    """Regression control (0.20.0 did the same): Google's server says it did
-    not run the request; no sentence about Sent is added."""
-    google.fault("tools/call", "status", skip=1, status=200, body=lambda request_id: (
-        json.dumps({"jsonrpc": "2.0", "id": request_id,
-                    "error": {"code": -32602, "message": "Invalid params"}}).encode()))
-    text = call_error("send_message", SEND | {"request_id": "r-1"})
-    assert text == _told("send_message", "Google refused send_message (HTTP 200): Invalid params")
 
 
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
@@ -444,7 +469,7 @@ def test_control_a_send_google_never_received_is_an_error(served, google, log,
         text = call_error("send_message", SEND | {"request_id": "r-1"})
     finally:
         closed.close()
-    assert "did not answer" in text
+    assert "did not answer" in text and text.endswith(" " + CHECK_SENT)
     assert google.requests == [] and not log.exists()
 
 

@@ -25,7 +25,7 @@ import pytest
 import gmail_client
 from helpers import RestGoogle, call, call_error, http_answer, rest_credentials
 from signin_config import SENT_LOG_NAME
-from test_pending_receipt import REFUSED, UNCONFIRMED_WITH_ID, _pending, _receipts, _told
+from test_pending_receipt import CHECK_SENT, REFUSED, UNCONFIRMED_WITH_ID, _pending, _receipts, _told
 
 ALIAS = "alias@example.com"
 SEND = {"to": ["a@example.com"], "subject": "Invoice 7", "body": "plain",
@@ -132,7 +132,7 @@ def test_a_cut_off_400_is_still_a_refusal(rest):
     it. The status line is Google's answer: refused, nothing recorded."""
     rest.plan = {"send": [http_answer(400, "{", length=42)]}
     text = call_error("send_message", SEND)
-    assert "Gmail API error 400" in text
+    assert "Gmail API error 400" in text and text.endswith(" " + CHECK_SENT)
     assert len(rest.sends()) == 1
     assert _receipts(rest.log, "r-1") == []
 
@@ -173,6 +173,18 @@ def test_a_send_cut_off_while_its_body_goes_out_is_pending(rest, tool):
     assert len(rest.sends()) == 1
 
 
+def test_a_second_401_after_the_refresh_is_the_refusal(rest):
+    """A send makes at most one refresh: the POST refused with 401, then the
+    one POST with the refreshed token. A second 401 is Google's refusal:
+    nothing recorded. Until now the token was refreshed a second time and
+    the email posted a third time."""
+    rest.plan = {"send": [http_answer(401, "{}"), http_answer(401, "{}")]}
+    text = call_error("send_message", SEND)
+    assert "Gmail API error 401" in text and text.endswith(" " + CHECK_SENT)
+    assert len(rest.sends()) == 2 and len(rest.tokens()) == 1
+    assert _receipts(rest.log, "r-1") == []
+
+
 # ── Regression controls: as in 0.20.0 ──────────────────────────────────────
 
 @pytest.mark.parametrize("encoding", ["plain", "gzip"])
@@ -208,7 +220,7 @@ def test_control_a_complete_400_records_nothing(rest):
     refusal = http_answer(400, '{"error": {"code": 400, "message": "Invalid To header"}}')
     rest.plan = {"send": [refusal]}
     text = call_error("send_message", SEND)
-    assert "Gmail API error 400: Invalid To header" in text
+    assert "Gmail API error 400: Invalid To header" in text and text.endswith(" " + CHECK_SENT)
     assert _receipts(rest.log, "r-1") == []
     assert call("send_message", SEND) == {"message_id": "m-2", "already_sent": False}
 
