@@ -441,6 +441,8 @@ FILTER_LABEL_UNCONFIRMED = ('Google did not confirm whether it created the label
                             '"{name}", and the filter was not attempted; check '
                             'list_labels before trying again.')
 FILTER_LABEL_MADE = 'The label "{name}" was created. '
+FILTER_NOT_ASKED = ("Google asked for a confirmation I cannot give here, so the filter was "
+                    "not created; this is yours to do in Gmail.")
 
 
 async def _passthrough(tool: str, arguments: dict) -> str:
@@ -656,8 +658,17 @@ async def _filter_label(name: str) -> tuple[dict, dict[str, str]]:
         if hit is not None:
             return {"labelId": hit["labelId"], "name": hit["name"], "created": False}, names
     made = await _google.call("create_label", {"displayName": name}, confirm="none")
+    if not _named_id(made, "labelId"):
+        # Google answered without naming a label: nothing confirms one.
+        raise GoogleWriteUnconfirmed(FILTER_LABEL_UNCONFIRMED.format(name=name))
     names[made["labelId"]] = made.get("name", name)
     return {"labelId": made["labelId"], "name": made.get("name", name), "created": True}, names
+
+
+def _named_id(answer, key: str) -> bool:
+    """Whether Google's answer names what it made: a non-empty string under
+    `key`."""
+    return isinstance(answer, dict) and isinstance(answer.get(key), str) and bool(answer[key])
 
 
 def _backfill(criteria: dict, add_ids: list[str], remove_ids: list[str],
@@ -708,7 +719,9 @@ async def create_filter(criteria: CriteriaArgument, action: ActionArgument,
             made = await _google.call("create_filter",
                                       {"criteria": criteria, "action": action},
                                       confirm="once")
-            result = {"created": True, "filter_id": made.get("id", "")}
+            if not _named_id(made, "id"):
+                raise GoogleWriteUnconfirmed(FILTER_UNCONFIRMED)
+            result = {"created": True, "filter_id": made["id"]}
         except GoogleToolError as exc:
             if "Filter already exists" not in str(exc):
                 raise
@@ -716,6 +729,10 @@ async def create_filter(criteria: CriteriaArgument, action: ActionArgument,
                       "note": "An identical filter already exists; list_filters gives its id."}
     except GoogleWriteUnconfirmed:
         raise ValueError(made_label + FILTER_UNCONFIRMED) from None
+    except ConfirmationRequired:
+        if not made_label:
+            raise
+        raise ValueError(made_label + FILTER_NOT_ASKED) from None
     except Exception as exc:
         if not made_label:
             raise

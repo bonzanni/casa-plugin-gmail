@@ -351,6 +351,9 @@ Each entry quotes a message as the plugin words it; `…` stands for a detail th
 **`Google asked for a confirmation I cannot give here; nothing was done. This is yours to do in Gmail.`** (tool error from `create_filter`, `allow_reading`, or a send)
 → Google's server asks before some actions, and the plugin answers with a one-time yes only after your approval in Casa. When Google's question offers no one-time yes, the plugin cannot answer it, does nothing, and says so; a send adds "Nothing was sent." Do it in Gmail itself; trying another tool will not get around it.
 
+**`The label "…" was created. Google asked for a confirmation I cannot give here, so the filter was not created; this is yours to do in Gmail.`** (tool error from `create_filter` with `label_name`)
+→ The label was new and is kept. Google then asked before creating the filter, and its question offered no one-time yes. Create the filter in Gmail, with the label that is now there.
+
 ## Tools
 
 | Tool | Description |

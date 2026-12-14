@@ -1229,6 +1229,7 @@ def test_troubleshooting_quotes_every_new_text_of_0_21_0():
         assert said in trouble, said
     made = server.FILTER_LABEL_MADE.format(name="…")
     assert f"**`{made}Creating the filter failed: …`**" in trouble
+    assert f"**`{made}{server.FILTER_NOT_ASKED}`**" in trouble
 
 
 def test_the_skill_says_what_a_pending_request_id_does():
