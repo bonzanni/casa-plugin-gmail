@@ -7,8 +7,10 @@ path and the SDK's input-required loop all run for real under the server's
 tools. Faults Google can produce but an SDK server cannot (it validates its
 own output) are injected at the HTTP boundary by an ASGI wrapper around the
 app (`Wire`): a status before the tool runs, or a rewritten, garbled or late
-answer after it ran. Every fixture is synthetic; the shapes follow live
-captures. Google's 401 carries a JSON-RPC `result` with `isError: true`, so
+answer after it ran. Either can be framed as an event stream whose lines end
+as the fault says (CRLF, LF or a bare CR), and the stream can open with a
+comment line of bytes the fault gives. Every fixture is synthetic; the shapes
+follow live captures. Google's 401 carries a JSON-RPC `result` with `isError: true`, so
 only the HTTP status tells it from a tool error.
 
 The client that talks to it (`GoogleMcp`) is the shared sign-in library's
@@ -189,6 +191,10 @@ class Wire:
             out = fault.spec.get("body", b"")
             if callable(out):
                 out = out(request_id)
+            eol = fault.spec.get("sse_eol")
+            if eol is not None:     # the same body, as one event of a stream
+                return await respond(send, fault.spec["status"], sse([json.loads(out)], eol),
+                                     content_type=b"text/event-stream")
             return await respond(send, fault.spec["status"], out)
         start, parts = {}, []
 
@@ -206,8 +212,14 @@ class Wire:
             out = fault.spec["body"]
         elif fault.kind == "rewrite":
             out = json.dumps(fault.spec["fn"](json.loads(out))).encode()
+        drop, added = {b"content-length"}, []
+        if fault.kind == "sse":     # the same answer, framed as an event stream
+            out = sse([json.loads(out)], fault.spec.get("eol", "\r\n"),
+                      fault.spec.get("comment"))
+            drop.add(b"content-type")
+            added.append((b"content-type", b"text/event-stream"))
         kept = [(k, v) for k, v in start.get("headers", [])
-                if k.lower() != b"content-length"]
+                if k.lower() not in drop] + added
         try:
             await send({"type": "http.response.start", "status": start["status"],
                         "headers": kept + [(b"content-length", str(len(out)).encode())]})
@@ -216,8 +228,17 @@ class Wire:
             pass    # the client gave up first (timeout test)
 
 
-async def respond(send, status, body, extra=()):
-    headers = [(b"content-type", b"application/json"),
+def sse(messages, eol: str, comment: bytes | None = None) -> bytes:
+    """An event-stream body carrying each message as one event, every line
+    ended by `eol`. With `comment`, the stream opens with a comment line of
+    those bytes, which no reader takes for part of an event."""
+    lead = b"" if comment is None else b": " + comment + eol.encode()
+    return lead + "".join(f"event: message{eol}data: {json.dumps(m)}{eol}{eol}"
+                          for m in messages).encode()
+
+
+async def respond(send, status, body, extra=(), content_type=b"application/json"):
+    headers = [(b"content-type", content_type),
                (b"content-length", str(len(body)).encode()), *extra]
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
