@@ -428,6 +428,11 @@ class _SendOnce(httplib2.Http):
             # The status line is Google's answer, with or without its body.
             conn.close()
             content = b""
+        if send and raw.status == 401:
+            # The send is made again once the token is refreshed, which takes
+            # a while: on a new connection, not on one Google may have closed
+            # meanwhile.
+            conn.close()
         return response, content
 
 
