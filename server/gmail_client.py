@@ -51,7 +51,10 @@ def _decode_bytes(data: str) -> bytes:
 
 def _decoded_length(data: str) -> int:
     """How many bytes Gmail's base64url `data` decodes to, read off its
-    length without decoding it."""
+    length without decoding it; 0 for text that is not base64url, which
+    decodes to no faithful content."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", data) or len(data.rstrip("=")) % 4 == 1:
+        return 0
     return len(data.rstrip("=")) * 3 // 4
 
 
@@ -559,7 +562,7 @@ class GmailClient:
                 meta = {**_attachment_meta(key, part), "gmail_attachment_id": gmail_id}
                 if not gmail_id:
                     data = part["body"].get("data") or ""
-                    if meta["size_bytes"] and not data:
+                    if meta["size_bytes"] and not _decoded_length(data):
                         raise ValueError(
                             f"Gmail lists attachment {attachment_id} at {meta['size_bytes']} "
                             "bytes but sent no content for it; nothing was handed over.")
