@@ -122,6 +122,21 @@ Updating the plugin on a working system does not disturb the connection, and doe
 
 Casa also runs `setup_gmail` after an update. On an install whose stored sign-in carries all four permissions it answers `already_connected` with the connected account and makes no link, so that line is your confirmation. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
 
+#### Updating to 0.20.0
+
+0.20.0 carries release 0.2.0 of the sign-in library it shares with the other Casa plugins for Google. **No new sign-in is needed when it replaces 0.19.0 or 0.19.1**: the sign-in files are read as they were written, and the sent log and saved attachments are kept. An install on an earlier version follows *Updating to 0.19.0* below. A session that is already running keeps the code it started with until it ends; nothing in this update depends on every session running it.
+
+What 0.20.0 does differently:
+
+- **A send whose answer does not say whether the email went out is `sent_unconfirmed`.** When Google answers a `send_message`, `reply` or `forward` with something that neither is a result nor says the request was not run (an internal error, a result of a kind the protocol does not name), the tool answers `sent_unconfirmed` with "Google may have sent it, but its answer could not be read; check Sent before trying again." Before, the agent was told "Google refused send_message (HTTP 200): ...", for an email Google may have sent. In neither version is anything recorded for the `request_id` of such a send, since Google named no message: a retry with it sends again, so check Sent first.
+- **An answer that says the request was not run is a refusal, as before** (invalid parameters, an unknown method, an invalid request): nothing was sent, and the agent is told what Google said.
+- **A send is judged by Google's last answer.** Before, a send was `sent_unconfirmed` whenever one of Google's answers to it could not be read, the confirmation prompt included, whatever Google answered after that. Now a prompt that could not be read decides nothing: a token Google refuses after it is refreshed and the send is made once; a request limit and a refusal are reported as what they are, with nothing sent; and a server that is unavailable or does not answer is reported as that, with the sentence saying to check Sent.
+- **An answer whose lines end in a bare carriage return is read**, as the protocol allows. Before, a refusal framed that way was `sent_unconfirmed` for a send, and "Google's answer could not be read. Try again." for any other tool.
+- **An error message does not quote the access token of the call.** Where Google's server quotes it in an error, the agent reads `<Google access token>` in its place.
+- **An error of the sign-in no longer carries the error beneath it**, so a traceback in the plugin's log shows the sign-in's own message only. The error beneath was google-auth's, which can hold the token endpoint's whole answer, tokens included. One message changes with it: a refresh whose answer could not be used ends "could not be taken as a refreshed grant (RefreshError)".
+
+A send Google did not answer at all (no answer in time, or a 5xx) is reported as before: "Google's Gmail server did not answer (...)." or "Google's Gmail server is unavailable (HTTP 503).", followed by "Nothing confirms whether it went out: check Sent before trying again." A send with `from_address` goes through the Gmail API and is unchanged. The sent log, the locks and the erase are unchanged.
+
 #### Updating to 0.19.1
 
 0.19.1 needs no new sign-in when it replaces 0.19.0; an install on an earlier version follows *Updating to 0.19.0* below. After updating, restart every casa session that uses Gmail, or let it finish: what follows holds only once every session runs 0.19.1 or later.
