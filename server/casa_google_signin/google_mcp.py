@@ -10,44 +10,95 @@ into one generic error, and after a completed `tools/call` it still lists the
 tools and validates the result, either of which can fail after Google has
 already made the change. So an httpx2 response hook keeps, per call, each
 response's `Mcp-Method`, its HTTP status and its parsed JSON-RPC message, and
-the decision reads that record. "A writing tool" below is one in
+the decision reads that record. The record reads an event stream the way the
+SDK's transport does (see `_parse_body`). When a call's stream ends without
+an answer, the SDK resumes it with a GET that names the stream's last event,
+and takes the answer there; the record keeps that answer as the call's (see
+`_read_resumed`). No other GET is read. "A writing tool" below is one in
 `McpConfig.maybe_done_tools`; "the flag" is
 `McpConfig.unanswered_write_is_unconfirmed`.
 
 1. A completed result in any `tools/call` answer is the outcome, whatever
-   the SDK raised afterwards. Only a 2xx can carry one (Google's 401 carries
-   a JSON-RPC `result` with `isError: true`; it is a 401, not a tool error).
-2. A result the SDK read and the record could not is the outcome too.
-3. A prompt that went unanswered: ConfirmationRequired.
+   the SDK raised afterwards, except as in 2. A completed result is an
+   answer with HTTP status 200 that holds a `result` and no `error`; that
+   `result` is an object with the `content` list every tool result carries
+   (it may be empty), an `isError` that is absent or a boolean, and a
+   `resultType` that is absent or `complete`. What a result must hold beyond
+   that is the plugin's to judge. A 202, any other 2xx, or a result beside
+   an `error` is no completed result. When the answer came on the GET that
+   resumed the call's stream, both the POST and that GET must be a 200.
+   (Google's 401 carries a JSON-RPC `result` with `isError: true`; it is a
+   401, not a tool error.)
+2. A writing tool one of whose `tools/call` exchanges holds an
+   input-required result that asks for nothing (see 10): unconfirmed, with
+   the flag or without, unless a completed result that is no error result
+   (`isError` true) settles it. Google said the request may be under way,
+   and nothing that came after can say it was not run: not a result only
+   the SDK read, not a prompt nobody answered, and none of the answers the
+   rules below judge (a 401, a 429, a quota error, an error result, a
+   refusal of the state posted back). Nor is the call made again with a
+   fresh token after a 401.
+3. A result only the SDK read: for a writing tool, unconfirmed, with the
+   flag or without. For any other tool it is the outcome when no
+   `tools/call` exchange was recorded, or the last one has status 200 and a
+   message the record could not read; otherwise the rules below decide.
+   (The SDK raises when a prompt goes unanswered, so it read no result then.)
+4. A prompt that went unanswered: ConfirmationRequired.
 
 From here the last `tools/call` exchange of the attempt decides alone:
 
-4. No exchange: unavailable.
-5. No status (a timeout, a dropped connection): unavailable, for a writing
+5. No exchange: unavailable.
+6. No status (a timeout, a dropped connection): unavailable, for a writing
    tool with the sentence saying what to check. With the flag, a writing
    tool is unconfirmed instead, unless the failure of that very request says
    it was never sent: an httpx2 connect error, connect timeout, pool timeout
    or proxy error that carries the request, anywhere in what the SDK raised.
-6. 401: one forced refresh and one retry, judged by its own exchanges.
-7. 429, or a JSON-RPC error naming `RESOURCE_EXHAUSTED`: quota.
-8. 5xx: unavailable, as in 5; with the flag a writing tool is unconfirmed,
-   unless the answer says the request was not run (as in 9).
-9. 2xx for a writing tool, unless the answer says the request was not run
-   (an input-required result, or a JSON-RPC error whose code is one of
-   `_NOT_RUN_CODES`): unconfirmed. An unreadable body, a `result` that is
-   no object, an unknown `resultType`, an internal or server-defined error,
-   an answer that holds an `error` beside a `result` that rule 1 did not
-   take: none of them says whether Google made the change.
-10. 2xx, unreadable, for any other tool: unavailable.
-11. Anything else: Google refused the call.
+7. 401: one forced refresh and one retry, judged by its own exchanges.
+8. 429, or a JSON-RPC error alone (no `result` beside it) whose `data.status`
+   is exactly `RESOURCE_EXHAUSTED`: quota. Nothing else in the error counts:
+   its message and the rest of its `data` can quote what the request held.
+9. 5xx: unavailable, as in 6; with the flag a writing tool is unconfirmed,
+   unless the answer says the request was not run (as in 10).
+10. 2xx or 3xx for a writing tool, unless the answer says the request was not
+    run (an input-required result that carries input requests, or a JSON-RPC
+    error alone whose code is one of `_NOT_RUN_CODES`): unconfirmed. An
+    input-required result that carries only the state to post back asks for
+    nothing; the request may be under way. An unreadable body, a 2xx other
+    than 200, a redirect, a `result` that is no completed result, an unknown
+    `resultType`, an internal or server-defined error, an answer that holds
+    an `error` beside a `result`: none of them says whether Google made the
+    change.
+11. 2xx for any other tool, unless the answer is a JSON-RPC error alone or
+    says the request was not run: unavailable, the answer could not be read.
+12. Anything else: Google refused the call. A redirect answered to a tool
+    that is not a writing one is among them.
 
-Nothing but the 401 is ever retried.
+This client retries nothing but the 401, and posts a call again only where
+Google asked for it. The SDK would post a call again on its own: after a
+header-mismatch error, on the call or on the tools/list that validates its
+result (a write already done included), and to follow a redirect. So the
+request hook refuses a `tools/call` POST, before anything of it is sent,
+unless it is the attempt's first, or follows an input-required result alone
+(the SDK answers its input requests, or posts its state back after a short
+wait when it carries nothing else), or carries the answer the elicitation
+callback just gave. The refused POST is no exchange of the record: the
+attempt is judged by the exchanges before it, by the rules above, and the
+refusal is quoted in no text.
+
+Redirects are never followed. The SDK's transport follows a 307 or 308 that
+stays on the endpoint's origin, or that only upgrades it from http to https
+on the same host and the default ports, by posting the request again; it
+counts those against the httpx2 client's `max_redirects`. The client is made
+with `max_redirects=0`, which stops every one of them. So a redirect is the
+last answer of its call, judged by the rules above; the request hook would
+refuse a second POST of it anyway.
 
 Confirmations: Google asks through the SDK's elicitation callback. The callback
 answers only what the call's `confirm` mode allows (`once` → ALLOW_ONCE,
 `always` → ALLOW_TOOL_ALWAYS, and only when Google offers that choice);
 otherwise it returns ErrorData, the SDK stops without sending any answer, and
-the call raises ConfirmationRequired with the choices Google offered.
+the call raises ConfirmationRequired with the choices Google offered, unless
+the write is already under way (rule 2): then it is unconfirmed.
 
 The bearer of the call never reaches a text. Google or the SDK can quote the
 access token a call was made with, so every text of theirs that goes into an
@@ -67,11 +118,12 @@ from typing import Any, Callable, Literal
 
 import httpx2
 from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import DEFAULT_MAX_SSE_EVENT_SIZE, streamable_http_client
 from mcp_types import (HEADER_MISMATCH, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
                        MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR,
                        UNSUPPORTED_PROTOCOL_VERSION, ElicitResult, ErrorData,
-                       InputRequiredResult)
+                       InputRequiredResult, JSONRPCError, JSONRPCResponse,
+                       jsonrpc_message_adapter)
 
 from .access_token import AccessToken
 from .config import PluginConfig
@@ -136,7 +188,10 @@ def _usable_token(grant: Grant, config: PluginConfig, *, force_refresh: bool) ->
 class _Exchange:
     """One POST as the hooks saw it. `status` stays None while no response
     came (timeout, dropped connection); `message` is the parsed JSON-RPC
-    response, or None when the body could not be read as one."""
+    response, or None when the body could not be read as one. The answer
+    to a call can also come on a GET that resumes its stream; `message` is
+    then that GET's answer, and `status` the GET's when the POST's was
+    200."""
     request: Any
     method: str | None
     status: int | None = None
@@ -148,13 +203,27 @@ class _CallState:
     confirm: str
     token: str = ""                     # the bearer this attempt is made with
     offered: list[str] | None = None    # set when a prompt went unanswered
+    answering: bool = False             # a prompt was answered; its POST comes next
     exchanges: list[_Exchange] = field(default_factory=list)
+    # Each GET that resumes a call's stream, with the exchange it answers.
+    resumptions: list[tuple[Any, _Exchange]] = field(default_factory=list)
 
 
 _CALL: contextvars.ContextVar[_CallState | None] = contextvars.ContextVar(
     "google_mcp_call", default=None)
 
 _UNAUTHORIZED = object()
+
+# The header of a GET that resumes a stream (the SDK's `LAST_EVENT_ID`).
+_LAST_EVENT_ID = "last-event-id"
+
+# What the request hook raises to keep a call from being posted a second
+# time; the attempt is judged by the exchanges before it.
+_POSTED_ONCE = "This call was posted once already."
+
+
+class _PostedOnce(Exception):
+    pass
 
 
 def _choice_field(params: Any) -> tuple[str | None, list[str]]:
@@ -177,6 +246,8 @@ async def _answer_prompt(context: Any, params: Any) -> ElicitResult | ErrorData:
     name, choices = _choice_field(params)
     wanted = _ANSWERS.get(state.confirm) if state is not None else None
     if name is not None and wanted in choices:
+        if state is not None:
+            state.answering = True
         return ElicitResult(action="accept", content={name: wanted})
     if state is not None:
         state.offered = choices
@@ -184,25 +255,57 @@ async def _answer_prompt(context: Any, params: Any) -> ElicitResult | ErrorData:
     return ErrorData(code=INVALID_REQUEST, message=_NOT_ANSWERED)
 
 
-def _parse_body(body: bytes, content_type: str) -> dict | None:
-    """The JSON-RPC response in a JSON or SSE body, or None. An event
-    stream ends its lines with CRLF, LF or a bare CR."""
-    if content_type.startswith("text/event-stream"):
-        found = None
-        text = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        for event in text.split("\n\n"):
-            data = "\n".join(line[5:].lstrip(" ") for line in event.split("\n")
-                             if line.startswith("data:"))
-            if not data:
+def _parse_body(response: httpx2.Response) -> dict | None:
+    """The JSON-RPC response in a read JSON or SSE body, or None; a body
+    that cannot be read raises.
+
+    An event stream is read with the reader the SDK's transport runs on it,
+    `httpx2.EventSource` with the SDK's limit on the size of one event: it
+    decodes the body in the response's charset, replacing what does not
+    decode, and splits it into events, the one the stream ends on included.
+    An event over the limit fails the reading, as it fails the SDK's. Then
+    the SDK's rule for which event is the answer: an event whose type is not
+    `message`, or that carries no data, is passed over, and so is a request
+    or a notification. The first response or error is the answer: the hook
+    has read the whole body before the SDK reads it, but nothing after the
+    first answer counts. An event the SDK cannot take as a JSON-RPC message
+    ends the SDK's reading with a parse error, so it makes the body
+    unreadable here too."""
+    if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+        for event in httpx2.EventSource(response, max_event_size=DEFAULT_MAX_SSE_EVENT_SIZE):
+            if event.event != "message" or not event.data:
                 continue
-            message = json.loads(data)
-            if isinstance(message, dict) and ("result" in message or "error" in message):
-                found = message
-        return found
-    message = json.loads(body)
+            message = jsonrpc_message_adapter.validate_json(event.data, by_name=False)
+            if isinstance(message, JSONRPCResponse | JSONRPCError):
+                return json.loads(event.data)
+        return None
+    message = json.loads(response.content)
     if isinstance(message, dict) and ("result" in message or "error" in message):
         return message
     return None
+
+
+async def _read_resumed(exchange: _Exchange, response: httpx2.Response) -> None:
+    """The answer on a GET that resumes a call's stream, read into the
+    call's exchange. The SDK's transport sends that GET, with the id of the
+    stream's last event, when the POST's stream ends without an answer, and
+    takes the first answer on it as the answer to the call. It reads only a
+    2xx with an event stream; any other answer leaves the call unanswered,
+    and so it leaves the record. A POST answered 200 takes the status of
+    the GET that carried the answer; any other keeps its own. So a completed
+    result needs a 200 on both."""
+    media_type = response.headers.get("content-type", "").partition(";")[0]
+    if not response.is_success or media_type.strip().lower() != "text/event-stream":
+        return
+    try:
+        await response.aread()
+        message = _parse_body(response)
+    except Exception:
+        return
+    if message is not None:
+        exchange.message = message
+        if exchange.status == 200:
+            exchange.status = response.status_code
 
 
 def _without(token: str, text: str) -> str:
@@ -218,25 +321,60 @@ def _ok(exchange: _Exchange) -> bool:
 
 
 def _completed(exchange: _Exchange) -> dict | None:
-    """The completed result of a 2xx tools/call response, else None."""
-    if exchange.method != "tools/call" or not _ok(exchange):
+    """The completed result of a tools/call answered 200, else None: a
+    `result` with no `error` beside it, that holds the `content` list every
+    tool result carries, an `isError` that is absent or a boolean, and is
+    complete."""
+    if exchange.method != "tools/call" or exchange.status != 200:
         return None
-    result = (exchange.message or {}).get("result")
-    if isinstance(result, dict) and result.get("resultType", "complete") == "complete":
+    message = exchange.message or {}
+    result = message.get("result")
+    if ("error" not in message and isinstance(result, dict)
+            and isinstance(result.get("content"), list)
+            and type(result.get("isError", False)) is bool
+            and result.get("resultType", "complete") == "complete"):
+        return result
+    return None
+
+
+def _error_alone(message: dict | None) -> dict | None:
+    """The JSON-RPC `error` member of an answer that holds no `result`."""
+    if not isinstance(message, dict) or "result" in message:
+        return None
+    error = message.get("error")
+    return error if isinstance(error, dict) else None
+
+
+def _quota(error: dict | None) -> bool:
+    """Whether a JSON-RPC error carries Google's quota status in its `data`."""
+    data = error.get("data") if isinstance(error, dict) else None
+    return isinstance(data, dict) and data.get("status") == "RESOURCE_EXHAUSTED"
+
+
+def _input_required(message: dict | None) -> dict | None:
+    """The input-required result of a tools/call answer that holds no
+    `error` beside it, else None."""
+    if not isinstance(message, dict) or "error" in message:
+        return None
+    result = message.get("result")
+    if isinstance(result, dict) and result.get("resultType") == _INPUT_REQUIRED:
         return result
     return None
 
 
 def _says_not_run(message: dict | None) -> bool:
     """Whether a tools/call answer says the request was not run: it asks for
-    input first, or it is a JSON-RPC error of a request that was not
-    processed. An answer that holds both a `result` and an `error` member
+    input before anything is run, or it is a JSON-RPC error of a request
+    that was not processed. An input-required result that carries only the
+    state to post back asks for nothing, and says nothing: the request may
+    be under way. An answer that holds both a `result` and an `error` member
     is neither, and says nothing."""
     if not isinstance(message, dict) or ("result" in message and "error" in message):
         return False
     result = message.get("result")
     if isinstance(result, dict) and result.get("resultType") == _INPUT_REQUIRED:
-        return True
+        requests = result.get("inputRequests")
+        return isinstance(requests, dict) and bool(requests)
     error = message.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     return type(code) is int and code in _NOT_RUN_CODES
@@ -317,20 +455,37 @@ class GoogleMcp:
         state = _CallState(confirm=confirm, token=token)
 
         async def sent(request: httpx2.Request) -> None:
-            if request.method == "POST":
-                state.exchanges.append(
-                    _Exchange(request, request.headers.get("mcp-method")))
+            if request.method == "GET" and _LAST_EVENT_ID in request.headers:
+                waiting = next((e for e in reversed(state.exchanges)
+                                if e.method == "tools/call"), None)
+                if waiting is not None and waiting.message is None:
+                    state.resumptions.append((request, waiting))
+                return
+            if request.method != "POST":
+                return
+            method = request.headers.get("mcp-method")
+            if method == "tools/call":
+                calls = [e for e in state.exchanges if e.method == "tools/call"]
+                if (calls and not state.answering
+                        and _input_required(calls[-1].message) is None):
+                    raise _PostedOnce(_POSTED_ONCE)
+                state.answering = False
+            state.exchanges.append(_Exchange(request, method))
 
         async def answered(response: httpx2.Response) -> None:
+            resumed = next((e for request, e in state.resumptions
+                            if request is response.request), None)
+            if resumed is not None:
+                await _read_resumed(resumed, response)
+                return
             exchange = next((e for e in reversed(state.exchanges)
                              if e.request is response.request), None)
             if exchange is None:
                 return
             exchange.status = response.status_code
             try:
-                body = await response.aread()
-                exchange.message = _parse_body(
-                    body, response.headers.get("content-type", "").lower())
+                await response.aread()
+                exchange.message = _parse_body(response)
             except Exception:
                 exchange.message = None
 
@@ -340,7 +495,7 @@ class GoogleMcp:
             async with httpx2.AsyncClient(
                     headers={"Authorization": f"Bearer {token}"},
                     event_hooks={"request": [sent], "response": [answered]},
-                    timeout=self._timeout) as http:
+                    timeout=self._timeout, max_redirects=0) as http:
                 async with Client(streamable_http_client(self._config.mcp.url,
                                                          http_client=http),
                                   mode=PROTOCOL,
@@ -371,11 +526,26 @@ class GoogleMcp:
         calls = [e for e in state.exchanges if e.method == "tools/call"]
         completed = [result for result in map(_completed, calls) if result is not None]
         token = state.token
-        if completed:
+        writes = tool in mcp.maybe_done_tools
+        # Google said a write may be under way: only a completed result that
+        # is no error result settles it.
+        under_way = writes and any(_input_required(e.message) is not None
+                                   and not _says_not_run(e.message) for e in calls)
+        if completed and not (under_way and completed[-1].get("isError") is True):
             return self._outcome(completed[-1], token)
+        if under_way:
+            # Nothing settled it: whatever came after (a result only the
+            # SDK read, a prompt nobody answered, any later answer) cannot
+            # undo that.
+            raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
         if sdk_error is None and sdk_result is not None:
-            # The SDK read a result the hook could not: it is still Google's.
-            return self._outcome(sdk_result.model_dump(by_alias=True, mode="json"), token)
+            # A result only the SDK read. Nothing on record confirms a write;
+            # for any other tool it is Google's answer to a 200 the record
+            # could not read.
+            if writes:
+                raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
+            if not calls or (calls[-1].status == 200 and calls[-1].message is None):
+                return self._outcome(sdk_result.model_dump(by_alias=True, mode="json"), token)
         if state.offered is not None:
             raise ConfirmationRequired(
                 tool, arguments, [_without(token, choice) for choice in state.offered],
@@ -386,7 +556,6 @@ class GoogleMcp:
         if not calls:
             raise GoogleUnavailable(no_answer)
         last = calls[-1]
-        writes = tool in mcp.maybe_done_tools
         check = " " + mcp.check_suffix if writes else ""
         unanswered = writes and mcp.unanswered_write_is_unconfirmed
         if last.status is None:
@@ -397,17 +566,16 @@ class GoogleMcp:
             raise GoogleUnavailable(no_answer + check)
         if last.status == 401:
             return _UNAUTHORIZED
-        # The JSON-RPC error member only: a result can quote the item itself.
-        error = (last.message or {}).get("error")
-        if last.status == 429 or "RESOURCE_EXHAUSTED" in json.dumps(error or {}):
+        if last.status == 429 or _quota(_error_alone(last.message)):
             raise GoogleQuotaExceeded(texts.mcp_quota)
         if last.status >= 500:
             if unanswered and not _says_not_run(last.message):
                 raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
             raise GoogleUnavailable(texts.mcp_unavailable.format(status=last.status) + check)
-        if _ok(last) and writes and not _says_not_run(last.message):
+        if last.status < 400 and writes and not _says_not_run(last.message):
             raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
-        if _ok(last) and last.message is None:
+        if (_ok(last) and _error_alone(last.message) is None
+                and not _says_not_run(last.message)):
             raise GoogleUnavailable(texts.mcp_unreadable)
         detail = _without(token, _message_text(last.message) or _describe(sdk_error))
         raise GoogleToolError(texts.mcp_tool_refused.format(
@@ -415,8 +583,12 @@ class GoogleMcp:
 
 
 def _describe(exc: BaseException | None) -> str:
+    """What the SDK raised, as a text. The request hook's own refusal of a
+    second post is the client's, not Google's or the SDK's: it is left out."""
     if exc is None:
         return "no answer"
+    if isinstance(exc, _PostedOnce):
+        return ""
     if isinstance(exc, BaseExceptionGroup):
-        return "; ".join(_describe(e) for e in exc.exceptions)
+        return "; ".join(filter(None, map(_describe, exc.exceptions)))
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
