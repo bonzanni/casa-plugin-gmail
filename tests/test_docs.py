@@ -1256,6 +1256,11 @@ def test_the_skill_says_what_a_pending_request_id_does():
             "`note`, every send under it is refused while its pending receipt is in the sent "
             "log, except that a send it already confirmed still answers `already_sent`.") in skill
     assert "then every send under it is refused." not in skill
+    assert ("A call with a `request_id`, recipients (`to`, `cc`, `bcc`) and subject that "
+            "Google confirmed sending is answered `already_sent` without sending, while that "
+            "confirmation is in the sent log (an answer with a `note` saying the sent log "
+            "could not be written is not guarded: do not send that email again)") in skill
+    assert "and subject already sent is answered" not in skill
 
 
 def test_send_message_says_when_its_request_id_refuses_a_send():
@@ -1264,10 +1269,13 @@ def test_send_message_says_when_its_request_id_refuses_a_send():
     import server
     described = " ".join(server.send_message.__doc__.split())
     assert ("calling again with the same request_id and recipients and subject answers "
-            "already_sent: true instead of sending it twice, once Google confirmed it. "
+            "already_sent: true instead of sending it twice, while the sent log holds "
+            "Google's confirmation of that send (an answer whose note says the sent log "
+            "could not be written is not guarded: do not send that email again). "
             "After a send came back sent_unconfirmed without a note, every send under its "
             "request_id is refused while its pending receipt is in the sent log.") in described
     assert "does not send it twice" not in described
+    assert "once Google confirmed it" not in described
 
 
 def test_the_texts_of_an_unconfirmed_send_say_it_may_still_arrive():
