@@ -240,3 +240,49 @@ def test_bulk_manage_keeps_the_first_batch_when_the_refresh_is_refused(rest):
                                "max_messages": 5000})
     assert (out["matched"], out["processed"]) == (1001, 1000)
     assert "invalid_grant" in out["error"]
+
+
+# ── The edges of a confirmation: a 200 confirms, a redirect does not ───────
+
+OK_200 = http_answer(200, "{}")
+REDIRECTS = {
+    "303": http_answer(303, headers=["Location: https://gmail.googleapis.com/elsewhere"]),
+    "308": http_answer(308, headers=["Location: https://gmail.googleapis.com/elsewhere"]),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_a_200_on_the_one_delete_is_deleted(rest, tool):
+    """Any 2xx is Google's confirmation, not only a 204."""
+    arguments, reads, deleted, _, _ = DELETES[tool]
+    rest.plan = {"get": reads, "other": [OK_200]}
+    assert call(tool, arguments) == deleted
+    assert len(_changes(rest)) == 1
+
+
+@pytest.mark.parametrize("redirect", sorted(REDIRECTS))
+@pytest.mark.parametrize("tool", sorted(DELETES))
+def test_a_redirected_delete_is_not_confirmed(rest, tool, redirect):
+    """A redirect is no confirmation, and is not followed: httplib2 would
+    make a 308 again and follow a 303 with a GET."""
+    arguments, reads, _, _, unconfirmed = DELETES[tool]
+    rest.plan = {"get": reads, "other": [REDIRECTS[redirect], DONE]}
+    assert call_error(tool, arguments) == f"Error executing tool {tool}: {unconfirmed}"
+    assert len(_changes(rest)) == 1 and len(rest.gets()) == len(reads)
+
+
+def test_a_200_on_a_backfill_batch_is_processed(rest_filters, google):
+    rest_filters.plan = {"get": [MATCHED], "other": [OK_200]}
+    out = call("create_filter", BACKFILL)
+    assert out["applied_to_existing"] == {"matched": 2, "processed": 2, "more_remaining": False}
+    assert len(_changes(rest_filters)) == 1
+
+
+@pytest.mark.parametrize("redirect", sorted(REDIRECTS))
+def test_a_redirected_backfill_batch_is_not_confirmed(rest_filters, google, redirect):
+    rest_filters.plan = {"get": [MATCHED], "other": [REDIRECTS[redirect], DONE]}
+    out = call("create_filter", BACKFILL)
+    assert out["created"] is True
+    assert out["applied_to_existing"] == {"matched": 2, "processed": 0, "more_remaining": False,
+                                          "error": BATCH_UNCONFIRMED}
+    assert len(_changes(rest_filters)) == 1 and len(rest_filters.gets()) == 1
