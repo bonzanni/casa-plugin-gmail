@@ -517,10 +517,12 @@ def test_legacy_sent_log_record_blocks_duplicate(served, google, data, stored_to
 
 # ── Failures, and sends Google did not confirm ─────────────────────────────
 
-REFUSED = ("Not sent: an earlier send with this request_id may have gone out; check "
-           "Sent, and send what is missing with a new request_id.")
-UNCONFIRMED_WITH_ID = ("Google did not confirm whether it sent this email; check Sent, "
-                       "and if it is not there send it again with a new request_id.")
+REFUSED = ("Not sent: an earlier send with this request_id may have gone out, or may "
+           "still arrive; check Sent again after a few minutes, and send what is "
+           "still missing with a new request_id.")
+UNCONFIRMED_WITH_ID = ("Google did not confirm whether it sent this email, and it may "
+                       "still arrive; check Sent again after a few minutes, and only "
+                       "if it is still not there send it with a new request_id.")
 
 class _Spy:
     def __init__(self, inner):

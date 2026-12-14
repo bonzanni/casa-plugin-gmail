@@ -193,9 +193,10 @@ def test_two_processes_one_request_id_the_first_unconfirmed(tmp_path):
         tmp_path, SEND | {"request_id": "r-1"}, confirmed=False)
     assert _posts(tmp_path) == ["first send_message"]
     assert outs[0]["status"] == "sent_unconfirmed"
-    assert outs[1] == {"error": "Error executing tool send_message: Not sent: an earlier "
-                       "send with this request_id may have gone out; check Sent, and send "
-                       "what is missing with a new request_id."}
+    assert outs[1] == {"error": "Error executing tool send_message: " + ("Not sent: an earlier send with this request_id may have gone "
+                       "out, or may still arrive; check Sent again after a few "
+                       "minutes, and send what is still missing with a new "
+                       "request_id.")}
     assert waited
     import sent_log
     log = json.loads((tmp_path / "data" / "sent_log.json").read_text())

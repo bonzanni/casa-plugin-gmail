@@ -991,14 +991,16 @@ def list_send_as() -> str:
 # A send is confirmed only by a message id in Google's answer, on both
 # paths. Any other outcome after the request may have left is
 # "sent_unconfirmed", and with a request_id the log keeps a pending receipt:
-# while it is in the log (90 days, or until an erase) every send under that
+# while it is in the log (at least 90 days, or until an erase) every send under that
 # id is refused (SEND_MAY_HAVE_GONE_OUT). What Google refused, or never
 # received, raises as Google's error and records nothing.
 
-SEND_UNCONFIRMED = ("Google did not confirm whether it sent this email; check Sent "
-                    "before trying again.")
-SEND_UNCONFIRMED_RETRY = ("Google did not confirm whether it sent this email; check "
-                          "Sent, and if it is not there send it again with a new "
+SEND_UNCONFIRMED = ("Google did not confirm whether it sent this email, and it may "
+                    "still arrive; check Sent again after a few minutes before trying "
+                    "again.")
+SEND_UNCONFIRMED_RETRY = ("Google did not confirm whether it sent this email, and it "
+                          "may still arrive; check Sent again after a few minutes, "
+                          "and only if it is still not there send it with a new "
                           "request_id.")
 SEND_TOOL_ERROR = ("If this does not say why Google refused it, check Sent before "
                    "sending it again.")
@@ -1006,7 +1008,8 @@ SEND_TOOL_ERROR = ("If this does not say why Google refused it, check Sent befor
 # it did not run (any other tool error is in Google's own words).
 _NOT_RUN_PREFIX = CONFIG.texts.mcp_tool_refused.partition("{tool}")[0]
 SEND_MAY_HAVE_GONE_OUT = ("Not sent: an earlier send with this request_id may have "
-                          "gone out; check Sent, and send what is missing with a new "
+                          "gone out, or may still arrive; check Sent again after a "
+                          "few minutes, and send what is still missing with a new "
                           "request_id.")
 PENDING_NOT_LOGGED = ("The sent log could not be written reliably ({error}); check "
                       "Sent before any retry.")
@@ -1190,7 +1193,7 @@ async def send_message(
     request_id: str = "",
     from_address: str = "",
 ) -> str:
-    """Send a new email now from the user's Gmail: recipients in to (at least one), cc and bcc (bcc is hidden from everyone else); the message in body (plain text, no Markdown) and/or htmlBody (rich HTML). To thread it under a conversation, give replyThreadId or replyToMessageId. attachment_paths: absolute paths of files to attach (from download_attachment or another plugin's handoff). request_id: one per email you mean to send; calling again with the same request_id and recipients and subject does not send it twice (already_sent: true). from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody, includeSignature or threading). Drafts are sent by the user in Gmail, not here. Protected: requires the user's tap-approval."""
+    """Send a new email now from the user's Gmail: recipients in to (at least one), cc and bcc (bcc is hidden from everyone else); the message in body (plain text, no Markdown) and/or htmlBody (rich HTML). To thread it under a conversation, give replyThreadId or replyToMessageId. attachment_paths: absolute paths of files to attach (from download_attachment or another plugin's handoff). request_id: one per email you mean to send; calling again with the same request_id and recipients and subject answers already_sent: true instead of sending it twice, once Google confirmed it. After a send came back sent_unconfirmed without a note, every send under its request_id is refused while its pending receipt is in the sent log. from_address: a SendAs alias from list_send_as; with it only plain body works (no htmlBody, includeSignature or threading). Drafts are sent by the user in Gmail, not here. Protected: requires the user's tap-approval."""
     _require_recipients(to)
     _refuse_with_from_address(from_address, htmlBody=htmlBody, includeSignature=includeSignature,
                               replyThreadId=replyThreadId, replyToMessageId=replyToMessageId)

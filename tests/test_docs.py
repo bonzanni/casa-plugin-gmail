@@ -1177,7 +1177,7 @@ def _the_new_texts():
     import server
     texts = {server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
              server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED,
-             server.SENT_NOT_LOGGED, server.FILTER_UNCONFIRMED,
+             server.SENT_NOT_LOGGED, server.FILTER_UNCONFIRMED, server.SEND_TOOL_ERROR,
              server.FILTER_LABEL_UNCONFIRMED, CONFIG.mcp.check_suffix,
              CONFIG.mcp.unconfirmed_text}
     return {_quoted(t) for t in texts | set(server._UNCONFIRMED_CHANGES.values())}
@@ -1203,7 +1203,11 @@ def test_readme_names_the_changes_of_0_21_0():
     section = " ".join(_updating_to_0_21_0().split())
     for phrase in ("Attachments whose content Gmail sends inside the message are listed",
                    "A send is confirmed only by a message ID in Google's answer",
-                   "carries no error beside it",
+                   "on the Gmail API path, also only when the answer carries no error beside it",
+                   "and on the Gmail API path a redirect",
+                   "stays a tool error, and nothing is recorded",
+                   "unless Google refuses its token with a 401",
+                   "(at least 90 days, or until an erase)",
                    "keeps a pending receipt under its `request_id`",
                    "every send under that `request_id` is refused, whatever its recipients or subject",
                    "still answers `already_sent`",
@@ -1213,7 +1217,7 @@ def test_readme_names_the_changes_of_0_21_0():
                    "The two sentences the sign-in library adds are worded for any tool"):
         assert phrase in section, phrase
     for said in (server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
-                 server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED,
+                 server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED, server.SEND_TOOL_ERROR,
                  server.SENT_NOT_LOGGED, CONFIG.mcp.check_suffix, CONFIG.mcp.unconfirmed_text):
         assert f'"{_quoted(said)}"' in section, said
     assert f'"{server.FILTER_LABEL_MADE.format(name="…").strip()}"' in section
@@ -1238,15 +1242,44 @@ def test_the_skill_says_what_a_pending_request_id_does():
     skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
     assert ("**A send that comes back `sent_unconfirmed`:** Google did not confirm whether "
             "the email went out. Do not send it again; check Sent first (or ask the user to). "
-            "If it is not there, send it with a new request_id. Unless the answer carries a "
+            "It may still arrive: check Sent again after a few minutes, and only if it is "
+            "still not there send it with a new request_id. Unless the answer carries a "
             "`note`, further sends under the old request_id are refused while its pending "
-            "receipt is in the sent log (90 days, or until an erase), and a send it already "
+            "receipt is in the sent log (at least 90 days, or until an erase), and a send it already "
             "confirmed answers `already_sent`; a send made without a request_id is not "
             "guarded at all") in skill
     assert "from then on" not in skill
     assert "could not be read" not in skill
-    assert ("unless a send under that `request_id` came back `sent_unconfirmed`: then every "
-            "send under it is refused") in skill
+    assert ("After a send under that `request_id` came back `sent_unconfirmed` without a "
+            "`note`, every send under it is refused while its pending receipt is in the sent "
+            "log, except that a send it already confirmed still answers `already_sent`.") in skill
+    assert "then every send under it is refused." not in skill
+
+
+def test_send_message_says_when_its_request_id_refuses_a_send():
+    """The tool's description scopes the refusal as the guide does, and
+    promises already_sent only for a send Google confirmed."""
+    import server
+    described = " ".join(server.send_message.__doc__.split())
+    assert ("calling again with the same request_id and recipients and subject answers "
+            "already_sent: true instead of sending it twice, once Google confirmed it. "
+            "After a send came back sent_unconfirmed without a note, every send under its "
+            "request_id is refused while its pending receipt is in the sent log.") in described
+    assert "does not send it twice" not in described
+
+
+def test_the_texts_of_an_unconfirmed_send_say_it_may_still_arrive():
+    """An email may still be going through at Google after a timeout: no text
+    tells the agent to send again as soon as Sent is empty."""
+    import server
+    for said in (server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+                 server.SEND_MAY_HAVE_GONE_OUT):
+        assert "may still arrive; check Sent again after a few minutes" in said, said
+    readme = " ".join(_read(README).split())
+    new = readme.split("#### Updating to 0.21.0")[1].split("#### Updating to 0.20.0")[0]
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    assert "90 days" not in new.replace("at least 90 days", "")
+    assert "90 days" not in trouble.replace("at least 90 days", "")
 
 
 def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():

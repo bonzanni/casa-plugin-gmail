@@ -42,11 +42,12 @@ from signin_config import CONFIG, SENT_LOG_NAME
 from test_server_google_send import build_send_server
 
 T = CONFIG.texts
-UNCONFIRMED = {"status": "sent_unconfirmed", "message": (
-    "Google did not confirm whether it sent this email; check Sent, and if it is not "
-    "there send it again with a new request_id.")}
-REFUSED = ("Not sent: an earlier send with this request_id may have gone out; check "
-           "Sent, and send what is missing with a new request_id.")
+UNCONFIRMED = {"status": "sent_unconfirmed", "message": ("Google did not confirm whether it sent this email, and it may still arrive; "
+    "check Sent again after a few minutes, and only if it is still not there send it "
+    "with a new request_id.")}
+REFUSED = ("Not sent: an earlier send with this request_id may have gone out, or may "
+           "still arrive; check Sent again after a few minutes, and send what is "
+           "still missing with a new request_id.")
 
 SEND = {"to": ["jo@example.org"], "subject": "Invoice 7", "body": "plain"}
 REPLY = {"messageId": "msg-1", "to": ["jo@example.org"], "body": "plain"}

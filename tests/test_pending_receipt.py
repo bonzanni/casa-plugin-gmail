@@ -5,8 +5,9 @@ other outcome after the request may have left (an internal error, a 5xx, a
 dropped connection, a result with no id) is `sent_unconfirmed`, and with a
 `request_id` the sent log keeps a pending receipt under it. While that
 receipt is there, every send under the request_id is refused, whatever its
-recipients or subject: the email may have gone out, and only Sent can tell.
-A send the agent finds missing goes out with a new request_id.
+recipients or subject: the email may have gone out, or still go out, and
+only Sent can tell. A send the agent finds still missing goes out with a new
+request_id.
 
 Each test runs the served tool over the sign-in library's real client
 against the stand-in for Google of helpers.py, whose sending tools count
@@ -29,12 +30,14 @@ from helpers import FakeGoogleMcp, Wire, call, call_error, serve
 from signin_config import SENT_LOG_NAME
 from test_server_google_send import build_send_server
 
-UNCONFIRMED = ("Google did not confirm whether it sent this email; check Sent before "
-               "trying again.")
-UNCONFIRMED_WITH_ID = ("Google did not confirm whether it sent this email; check Sent, "
-                       "and if it is not there send it again with a new request_id.")
-REFUSED = ("Not sent: an earlier send with this request_id may have gone out; check "
-           "Sent, and send what is missing with a new request_id.")
+UNCONFIRMED = ("Google did not confirm whether it sent this email, and it may still "
+               "arrive; check Sent again after a few minutes before trying again.")
+UNCONFIRMED_WITH_ID = ("Google did not confirm whether it sent this email, and it may "
+                       "still arrive; check Sent again after a few minutes, and only "
+                       "if it is still not there send it with a new request_id.")
+REFUSED = ("Not sent: an earlier send with this request_id may have gone out, or may "
+           "still arrive; check Sent again after a few minutes, and send what is "
+           "still missing with a new request_id.")
 NOT_LOGGED = ("The sent log could not be written reliably ({error}); check Sent before "
               "any retry.")
 SENT_NOT_LOGGED = ("Sent, but the sent log could not be written reliably ({error}); do "
@@ -152,7 +155,7 @@ def test_an_unconfirmed_send_is_pending_and_its_retry_is_refused(served, google,
     assert google.sent == [tool]
     assert len(_receipts(log, "r-1")) == 1
 
-    # Checked and missing: a new request_id sends it.
+    # Checked, and still missing: a new request_id sends it.
     again = call(tool, CALLS[tool] | {"request_id": "r-2"})
     assert again == {"message_id": "sent-2", "already_sent": False}
     assert google.sent == [tool, tool]
