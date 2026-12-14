@@ -40,6 +40,12 @@ def _get_header(headers: list[dict], name: str) -> str:
     return ""
 
 
+def _decode_bytes(data: str) -> bytes:
+    """Gmail's base64url, which may come without its padding."""
+    missing = (4 - len(data) % 4) % 4
+    return base64.urlsafe_b64decode(data + "=" * missing)
+
+
 def _decode_part_data(data: str) -> str:
     if not data:
         return ""
@@ -127,11 +133,14 @@ def _attachment_parts(payload: dict, root: bool = True) -> list[tuple[str, dict]
     good for the messages.get response it came from, so a listed one is not
     found on the refetch download_attachment does. The root part's partId is
     "", which is no id to hand a caller, so it is called "root".
+
+    Every part with a filename is one: without an attachmentId, Gmail has
+    sent the part's whole content inline in body.data.
     """
     found = []
     body = payload.get("body", {})
-    if payload.get("filename") and body.get("attachmentId"):
-        key = payload.get("partId") or ("root" if root else body["attachmentId"])
+    key = payload.get("partId") or ("root" if root else body.get("attachmentId"))
+    if payload.get("filename") and key:
         found.append((key, payload))
     for part in payload.get("parts", []):
         found.extend(_attachment_parts(part, root=False))
@@ -446,12 +455,17 @@ class GmailClient:
     def find_attachment(self, message_id: str, attachment_id: str) -> dict:
         """The listed attachment's metadata from a fresh fetch, plus the
         gmail_attachment_id that fetch gives it — the one to download with.
-        A Gmail attachmentId from that same response is accepted too."""
+        A Gmail attachmentId from that same response is accepted too.
+        An attachment Gmail sent inline has no gmail_attachment_id; its
+        content, still encoded, is in inline_data."""
         parts = _attachment_parts(self._get_message(message_id).get("payload", {}))
         for key, part in parts:
-            if attachment_id in (key, part["body"]["attachmentId"]):
-                return {**_attachment_meta(key, part),
-                        "gmail_attachment_id": part["body"]["attachmentId"]}
+            gmail_id = part["body"].get("attachmentId")
+            if attachment_id == key or (gmail_id and attachment_id == gmail_id):
+                meta = {**_attachment_meta(key, part), "gmail_attachment_id": gmail_id}
+                if not gmail_id:
+                    meta["inline_data"] = part["body"].get("data", "")
+                return meta
         raise ValueError(f"Attachment {attachment_id} not found on message {message_id}.")
 
     def get_email(self, message_id: str) -> dict:
@@ -478,9 +492,7 @@ class GmailClient:
             ).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        raw_data = resp.get("data", "")
-        missing = (4 - len(raw_data) % 4) % 4
-        return base64.urlsafe_b64decode(raw_data + "=" * missing)
+        return _decode_bytes(resp.get("data", ""))
 
     # ── Manage ─────────────────────────────────────────────────────────────
 

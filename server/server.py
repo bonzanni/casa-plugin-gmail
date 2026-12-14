@@ -20,7 +20,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from casa_google_signin import (ConfirmationRequired, GoogleMcp, GoogleToolError,
                                 GoogleWriteUnconfirmed, SignIn, casa_broker)
-from gmail_client import BULK_CEILING, GmailClient, _refuse_system_label, criteria_to_query
+from gmail_client import (BULK_CEILING, GmailClient, _decode_bytes, _refuse_system_label,
+                          criteria_to_query)
 from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
@@ -692,6 +693,15 @@ def delete_filter(filter_id: str, description: str) -> str:
 
 # ── Attachments ────────────────────────────────────────────────────────────
 
+def _attachment_bytes(message_id: str, att_meta: dict) -> bytes:
+    """The content of the attachment find_attachment returned: fetched from
+    Gmail, or decoded from the message when Gmail sent it inline. Callers
+    check the size Gmail reports before this."""
+    if att_meta.get("gmail_attachment_id"):
+        return _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+    return _decode_bytes(att_meta.get("inline_data", ""))
+
+
 @_tool
 def list_attachments(message_id: str) -> str:
     """List all attachments on an email (attachment_id, name, MIME type, size). Pass attachment_id to download_attachment."""
@@ -716,7 +726,7 @@ def download_attachment(message_id: str, attachment_id: str, max_bytes: int = 10
             raise ValueError(f"Attachment exceeds size limit of {max_bytes} bytes. Pass max_bytes=0 to disable the limit.")
         if size > casa_handoff.MAX_FILE_BYTES:
             raise ValueError(f"Attachment is larger than {casa_handoff.MAX_FILE_BYTES} bytes, the handoff limit.")
-        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        data = _attachment_bytes(message_id, att_meta)
         fallback = f"attachment_{attachment_id}"[:100]
         try:
             out = casa_handoff.publish(
@@ -870,7 +880,7 @@ def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = 
                      "nothing was sent.")
         if att_meta["size_bytes"] > CHAT_MAX_BYTES:
             raise ValueError(too_large)
-        data = _client.get_attachment_data(message_id, att_meta["gmail_attachment_id"])
+        data = _attachment_bytes(message_id, att_meta)
         name = casa_handoff.clean_filename(
             att_meta["filename"], f"attachment_{attachment_id}"[:100])
         kind, sent_as, payload = _chat_form(name, data)
