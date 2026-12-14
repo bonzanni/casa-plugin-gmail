@@ -1153,10 +1153,99 @@ def test_the_newest_update_note_is_for_the_version_the_manifest_states():
     readme = _read(README)
     newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
     manifest = json.loads(_read(".claude-plugin", "plugin.json"))
-    assert newest == manifest["version"] == "0.20.0"
+    assert newest == manifest["version"] == "0.21.0"
     assert casa_google_signin.__version__ == "0.2.0"
     assert _read("server", "casa_google_signin", "VERSION").strip() == "0.2.0"
     assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
+
+
+# ── 0.21.0: one rule confirms a send; changes Google did not confirm ───────
+
+def _updating_to_0_21_0():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.21.0")
+    return readme[start:readme.index("#### Updating to 0.20.0", start)]
+
+
+def _quoted(text):
+    """`text` as a quote in prose: each placeholder of a template is the
+    ellipsis the README writes for a detail that varies."""
+    return re.sub(r"\{[a-z_]*\}", "…", text)
+
+
+def _the_new_texts():
+    import server
+    texts = {server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+             server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED,
+             server.SENT_NOT_LOGGED, server.FILTER_UNCONFIRMED,
+             server.FILTER_LABEL_UNCONFIRMED, CONFIG.mcp.check_suffix,
+             CONFIG.mcp.unconfirmed_text}
+    return {_quoted(t) for t in texts | set(server._UNCONFIRMED_CHANGES.values())}
+
+
+def test_the_update_to_0_21_0_says_to_stop_older_sessions_before_a_send():
+    """An older session that records a same send drops the pending receipt
+    0.21.0 keeps, so the next send under that request_id goes out: the
+    update note puts stopping them before the first send."""
+    section = " ".join(_updating_to_0_21_0().split())
+    assert ("**Before anything is sent on 0.21.0, stop every casa session that runs an "
+            "older version**") in section
+    assert ("Before the first send, end every casa session that has the plugin loaded, "
+            "or restart Casa") in section
+    assert "drops the pending receipt" in section
+    assert "**No new sign-in is needed when it replaces 0.19.0 or later**" in section
+
+
+def test_readme_names_the_changes_of_0_21_0():
+    """Each change of 0.21.0 has its sentence under "Updating to 0.21.0",
+    and the messages quoted there are the ones the code says."""
+    import server
+    section = " ".join(_updating_to_0_21_0().split())
+    for phrase in ("Attachments whose content Gmail sends inside the message are listed",
+                   "A send is confirmed only by a message ID in Google's answer",
+                   "carries no error beside it",
+                   "keeps a pending receipt under its `request_id`",
+                   "every send under that `request_id` is refused, whatever its recipients or subject",
+                   "still answers `already_sent`",
+                   "A receipt with an empty `message_id`",
+                   "A send with `from_address` is posted once**, by `send_message` and `reply` alike",
+                   "A change Google did not confirm says so",
+                   "The two sentences the sign-in library adds are worded for any tool"):
+        assert phrase in section, phrase
+    for said in (server.SEND_UNCONFIRMED, server.SEND_UNCONFIRMED_RETRY,
+                 server.SEND_MAY_HAVE_GONE_OUT, server.PENDING_NOT_LOGGED,
+                 server.SENT_NOT_LOGGED, CONFIG.mcp.check_suffix, CONFIG.mcp.unconfirmed_text):
+        assert f'"{_quoted(said)}"' in section, said
+    assert f'"{server.FILTER_LABEL_MADE.format(name="…").strip()}"' in section
+    for tool in sorted(server._UNCONFIRMED_CHANGES) + ["create_filter"]:
+        assert f"`{tool}`" in section, tool
+
+
+def test_troubleshooting_quotes_every_new_text_of_0_21_0():
+    import server
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    for said in _the_new_texts():
+        assert said in trouble, said
+    made = server.FILTER_LABEL_MADE.format(name="…")
+    assert f"**`{made}Creating the filter failed: …`**" in trouble
+
+
+def test_the_skill_says_what_a_pending_request_id_does():
+    """The agent's guide says what is known about an unconfirmed send and
+    names how long its request_id is refused, without predicting more."""
+    skill = " ".join(_read("skills", "gmail", "SKILL.md").split())
+    assert ("**A send that comes back `sent_unconfirmed`:** Google did not confirm whether "
+            "the email went out. Do not send it again; check Sent first (or ask the user to). "
+            "If it is not there, send it with a new request_id. Unless the answer carries a "
+            "`note`, further sends under the old request_id are refused while its pending "
+            "receipt is in the sent log (90 days, or until an erase), and a send it already "
+            "confirmed answers `already_sent`; a send made without a request_id is not "
+            "guarded at all") in skill
+    assert "from then on" not in skill
+    assert "could not be read" not in skill
+    assert ("unless a send under that `request_id` came back `sent_unconfirmed`: then every "
+            "send under it is refused") in skill
 
 
 def test_readme_says_what_an_erase_leaves_and_how_long_it_waits():
