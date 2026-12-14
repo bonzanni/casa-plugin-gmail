@@ -49,13 +49,18 @@ def _decode_bytes(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * missing)
 
 
-def _decoded_length(data: str) -> int:
+def _decoded_length(data: str) -> int | None:
     """How many bytes Gmail's base64url `data` decodes to, read off its
-    length without decoding it; 0 for text that is not base64url, which
-    decodes to no faithful content."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", data) or len(data.rstrip("=")) % 4 == 1:
-        return 0
-    return len(data.rstrip("=")) * 3 // 4
+    length without decoding it; None when it is not base64url: only the
+    url-safe alphabet, padding only at the end and only as much as the
+    length needs, and no length that leaves one stray character."""
+    body = data.rstrip("=")
+    padding = len(data) - len(body)
+    if not re.fullmatch(r"[A-Za-z0-9_-]*", body) or len(body) % 4 == 1:
+        return None
+    if padding and padding != -len(body) % 4:
+        return None
+    return len(body) * 3 // 4
 
 
 def _decode_part_data(data: str) -> str:
@@ -562,13 +567,18 @@ class GmailClient:
                 meta = {**_attachment_meta(key, part), "gmail_attachment_id": gmail_id}
                 if not gmail_id:
                     data = part["body"].get("data") or ""
-                    if meta["size_bytes"] and not _decoded_length(data):
+                    length = _decoded_length(data)
+                    if length is None:
+                        raise ValueError(
+                            f"Gmail sent the content of attachment {attachment_id} in a form "
+                            "that cannot be read; nothing was handed over.")
+                    if meta["size_bytes"] and not length:
                         raise ValueError(
                             f"Gmail lists attachment {attachment_id} at {meta['size_bytes']} "
                             "bytes but sent no content for it; nothing was handed over.")
                     # The size checks run before decoding: on what the content
                     # decodes to, when Gmail declares less.
-                    meta["size_bytes"] = max(meta["size_bytes"], _decoded_length(data))
+                    meta["size_bytes"] = max(meta["size_bytes"], length)
                     meta["inline_data"] = data
                 return meta
         raise ValueError(f"Attachment {attachment_id} not found on message {message_id}.")
