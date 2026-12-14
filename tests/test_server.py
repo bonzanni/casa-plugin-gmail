@@ -483,19 +483,47 @@ def test_an_inline_attachment_declared_with_bytes_but_sent_without_is_refused(
     assert file_broker.deposits == []
 
 
-@pytest.mark.parametrize("encoded", ["====", "JV*E", "J"], ids=["padding-only", "not-base64url", "one-character"])
-def test_an_inline_attachment_declared_with_bytes_whose_content_is_none_is_refused(
-        monkeypatch, tmp_path, handoff, outbox, file_broker, encoded):
-    """Content that decodes to no bytes, or is not base64url, is no content:
-    until now "====" was handed over as an empty file (inside a zip in the
-    chat), and text with other characters was decoded leniently."""
+UNREADABLE = {
+    "padding-only": ("====", 3),
+    "not-base64url": ("JV*E", 3),
+    "one-character": ("J", 3),
+    "padding-a-whole-quartet-does-not-need": ("YWJj=", 3),
+    "padding-in-the-middle": ("YW=j", 3),
+    "too-much-padding": ("YQ===", 1),
+    "a-stray-character-declared-empty": ("YWJj!", 0),
+    "standard-base64-declared-empty": ("YW+j", 0),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNREADABLE))
+def test_inline_content_that_is_not_base64url_is_refused_before_the_size_checks(
+        monkeypatch, tmp_path, handoff, outbox, file_broker, case):
+    """Gmail sends inline content as base64url: its url-safe alphabet, and
+    padding only at the end and only as much as the length needs. Anything
+    else is refused as content that cannot be read, whatever size Gmail
+    declares, before anything is decoded. Until now "YWJj=" was handed over
+    as "abc", and "YWJj!" declared at 0 bytes passed every size check at 0
+    and was then decoded leniently."""
     import server
-    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, 3))
-    with pytest.raises(ValueError, match="sent no content for it"):
-        server.download_attachment("msg1", "root")
-    with pytest.raises(ValueError, match="sent no content for it"):
+    encoded, size = UNREADABLE[case]
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, size))
+    decoded = _decode_spy(monkeypatch)
+    with pytest.raises(ValueError, match="in a form that cannot be read"):
+        server.download_attachment("msg1", "root", max_bytes=1)
+    with pytest.raises(ValueError, match="in a form that cannot be read"):
         server.send_attachment_to_chat("msg1", "root")
-    assert file_broker.deposits == []
+    assert decoded == [] and file_broker.deposits == []
+
+
+@pytest.mark.parametrize("encoded, data", [("YWJj", b"abc"), ("YWI=", b"ab"), ("YWI", b"ab")],
+                         ids=["whole-quartet", "padded", "unpadded"])
+def test_readable_inline_content_is_downloaded(monkeypatch, tmp_path, handoff, encoded, data):
+    """Regression control: base64url as Gmail sends it, padded or not."""
+    import casa_handoff
+    import server
+    _inline_client(monkeypatch, tmp_path, lambda n: _inline_part(encoded, len(data)))
+    out = json.loads(server.download_attachment("msg1", "root"))
+    assert casa_handoff.capture(out["path"]) == ("scan.pdf", data)
 
 
 def test_a_zero_byte_inline_attachment_is_downloaded(monkeypatch, tmp_path, handoff):
