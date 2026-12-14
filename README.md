@@ -122,6 +122,17 @@ Updating the plugin on a working system does not disturb the connection, and doe
 
 Casa also runs `setup_gmail` after an update. On an install whose stored sign-in carries all four permissions it answers `already_connected` with the connected account and makes no link, so that line is your confirmation. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
 
+#### Updating to 0.21.2
+
+**No new sign-in is needed when it replaces 0.19.0 or later, and nothing on disk changes**: the sign-in files, the sent log and saved attachments are read as they were written. An install on a version before 0.21.0 also follows *Updating to 0.21.0* below. A session that already runs 0.21.1 keeps the code it started with until it ends; nothing in this update depends on every session running 0.21.2.
+
+What 0.21.2 does differently, all in how the Gmail API's answer to a delete or a bulk label change is judged:
+
+- **`delete_label` and `delete_filter` make their delete once, and report Google's answer to it.** Before, the Gmail API's transport sent the delete a second time when the connection dropped before Google's answer began; when Google had run the first, the second got "not found", and the tool answered `deleted: false` ("not found (already deleted?)" or "not found") for a delete it had made. Now a 2xx is `deleted: true` and a 404 is "not found", as before; no answer, a dropped connection, a redirect or a 5xx is a tool error: "Google did not confirm whether it deleted the label; check list_labels before trying again." (`delete_filter`: "Google did not confirm whether it deleted the filter; check list_filters before trying again."). Before, a 5xx was reported as "Gmail API error 503: …".
+- **The label changes of `create_filter` with `apply_to_existing` and of `bulk_manage` count only what Google confirmed.** Each batch of up to 1000 messages is sent once. A batch whose answer is lost, is a redirect or is a 5xx ends the run: `processed` counts the messages of the batches Google confirmed, and `error` is "Google did not confirm whether it changed the other … messages; check the current state before making the change again.", the number being the messages of that batch and of those not sent after it. Before, a batch Google had applied but answered with a 5xx was not counted in `processed`, and a batch whose answer was lost was sent again.
+
+The answers for a confirmed delete or change, for a refusal and for "not found" are worded as before; trashing with `bulk_manage` is unchanged. The sent log, the locks and the erase are unchanged.
+
 #### Updating to 0.21.1
 
 0.21.1 carries release 0.3.0 of the sign-in library it shares with the other Casa plugins for Google. **No new sign-in is needed when it replaces 0.19.0 or later, and nothing on disk changes**: the sign-in files, the sent log and saved attachments are read as they were written. An install on a version before 0.21.0 also follows *Updating to 0.21.0* below, including stopping every older session before the first send. A session that already runs 0.21.0 keeps the code it started with until it ends; nothing in this update depends on every session running 0.21.1.
@@ -356,6 +367,12 @@ Each entry quotes a message as the plugin words it; `…` stands for a detail th
 
 **`Google did not confirm whether it created the label "…", and the filter was not attempted; check list_labels before trying again.`** (tool error from `create_filter` with `label_name`)
 → The label step was not confirmed, so the filter was not asked for. Check `list_labels`; calling `create_filter` again uses the label if it is there.
+
+**`Google did not confirm whether it deleted the label; check list_labels before trying again.`** (tool error from `delete_label`; `delete_filter` says "Google did not confirm whether it deleted the filter; check list_filters before trying again.")
+→ Google may have deleted it: the answer was lost, or was a redirect or a server error. Look with the tool named; if it is still listed, delete it again.
+
+**`Google did not confirm whether it changed the other … messages; check the current state before making the change again.`** (`error` in the answer of `bulk_manage`, or in `applied_to_existing` of `create_filter`)
+→ `processed` counts the messages Google confirmed changing; for a batch after them Google's answer was lost, or was a redirect or a server error, and the rest were not sent. Some of them may have been changed. Search for the mail that still needs the change before making it again; making a change again after another one can undo that one.
 
 **`The label "…" was created. Creating the filter failed: …`** (tool error from `create_filter` with `label_name`)
 → The label was new and is kept; the filter was refused for the reason given. Fix what it says and call `create_filter` again: it uses the label that is now there.
