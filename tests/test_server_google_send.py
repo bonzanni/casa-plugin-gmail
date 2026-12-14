@@ -514,7 +514,12 @@ def test_legacy_sent_log_record_blocks_duplicate(served, google, data, stored_to
     assert served._client.method_calls == []
 
 
-# ── Failures: nothing recorded ─────────────────────────────────────────────
+# ── Failures, and sends Google did not confirm ─────────────────────────────
+
+REFUSED = ("Not sent: an earlier send with this request_id may have gone out; check "
+           "Sent, and send what is missing with a new request_id.")
+UNCONFIRMED_WITH_ID = ("Google did not confirm whether it sent this email; check Sent, "
+                       "and if it is not there send it again with a new request_id.")
 
 class _Spy:
     def __init__(self, inner):
@@ -526,32 +531,37 @@ class _Spy:
 
 
 @pytest.mark.parametrize("tool", sorted(CALLS))
-def test_send_failure_records_nothing(served, google, monkeypatch, tool):
-    """Review Focus 2: Google unavailable on the answered round."""
+def test_a_503_on_the_answered_round_is_pending(served, google, monkeypatch, tool):
+    """Review Focus 2: Google unavailable on the answered round. Until 0.20.0
+    a tool error with nothing recorded; a 5xx after the request left settles
+    nothing, so the send is unconfirmed and its request_id pending."""
     spy = _Spy(served._google)
     monkeypatch.setattr(served, "_google", spy)
     record = MagicMock(wraps=served._log.record)
     monkeypatch.setattr(served._log, "record", record)
     google.fault("tools/call", "status", status=503, skip=1)
-    text = call_error(tool, CALLS[tool] | {"request_id": "r-1"})
-    assert "unavailable" in text and "check Sent" in text
-    record.assert_not_called()
+    out = call(tool, CALLS[tool] | {"request_id": "r-1"})
+    assert out == {"status": "sent_unconfirmed", "message": UNCONFIRMED_WITH_ID}
+    assert record.call_count == 1 and record.call_args.kwargs["pending"] is True
     assert spy.calls == [tool]
     assert google.sent == []
 
 
-def test_sent_unconfirmed_records_nothing_and_says_so(served, google, monkeypatch):
+def test_sent_unconfirmed_keeps_a_pending_receipt_and_says_so(served, google, monkeypatch):
+    """Until 0.20.0 nothing was recorded for an unconfirmed send."""
     record = MagicMock(wraps=served._log.record)
     monkeypatch.setattr(served._log, "record", record)
     google.fault("tools/call", "body", skip=1, body=b"not json")
     out = call("send_message", SEND | {"request_id": "r-1"})
-    assert out["status"] == "sent_unconfirmed"
-    assert "check Sent" in out["message"]
-    record.assert_not_called()
+    assert out == {"status": "sent_unconfirmed", "message": UNCONFIRMED_WITH_ID}
+    assert record.call_count == 1 and record.call_args.kwargs["pending"] is True
     assert google.sent == ["send_message"]
 
 
 def test_a_completed_send_without_an_id_still_stops_a_retry(served, google, monkeypatch):
+    """Until 0.20.0 such a send was recorded as sent with an empty id, and
+    its retry answered already_sent. It is unconfirmed: the retry is
+    refused, and the agent is told to check Sent."""
     class NoId:
         def __init__(self):
             self.calls = 0
@@ -563,9 +573,9 @@ def test_a_completed_send_without_an_id_still_stops_a_retry(served, google, monk
     fake = NoId()
     monkeypatch.setattr(served, "_google", fake)
     first = call("send_message", SEND | {"request_id": "r-1"})
-    again = call("send_message", SEND | {"request_id": "r-1"})
-    assert first == {"message_id": "", "already_sent": False}
-    assert again == {"message_id": "", "already_sent": True}
+    assert first == {"status": "sent_unconfirmed", "message": UNCONFIRMED_WITH_ID}
+    text = call_error("send_message", SEND | {"request_id": "r-1"})
+    assert text == f"Error executing tool send_message: {REFUSED}"
     assert fake.calls == 1
 
 
@@ -709,7 +719,7 @@ def test_an_erase_during_a_send_by_the_gmail_api_is_incomplete(served, google, d
 
     def send_email(*args, **kwargs):
         erased.append(json.loads(served.erase_gmail_data()))
-        return "rest-1"
+        return {"id": "rest-1"}
     served._client.send_email.side_effect = send_email
     arguments = SEND | {"request_id": "r-1", "from_address": "alias@example.com"}
     assert call("send_message", arguments) == {"message_id": "rest-1", "already_sent": False}
@@ -837,7 +847,7 @@ def test_a_request_lock_that_cannot_be_taken_sends_nothing(served, google, monke
     import sent_log
     arguments = SEND | {"request_id": "r-1"} | (
         {"from_address": from_address} if from_address else {})
-    served._client.send_email.return_value = "rest-1"
+    served._client.send_email.return_value = {"id": "rest-1"}
     with monkeypatch.context() as patched:
         refused = _request_lock_fails(patched, step, data)
         text = call_error("send_message", arguments)
@@ -864,9 +874,9 @@ def test_a_sent_log_write_failure_still_reports_the_send(served, google, monkeyp
         raise OSError(28, "No space left on device")
     monkeypatch.setattr(served._log, "record", full)
     out = call("send_message", SEND | {"request_id": "r-1"})
-    assert out["message_id"] == "sent-1" and out["already_sent"] is False
-    assert "sent log could not be written" in out["note"]
-    assert "send it again" in out["note"]
+    assert out == {"message_id": "sent-1", "already_sent": False, "note": (
+        "Sent, but the sent log could not be written reliably ([Errno 28] No space "
+        "left on device); do not send it again.")}
     assert google.sent == ["send_message"]
 
 
@@ -898,7 +908,7 @@ def test_a_sent_log_that_cannot_be_read_sends_nothing(served, google, monkeypatc
     import sent_log
     arguments = SEND | {"request_id": "r-1"} | (
         {"from_address": from_address} if from_address else {})
-    served._client.send_email.return_value = "rest-1"
+    served._client.send_email.return_value = {"id": "rest-1"}
     first = call("send_message", arguments)
     assert first["already_sent"] is False
     log = data / "sent_log.json"

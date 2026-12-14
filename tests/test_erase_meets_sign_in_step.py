@@ -65,7 +65,7 @@ class _Work:
         self._world, self._monkeypatch = server_world, monkeypatch
         if tool == "send_message":
             self.arguments = SEND
-            server_world.rest.send_email.side_effect = self._act("m-1")
+            server_world.rest.send_email.side_effect = self._act({"id": "m-1"})
         else:
             handoff = tmp_path / "handoff"
             handoff.mkdir(mode=0o770)

@@ -78,6 +78,10 @@ CONFIG = PluginConfig(
         url="https://gmailmcp.googleapis.com/mcp/v1",
         server_name="Gmail",
         maybe_done_tools=SENDING_TOOLS,
+        # A send that got no answer after the request may have left (no
+        # status, or a 5xx that does not say it was not run) may have gone
+        # out: it is unconfirmed, and the send path keeps a pending receipt.
+        unanswered_write_is_unconfirmed=True,
         check_suffix="Nothing confirms whether it went out: check Sent before trying again.",
         unconfirmed_text=("Google may have sent it, but its answer could not be read; "
                           "check Sent before trying again."),

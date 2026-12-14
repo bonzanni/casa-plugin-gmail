@@ -927,6 +927,26 @@ def list_send_as() -> str:
 # (log_lock) guards its file only and is never held across an await. A
 # server older than 0.18.2 running beside this one takes no lock file, which
 # is why the README says to restart every session after updating.
+#
+# A send is confirmed only by a message id in Google's answer, on both
+# paths. Any other outcome after the request may have left is
+# "sent_unconfirmed", and with a request_id the log keeps a pending receipt:
+# while it is in the log (90 days, or until an erase) every send under that
+# id is refused (SEND_MAY_HAVE_GONE_OUT). What Google refused, or never
+# received, raises as Google's error and records nothing.
+
+SEND_UNCONFIRMED = ("Google did not confirm whether it sent this email; check Sent "
+                    "before trying again.")
+SEND_UNCONFIRMED_RETRY = ("Google did not confirm whether it sent this email; check "
+                          "Sent, and if it is not there send it again with a new "
+                          "request_id.")
+SEND_MAY_HAVE_GONE_OUT = ("Not sent: an earlier send with this request_id may have "
+                          "gone out; check Sent, and send what is missing with a new "
+                          "request_id.")
+PENDING_NOT_LOGGED = ("The sent log could not be written reliably ({error}); check "
+                      "Sent before any retry.")
+SENT_NOT_LOGGED = ("Sent, but the sent log could not be written reliably ({error}); "
+                   "do not send it again.")
 
 _send_locks: dict[str, list] = {}       # request_id -> [asyncio.Lock, users]
 
@@ -982,9 +1002,12 @@ def _google_arguments(**arguments) -> dict:
 
 async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                      reply: bool = False) -> str:
-    """Check the sent log, run `send` (async, returns the message id), record.
-    `subject` is the log's key for the message (for a reply or forward, the
-    message it answers).
+    """Check the sent log, run `send` (async, returns Google's answer),
+    record. `subject` is the log's key for the message (for a reply or
+    forward, the message it answers). The send is confirmed only by a
+    non-empty message id in the answer (`_message_id`); anything else that
+    `send` returns, and GoogleWriteUnconfirmed, is sent_unconfirmed, with a
+    pending receipt under a request_id.
 
     Shielded from cancellation, the locks included: a call cancelled while
     Google sends (Casa's notifications/cancelled interrupts the handler)
@@ -1024,13 +1047,26 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                                 f"The sent log could not be read ({exc}), so I cannot tell "
                                 "whether this request_id was already sent. Nothing was sent. "
                                 "Try again in a moment.") from None
+                        if existing is sent_log.PENDING:
+                            raise ValueError(SEND_MAY_HAVE_GONE_OUT)
                         if existing is not None:
                             return _ok({"message_id": existing, "already_sent": True})
                     try:
-                        message_id = await send()
-                    except GoogleWriteUnconfirmed as exc:
-                        # Google may have sent it; with no id there is nothing to record.
-                        return _ok({"status": "sent_unconfirmed", "message": str(exc)})
+                        message_id = _message_id(await send())
+                        if message_id is None:
+                            raise GoogleWriteUnconfirmed(SEND_UNCONFIRMED)
+                    except GoogleWriteUnconfirmed:
+                        # Google may have sent it. The pending receipt stops this
+                        # request_id; a note says when it may not have been kept.
+                        result = {"status": "sent_unconfirmed", "message":
+                                  SEND_UNCONFIRMED_RETRY if request_id else SEND_UNCONFIRMED}
+                        if request_id:
+                            try:
+                                _log.record(request_id, None, to, subject, cc=cc, bcc=bcc,
+                                            pending=True)
+                            except OSError as exc:
+                                result["note"] = PENDING_NOT_LOGGED.format(error=exc)
+                        return _ok(result)
                     except ConfirmationRequired as exc:
                         raise ValueError(f"{exc} Nothing was sent.") from None
                     result = {"message_id": message_id, "already_sent": False}
@@ -1038,10 +1074,8 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                         try:
                             _log.record(request_id, message_id, to, subject, cc=cc, bcc=bcc)
                         except OSError as exc:
-                            # Sent all the same: say so, and that a retry would send again.
-                            result["note"] = (
-                                f"Sent, but the sent log could not be written ({exc}), so a "
-                                "retry with this request_id would send it again.")
+                            # Sent all the same; whether the receipt was kept is unknown.
+                            result["note"] = SENT_NOT_LOGGED.format(error=exc)
                     return _ok(result)
         except sent_log.RequestLockUnavailable as exc:
             # Raised before the lock is held, so before the check and the send;
@@ -1052,11 +1086,19 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                 "Nothing was sent. Try again in a moment.") from None
 
 
-async def _google_send(tool: str, arguments: dict) -> str:
-    result = await _google.call(tool, arguments, confirm="once")
-    # Google completed the send: even without an id it is recorded, so a
-    # retry with the same request_id is answered already_sent.
-    return result.get("id") or ""
+def _message_id(answer) -> str | None:
+    """The message id that confirms a send, or None. Google's answer to a
+    send (its server's structured result, or the Gmail API's message)
+    names the message it sent; an answer with no such id, or with an error
+    beside one, settles nothing."""
+    if not isinstance(answer, dict) or "error" in answer:
+        return None
+    message_id = answer.get("id")
+    return message_id if isinstance(message_id, str) and message_id else None
+
+
+async def _google_send(tool: str, arguments: dict) -> dict:
+    return await _google.call(tool, arguments, confirm="once")
 
 
 @_tool

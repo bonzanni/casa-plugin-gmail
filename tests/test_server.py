@@ -31,8 +31,8 @@ def _send_mocks(monkeypatch, tmp_path):
     """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
-    mock_client.send_email.return_value = "sent-cc"
-    mock_client.reply_to_message.return_value = "reply-cc"
+    mock_client.send_email.return_value = {"id": "sent-cc"}
+    mock_client.reply_to_message.return_value = {"id": "reply-cc"}
     mock_log = MagicMock()
     mock_log.check.return_value = None
     # A real place for the sends lock beside the mocked log.
@@ -439,7 +439,7 @@ def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeyp
     import casa_handoff
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
-    mc.send_email.return_value = "sent"
+    mc.send_email.return_value = {"id": "sent"}
     monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None),
                                                   path=str(tmp_path / "sent_log.json")))
     google = MagicMock()

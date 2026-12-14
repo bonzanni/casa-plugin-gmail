@@ -742,7 +742,9 @@ class GmailClient:
         from_address: str = "",
         cc: list[str] | str = "",
         bcc: list[str] | str = "",
-    ) -> str:
+    ) -> dict:
+        """Send a new email; returns Google's answer, in which the caller
+        looks for the message id that confirms it."""
         to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
         _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
         msg = self._build_message(
@@ -756,10 +758,9 @@ class GmailClient:
         )
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         try:
-            resp = self._service.users().messages().send(userId="me", body={"raw": raw}).execute()
+            return self._service.users().messages().send(userId="me", body={"raw": raw}).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        return resp["id"]
 
     def reply_to_message(
         self,
@@ -770,10 +771,11 @@ class GmailClient:
         from_address: str = "",
         cc: list[str] | str = "",
         bcc: list[str] | str = "",
-    ) -> str:
+    ) -> dict:
         """Reply to `message_id`, in its thread, to exactly `to`, `cc` and
         `bcc`: the recipients the user approved. The original message gives
-        only the thread, the subject and the Message-ID to answer."""
+        only the thread, the subject and the Message-ID to answer. Returns
+        Google's answer to the send, as `send_email` does."""
         to, cc, bcc = _joined(to), _joined(cc), _joined(bcc)
         _refuse_header_breaks(to=to, cc=cc, bcc=bcc, from_address=from_address)
         # Every recipient is read before Gmail is asked anything.
@@ -811,10 +813,9 @@ class GmailClient:
         if original.get("threadId"):
             send_body["threadId"] = original["threadId"]
         try:
-            resp = self._service.users().messages().send(userId="me", body=send_body).execute()
+            return self._service.users().messages().send(userId="me", body=send_body).execute()
         except HttpError as exc:
             raise _translate_error(exc)
-        return resp["id"]
 
     def _build_message(
         self,

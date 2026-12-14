@@ -63,12 +63,12 @@ def test_a_send_whose_outcome_is_unknown_says_to_check_sent():
         "check Sent before trying again.")
 
 
-def test_a_send_google_did_not_answer_stays_unavailable_and_both_confirm_modes_stay():
-    """The two options library 0.2.0 added are left as they come. A send
-    that got no answer, or a 5xx, is "unavailable" with the sentence saying
-    to check Sent, not "sent_unconfirmed". A send answers Google's
+def test_a_send_google_did_not_answer_is_unconfirmed_and_both_confirm_modes_stay():
+    """A send that got no answer after the request may have left, or a 5xx
+    that does not say it was not run, is "sent_unconfirmed" (until 0.20.0
+    it was "unavailable", with nothing recorded). A send answers Google's
     confirmation once, an allowed read once or always."""
-    assert CONFIG.mcp.unanswered_write_is_unconfirmed is False
+    assert CONFIG.mcp.unanswered_write_is_unconfirmed is True
     assert CONFIG.mcp.confirm_modes == frozenset({"once", "always"})
 
 

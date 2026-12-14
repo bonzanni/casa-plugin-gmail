@@ -351,8 +351,7 @@ def test_trash_and_spam_refuse_unknown_kind():
 def test_send_email_calls_send_api():
     client = make_client()
     client._service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "sent1"}
-    msg_id = client.send_email("to@b.com", "Hello", "Body text")
-    assert msg_id == "sent1"
+    assert client.send_email("to@b.com", "Hello", "Body text") == {"id": "sent1"}
 
 def test_send_email_rate_limit_raises():
     from googleapiclient.errors import HttpError
@@ -389,8 +388,8 @@ def _reply_client(**original):
 
 def test_reply_to_message_returns_message_id():
     client = _reply_client()
-    msg_id = client.reply_to_message("msg1", ["sender@example.com"], "My reply")
-    assert msg_id == "reply1"
+    answer = client.reply_to_message("msg1", ["sender@example.com"], "My reply")
+    assert answer == {"id": "reply1"}
     messages = client._service.users.return_value.messages.return_value
     assert messages.get.call_args.kwargs["id"] == "msg1"
     assert messages.send.call_args.kwargs["body"]["threadId"] == "thr1"
@@ -1330,7 +1329,7 @@ def test_reply_to_an_unusual_display_name_keeps_name_and_address(from_header, pa
     # 0.17.0: the reply goes to the approved `to`, never to the From header;
     # a name with specials is given quoted, as in any caller-written list.
     client = _reply_client(from_addr=from_header)
-    assert client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body") == "reply1"
+    assert client.reply_to_message("msg1", [f'"{pair[0]}" <{pair[1]}>'], "body") == {"id": "reply1"}
     assert _recipients(_sent_raw(client), "To") == [pair]
 
 
