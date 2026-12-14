@@ -63,6 +63,9 @@ AFTER_THE_SEND = {
     "result-without-an-id": dict(kind="rewrite", fn=_answer(result={
         "resultType": "complete", "content": [{"type": "text", "text": "sent"}],
         "structuredContent": {"threadId": "thr-9"}})),
+    "result-with-an-empty-id": dict(kind="rewrite", fn=_answer(result={
+        "resultType": "complete", "content": [{"type": "text", "text": "sent"}],
+        "structuredContent": {"id": "", "threadId": "thr-9"}})),
 }
 
 
@@ -212,6 +215,23 @@ def test_a_receipt_without_a_message_id_reads_as_pending(served, google, log, ol
         receipt["message_id"] = ""
     log.write_text(json.dumps({"r-1": sent_log._entry([receipt])}))
     text = call_error("send_message", SEND | {"request_id": "r-1"})
+    assert text == _told("send_message", REFUSED)
+    assert google.calls() == [] and google.sent == []
+
+
+def test_a_confirmed_receipt_after_an_old_empty_one_still_answers(served, google, log):
+    """The receipts of one request_id in the order 0.20.0 could leave them:
+    one with an empty message id, then a confirmed send to other recipients.
+    The confirmed send is still answered already_sent; any other send under
+    the request_id is refused."""
+    now = datetime.now(timezone.utc).isoformat()
+    old = {"timestamp": now, "message_id": "", "to": ["b@example.com"],
+           "subject": "Invoice 7", "cc": [], "bcc": []}
+    sent = old | {"message_id": "sent-0", "to": ["a@example.com"]}
+    log.write_text(json.dumps({"r-1": sent_log._entry([old, sent])}))
+    assert call("send_message", SEND | {"request_id": "r-1"}) == {
+        "message_id": "sent-0", "already_sent": True}
+    text = call_error("send_message", SEND | {"request_id": "r-1", "to": ["b@example.com"]})
     assert text == _told("send_message", REFUSED)
     assert google.calls() == [] and google.sent == []
 
