@@ -497,7 +497,10 @@ class GmailClient:
         except Exception as exc:
             error = exc
         finally:
-            once.close()
+            try:
+                once.close()
+            except OSError:
+                pass        # the answer is recorded; closing changes nothing at Google
         if error is not None and not once.sends:
             raise error
         return answer, error, (once.sends[-1] if once.sends else None)

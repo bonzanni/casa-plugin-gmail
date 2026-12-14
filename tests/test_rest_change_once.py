@@ -286,3 +286,41 @@ def test_a_redirected_backfill_batch_is_not_confirmed(rest_filters, google, redi
     assert out["applied_to_existing"] == {"matched": 2, "processed": 0, "more_remaining": False,
                                           "error": BATCH_UNCONFIRMED}
     assert len(_changes(rest_filters)) == 1 and len(rest_filters.gets()) == 1
+
+
+# ── A failure to close the connection after Google's answer ────────────────
+
+CLOSE_AFTER = {
+    "204": (http_answer(204, close=False),
+            {"matched": 1001, "processed": 1001, "more_remaining": False}),
+    "503": (http_answer(503, '{"error": {"code": 503, "message": "backend"}}', close=False),
+            {"matched": 1001, "processed": 1000, "more_remaining": False,
+             "error": ("Google did not confirm whether it changed the other 1 messages; "
+                       "check the current state before making the change again.")}),
+}
+
+
+@pytest.mark.parametrize("second", sorted(CLOSE_AFTER))
+def test_a_failed_close_after_the_answer_keeps_the_answer(rest_filters, google, monkeypatch,
+                                                          second):
+    """1001 messages, the first batch confirmed; closing the second batch's
+    connection fails after Google's answer to it came. The answer stands: a
+    204 counts the batch, a 503 is not confirmed. Before, the close's error
+    replaced it (the confirmed batch counted as unprocessed, the 503 reported
+    as the close's error)."""
+    import httplib2
+    close = httplib2.HTTPSConnectionWithTimeout.close
+    failed = []
+
+    def fail_on_the_second_change(conn):
+        close(conn)
+        if len(_changes(rest_filters)) == 2 and not failed:
+            failed.append(conn)
+            raise OSError(9, "Bad file descriptor")
+    monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "close", fail_on_the_second_change)
+    answer, applied = CLOSE_AFTER[second]
+    rest_filters.plan = {"get": _pages(1001), "other": [http_answer(204, close=False), answer]}
+    out = call("create_filter", BACKFILL)
+    assert out["created"] is True
+    assert out["applied_to_existing"] == applied
+    assert len(_changes(rest_filters)) == 2 and failed
