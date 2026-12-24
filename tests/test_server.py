@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 from unittest.mock import MagicMock, patch
 
+from helpers import send_as
+
 # A reference of the shape Casa's broker answers a deposit with.
 _REF_RE = re.compile(r"^casa-cap-[0-9a-f]{32}$")
 
@@ -31,6 +33,7 @@ def _send_mocks(monkeypatch, tmp_path):
     """REST client and sent log as mocks; Google records what it is asked."""
     import server
     mock_client = MagicMock()
+    mock_client.list_send_as.return_value = send_as("alias@workspace.example.com", "alias@b.com")
     mock_client.send_email.return_value = {"id": "sent-cc"}
     mock_client.reply_to_message.return_value = {"id": "reply-cc"}
     mock_log = MagicMock()
@@ -139,7 +142,7 @@ def test_manifest_declares_the_callback_and_no_stale_protected_tool():
     names = [t["name"] for t in manifest["casa"]["protectedTools"]]
     assert "gmail_auth_complete" not in names
     assert "gmail_auth_collect" not in names        # must stay unprotected
-    assert manifest["version"] == "0.21.2"
+    assert manifest["version"] == "0.21.3"
 
 
 # ── v0.7.0: casa.resultContract — Casa >= 0.290.0 refuses undeclared tools ──
@@ -543,6 +546,7 @@ def test_send_message_attaches_handoff_bytes_and_refuses_the_token_store(monkeyp
     import server
     mc = _att_client(monkeypatch, tmp_path, size=0, data=b"")
     mc.send_email.return_value = {"id": "sent"}
+    mc.list_send_as.return_value = send_as("me@b.cc")
     monkeypatch.setattr(server, "_log", MagicMock(check=MagicMock(return_value=None),
                                                   path=str(tmp_path / "sent_log.json")))
     google = MagicMock()
@@ -746,6 +750,7 @@ def _real_send_stack(monkeypatch, tmp_path):
     rest.GET_ANSWER = {"id": "x", "threadId": "thr1", "payload": {"headers": [
         {"name": "Subject", "value": "Hello"}, {"name": "From", "value": "alice@example.org"},
         {"name": "Message-ID", "value": "<orig@mail>"}]}}
+    rest.SEND_AS = [{"sendAsEmail": ALIAS, "isPrimary": True, "isDefault": True}]
     log_path = tmp_path / "sent_log.json"
     monkeypatch.setattr(server, "_client", GmailClient(rest_credentials()))
     monkeypatch.setattr(server, "_log", SentLog(str(log_path)))

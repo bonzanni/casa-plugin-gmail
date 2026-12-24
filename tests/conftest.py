@@ -28,6 +28,7 @@ sys.path.insert(1, os.path.join(_SERVER, "vendor"))
 
 from casa_google_signin import GoogleMcp  # noqa: E402  (needs the two paths above)
 from casa_google_signin.testing.fixtures import *  # noqa: E402,F401,F403
+from helpers import OP, send_as  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +64,7 @@ class ServerWorld:
     What the server builds when a sign-in comes into service is real, on
     the world's data directory (the attachment store and the sent log), with
     two exceptions. The Gmail API client is `rest`, a mock that records what
-    it is asked; `rest_builds` lists the credentials of each build. The
+    it is asked, for an account that can send from OP and alias@example.com; `rest_builds` lists the credentials of each build. The
     client for Google's Gmail MCP server is the library's real one, pointed
     at a `FakeGoogleMcp` on this machine once a test calls `use`; until then
     it points at Google, which the network guard refuses.
@@ -77,6 +78,7 @@ class ServerWorld:
         self.world = world
         self.server = server
         self.rest = MagicMock(name="rest")
+        self.rest.list_send_as.return_value = send_as(OP, "alias@example.com")
         self.rest_builds = []          # the credentials each Gmail API client was built from
         self.mcp = None                # the FakeGoogleMcp the server's Google client talks to
         self.mcp_builds = 0            # how often the server built its Google client

@@ -305,16 +305,17 @@ class RestGoogle:
 
     `received` lists every request read in full, in order, as `(host,
     method, path, body)`; `sends()`, `tokens()` and `gets()` pick out the
-    users.messages.send POSTs, the token refreshes and the GETs; any other
-    request (a DELETE, a batchModify) is of kind "other". `plan`
-    says, per kind ("send", "token", "get", "other"), the raw answers to the 1st,
+    users.messages.send POSTs, the token refreshes and the GETs, and
+    `listings()` the GETs of the send-as list, which `gets()` leaves out; any
+    other request (a DELETE, a batchModify) is of kind "other". `plan` says,
+    per kind ("send", "token", "send-as", "get", "other"), the raw answers to the 1st,
     2nd, ... request of that kind: bytes to write, `b""` to close without
     a status line, `HANG` to stay silent for `hang_seconds` and then
     close, or `CUT` to close as soon as the request's head is read, while
     its body is still coming (that request is listed with body `b""`).
     The connection is closed after each answer, whatever the answer says. A request past the plan is answered as Google would: a send
-    with a new message id (`m-<n>`), a refresh with a new token, a GET
-    with the message a reply answers. `refuse` makes every connection
+    with a new message id (`m-<n>`), a refresh with a new token, the send-as
+    list with `SEND_AS`, another GET with the message a reply answers. `refuse` makes every connection
     fail before anything is sent; `refuse_after_sends` = n makes every
     connection to the Gmail API fail once n send POSTs were received."""
 
@@ -324,6 +325,11 @@ class RestGoogle:
         {"name": "Subject", "value": "Hello"},
         {"name": "From", "value": "Sender <b@example.com>"},
         {"name": "Message-ID", "value": "<orig@mail.example>"}]}}
+    # As Google lists them: the primary address has no verificationStatus.
+    SEND_AS = [
+        {"sendAsEmail": "me@example.com", "isPrimary": True, "isDefault": True},
+        {"sendAsEmail": "alias@example.com", "verificationStatus": "accepted"},
+        {"sendAsEmail": "waiting@example.com", "verificationStatus": "pending"}]
 
     def __init__(self):
         self.received = []
@@ -355,6 +361,8 @@ class RestGoogle:
             return "token"
         if method == "POST" and "/messages/send" in path:
             return "send"
+        if method == "GET" and "/settings/sendAs" in path:
+            return "send-as"
         return "get" if method == "GET" else "other"
 
     def of_kind(self, kind: str) -> list:
@@ -368,6 +376,9 @@ class RestGoogle:
 
     def gets(self) -> list:
         return self.of_kind("get")
+
+    def listings(self) -> list:
+        return self.of_kind("send-as")
 
     def _serve(self, sock, host):
         try:
@@ -413,7 +424,17 @@ class RestGoogle:
         if kind == "token":
             return http_answer(200, json.dumps({"access_token": f"t-{nth + 1}",
                                                 "expires_in": 3600, "token_type": "Bearer"}))
+        if kind == "send-as":
+            return http_answer(200, json.dumps({"sendAs": self.SEND_AS}))
         return http_answer(200, json.dumps(self.GET_ANSWER))
+
+
+def send_as(*addresses: str) -> list[dict]:
+    """What `GmailClient.list_send_as` returns for an account that can send
+    from `addresses`, the first one its primary: for a mocked client."""
+    return [{"send_as_email": address, "is_default": i == 0, "is_primary": i == 0,
+             "verification_status": "accepted" if i else ""}
+            for i, address in enumerate(addresses)]
 
 
 _REASONS = {200: "OK", 202: "Accepted", 204: "No Content", 303: "See Other",

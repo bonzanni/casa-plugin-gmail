@@ -1153,7 +1153,7 @@ def test_the_newest_update_note_is_for_the_version_the_manifest_states():
     readme = _read(README)
     newest = re.search(r"^#### Updating to (\d+\.\d+\.\d+)$", readme, flags=re.M).group(1)
     manifest = json.loads(_read(".claude-plugin", "plugin.json"))
-    assert newest == manifest["version"] == "0.21.2"
+    assert newest == manifest["version"] == "0.21.3"
     assert "carries release 0.2.0 of the sign-in library" in _updating_to_0_20_0()
 
 
@@ -1431,3 +1431,40 @@ def test_readme_names_the_changes_of_0_21_2():
                  gmail_client.BATCH_UNCONFIRMED):
         assert f'"{_quoted(said)}"' in section, said
         assert _quoted(said) in trouble, said
+
+
+# ── 0.21.3: a from_address the account cannot send from is refused (#45) ───
+
+def _updating_to_0_21_3():
+    readme = _read(README)
+    start = readme.index("#### Updating to 0.21.3")
+    return readme[start:readme.index("#### Updating to 0.21.2", start)]
+
+
+def test_the_update_to_0_21_3_asks_for_no_new_sign_in():
+    section = " ".join(_updating_to_0_21_3().split())
+    assert ("**No new sign-in is needed when it replaces 0.19.0 or later, and nothing on "
+            "disk changes**") in section
+    assert "An install on a version before 0.21.0 also follows *Updating to 0.21.0* below" in section
+
+
+def test_readme_names_the_changes_of_0_21_3():
+    """Each change of 0.21.3 has its sentence under "Updating to 0.21.3", the
+    messages quoted there are the ones the code says, and Troubleshooting
+    explains each; tests/test_from_address_usable.py holds their tests."""
+    import server
+    section = " ".join(_updating_to_0_21_3().split())
+    for phrase in ("A `from_address` the account cannot send from is refused before anything "
+                   "is sent",
+                   "Gmail sent the email from the account's default address",
+                   "When the list cannot be read, the send is refused too",
+                   "A refused send leaves its `request_id` free",
+                   "What the sent log already holds for a `request_id` is answered as before",
+                   "A send without `from_address` is unchanged, and does not read the list"):
+        assert phrase in section, phrase
+    readme = " ".join(_read(README).split())
+    trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    assert "names more than one address gets this refusal too" in trouble
+    for said in (server.SENDER_NOT_USABLE, server.SENDER_NOT_CHECKED):
+        assert f'"{_quoted(said)}"' in section, said
+        assert f"**`{_quoted(said)}`**" in trouble, said
