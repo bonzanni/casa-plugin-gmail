@@ -130,7 +130,7 @@ What 0.21.3 does differently, all for `send_message` and `reply` with a `from_ad
 
 - **A `from_address` the account cannot send from is refused before anything is sent.** The plugin reads the account's send-as list at each such send. An address that is not in it, or is still waiting for verification (`pending`), is refused: "… cannot be used as sender (from_address); nothing was sent. The addresses that can: …. To add or confirm one: Gmail, Settings, Accounts, "Send mail as"." Before, Gmail sent the email from the account's default address, and the tool reported it sent without saying so. The primary address and every verified alias work as before, in any letter case, with or without a display name; a value that names more than one address is refused.
 - **When the list cannot be read, the send is refused too**: "The sender (from_address) could not be checked (…); nothing was sent. Try again in a moment."
-- **A refused send leaves its `request_id` free**: nothing is recorded, so the corrected email can be sent under it. The sent log answers first: a `request_id` already sent still answers `already_sent`, and one whose send Google did not confirm is still refused as that, whatever the `from_address`.
+- **A refused send leaves its `request_id` free**: nothing is recorded, so the corrected email can be sent under it. The sent log answers first: a send already made under the same `request_id`, with the same recipients and subject (for a reply, to the same message), still answers `already_sent`, and a `request_id` whose send Google did not confirm is still refused as that, whatever the `from_address`.
 - **The description of `list_send_as` says that the primary address can be used**, although it has no `verification_status`.
 
 A send without `from_address` is unchanged, and does not read the list. The sent log, the locks and the erase are unchanged.
@@ -358,7 +358,7 @@ Each entry quotes a message as the plugin words it; `…` stands for a detail th
 → An earlier send under this `request_id` came back `sent_unconfirmed`, and its pending receipt refuses every send under that ID, whatever its recipients or subject, for at least 90 days or until an erase. Nothing reached Google. Check Sent, again after a few minutes if the earlier send was recent, and send what is still not there with a new `request_id`.
 
 **`… cannot be used as sender (from_address); nothing was sent. The addresses that can: …. To add or confirm one: Gmail, Settings, Accounts, "Send mail as".`** (tool error from `send_message` or `reply` with `from_address`)
-→ The address is not one the account can send from, or its owner has not confirmed it yet. Gmail would have sent the email from the default address without saying so. Send it from one of the addresses named, or add or confirm the address in Gmail first; the same `request_id` can be used.
+→ The address is not one the account can send from, or its owner has not confirmed it yet. Gmail would have sent the email from the default address without saying so. Send it from one of the addresses named, or add or confirm the address in Gmail first; the same `request_id` can be used. A `from_address` that names more than one address gets this refusal too, even when each can be used: give one address.
 
 **`The sender (from_address) could not be checked (…); nothing was sent. Try again in a moment.`** (tool error from `send_message` or `reply` with `from_address`)
 → The account's send-as list could not be read, and the bracket says why. Nothing was sent or recorded, so the same call can be made again.

@@ -1459,11 +1459,13 @@ def test_readme_names_the_changes_of_0_21_3():
                    "Gmail sent the email from the account's default address",
                    "When the list cannot be read, the send is refused too",
                    "A refused send leaves its `request_id` free",
-                   "a `request_id` already sent still answers `already_sent`",
+                   "a send already made under the same `request_id`, with the same recipients "
+                   "and subject (for a reply, to the same message), still answers `already_sent`",
                    "A send without `from_address` is unchanged, and does not read the list"):
         assert phrase in section, phrase
     readme = " ".join(_read(README).split())
     trouble = readme.split("## Troubleshooting")[1].split(" ## Tools")[0]
+    assert "names more than one address gets this refusal too" in trouble
     for said in (server.SENDER_NOT_USABLE, server.SENDER_NOT_CHECKED):
         assert f'"{_quoted(said)}"' in section, said
         assert f"**`{_quoted(said)}`**" in trouble, said
