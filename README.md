@@ -465,7 +465,7 @@ plugin's own tests pin all forty-three.
 
 ⚠️ Protected tools — require tap-approval from the user before execution.
 
-> **SendAs note:** Only aliases with `verification_status: accepted` can be used as `from_address`. Unverified aliases will be rejected by Gmail.
+> **SendAs note:** `from_address` can be the primary address (it has no `verification_status`) or an alias with `verification_status: accepted`. The plugin refuses any other address before anything is sent: Gmail would send the email from the default address and not say so.
 
 ### What still uses the Gmail API
 

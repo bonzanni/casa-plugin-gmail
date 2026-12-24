@@ -20,8 +20,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from casa_google_signin import (ConfirmationRequired, GoogleMcp, GoogleToolError,
                                 GoogleWriteUnconfirmed, SignIn, casa_broker)
-from gmail_client import (BULK_CEILING, GmailClient, _decode_bytes, _refuse_system_label,
-                          criteria_to_query)
+from gmail_client import (BULK_CEILING, GmailClient, _decode_bytes, _parse_address_list,
+                          _refuse_system_label, criteria_to_query)
 from attachments import AttachmentManager
 import sent_log
 from sent_log import SentLog
@@ -965,7 +965,7 @@ def send_attachment_to_chat(message_id: str, attachment_id: str, caption: str = 
 
 @_tool
 def list_send_as() -> str:
-    """List available SendAs aliases for the configured Gmail account. Only aliases with verification_status='accepted' can be used as from_address."""
+    """List available SendAs aliases for the configured Gmail account. As from_address you can use the primary address, which has no verification_status, and any address with verification_status 'accepted'; one with 'pending' cannot be used until its owner has confirmed it."""
     _signin.require()
     return _ok(_client.list_send_as())
 
@@ -1012,6 +1012,11 @@ PENDING_NOT_LOGGED = ("The sent log could not be written reliably ({error}); che
                       "Sent before any retry.")
 SENT_NOT_LOGGED = ("Sent, but the sent log could not be written reliably ({error}); "
                    "do not send it again.")
+SENDER_NOT_USABLE = ("{address} cannot be used as sender (from_address); nothing was "
+                     "sent. The addresses that can: {usable}. To add or confirm one: "
+                     'Gmail, Settings, Accounts, "Send mail as".')
+SENDER_NOT_CHECKED = ("The sender (from_address) could not be checked ({error}); nothing "
+                      "was sent. Try again in a moment.")
 
 _send_locks: dict[str, list] = {}       # request_id -> [asyncio.Lock, users]
 
@@ -1052,6 +1057,25 @@ def _refuse_with_from_address(from_address: str, **fields) -> None:
                 f"{name}.")
 
 
+def _require_usable_sender(from_address: str) -> None:
+    """Gmail does not refuse a From the account cannot send from: it sends
+    the email from the default address and says nothing. So the address must
+    be in the send-as list, and not waiting for verification; the primary
+    address is listed with no status."""
+    try:
+        asked = [addr.lower() for _, addr in _parse_address_list("from_address", from_address)]
+    except ValueError as exc:
+        raise ValueError(f"{exc} Nothing was sent.") from None
+    try:
+        usable = [a for a in _client.list_send_as() if a["verification_status"] != "pending"]
+    except Exception as exc:
+        # A mail from the wrong address cannot be taken back; this can be retried.
+        raise ValueError(SENDER_NOT_CHECKED.format(error=exc)) from None
+    if len(asked) != 1 or asked[0] not in [a["send_as_email"].lower() for a in usable]:
+        raise ValueError(SENDER_NOT_USABLE.format(address=from_address, usable=", ".join(
+            a["send_as_email"] + (" (default)" if a["is_default"] else "") for a in usable)))
+
+
 def _google_attachments(files: list[tuple[str, bytes]]) -> list[dict]:
     import base64
     import mimetypes
@@ -1066,13 +1090,17 @@ def _google_arguments(**arguments) -> dict:
 
 
 async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
-                     reply: bool = False) -> str:
+                     from_address: str = "", reply: bool = False) -> str:
     """Check the sent log, run `send` (async, returns Google's answer),
     record. `subject` is the log's key for the message (for a reply or
     forward, the message it answers). The send is confirmed only by a
     non-empty message id in the answer (`_message_id`); anything else that
     `send` returns, and GoogleWriteUnconfirmed, is sent_unconfirmed, with a
     pending receipt under a request_id.
+
+    A `from_address` is checked after the sent log has answered and before
+    `send`: its refusal says nothing was sent, which is not so for a
+    request_id that was sent or may have been. The refusal records nothing.
 
     Shielded from cancellation, the locks included: a call cancelled while
     Google sends (Casa's notifications/cancelled interrupts the handler)
@@ -1116,6 +1144,8 @@ async def _send_once(request_id: str, to, subject: str, cc, bcc, send, *,
                             raise ValueError(SEND_MAY_HAVE_GONE_OUT)
                         if existing is not None:
                             return _ok({"message_id": existing, "already_sent": True})
+                    if from_address:
+                        _require_usable_sender(from_address)
                     try:
                         message_id = _message_id(await send())
                         if message_id is None:
@@ -1205,7 +1235,7 @@ async def send_message(
                 to=to, subject=subject, body=body, htmlBody=htmlBody, cc=cc, bcc=bcc,
                 includeSignature=includeSignature, replyThreadId=replyThreadId,
                 replyToMessageId=replyToMessageId, attachments=_google_attachments(files)))
-    return await _send_once(request_id, to, subject, cc, bcc, send)
+    return await _send_once(request_id, to, subject, cc, bcc, send, from_address=from_address)
 
 
 @_tool
@@ -1239,7 +1269,8 @@ async def reply(
             return await _google_send("reply", _google_arguments(
                 messageId=messageId, to=to, body=body, htmlBody=htmlBody, cc=cc, bcc=bcc,
                 includeSignature=includeSignature, attachments=_google_attachments(files)))
-    return await _send_once(request_id, to, f"reply to {messageId}", cc, bcc, send, reply=True)
+    return await _send_once(request_id, to, f"reply to {messageId}", cc, bcc, send,
+                            from_address=from_address, reply=True)
 
 
 @_tool

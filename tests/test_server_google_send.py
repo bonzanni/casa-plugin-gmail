@@ -378,6 +378,30 @@ def test_from_address_sends_by_rest(served, google, monkeypatch):
     assert google.calls() == []
 
 
+@pytest.mark.parametrize("tool", ["send_message", "reply"])
+def test_without_from_address_the_send_as_list_is_not_asked_for(served, google, tool):
+    """Regression control (0.21.2 did the same): the Gmail API is asked
+    nothing, the send-as list included."""
+    assert call(tool, CALLS[tool])["already_sent"] is False
+    assert google.sent == [tool]
+    assert served._client.method_calls == []
+
+
+@pytest.mark.parametrize("tool", ["send_message", "reply"])
+def test_a_send_refused_for_its_from_address_goes_out_without_one(served, google, monkeypatch,
+                                                                  data, tool):
+    """The refusal records nothing for the request_id, so the same call
+    without from_address is sent by Google's server, once."""
+    rest = _rest_stack(monkeypatch)
+    arguments = CALLS[tool] | {"request_id": "r-1"}
+    text = call_error(tool, arguments | {"from_address": "billing@example.com"})
+    assert "nothing was sent" in text
+    assert not (data / "sent_log.json").exists()
+    assert call(tool, arguments) == {"message_id": "sent-1", "already_sent": False}
+    assert call(tool, arguments) == {"message_id": "sent-1", "already_sent": True}
+    assert google.sent == [tool] and rest.sends() == []
+
+
 # ── The sent log: one send per request_id ──────────────────────────────────
 
 def test_same_request_id_sends_once(served, google):
