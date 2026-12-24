@@ -122,6 +122,19 @@ Updating the plugin on a working system does not disturb the connection, and doe
 
 Casa also runs `setup_gmail` after an update. On an install whose stored sign-in carries all four permissions it answers `already_connected` with the connected account and makes no link, so that line is your confirmation. You can ask the agent to run it at any time; it is argument-free and changes nothing when there is nothing to change.
 
+#### Updating to 0.21.3
+
+**No new sign-in is needed when it replaces 0.19.0 or later, and nothing on disk changes**: the sign-in files, the sent log and saved attachments are read as they were written. An install on a version before 0.21.0 also follows *Updating to 0.21.0* below. A session that already runs 0.21.2 keeps the code it started with until it ends, and until then does not check `from_address`.
+
+What 0.21.3 does differently, all for `send_message` and `reply` with a `from_address`:
+
+- **A `from_address` the account cannot send from is refused before anything is sent.** The plugin reads the account's send-as list at each such send. An address that is not in it, or is still waiting for verification (`pending`), is refused: "… cannot be used as sender (from_address); nothing was sent. The addresses that can: …. To add or confirm one: Gmail, Settings, Accounts, "Send mail as"." Before, Gmail sent the email from the account's default address, and the tool reported it sent without saying so. The primary address and every verified alias work as before, in any letter case, with or without a display name; a value that names more than one address is refused.
+- **When the list cannot be read, the send is refused too**: "The sender (from_address) could not be checked (…); nothing was sent. Try again in a moment."
+- **A refused send leaves its `request_id` free**: nothing is recorded, so the corrected email can be sent under it. The sent log answers first: a `request_id` already sent still answers `already_sent`, and one whose send Google did not confirm is still refused as that, whatever the `from_address`.
+- **The description of `list_send_as` says that the primary address can be used**, although it has no `verification_status`.
+
+A send without `from_address` is unchanged, and does not read the list. The sent log, the locks and the erase are unchanged.
+
 #### Updating to 0.21.2
 
 **No new sign-in is needed when it replaces 0.19.0 or later, and nothing on disk changes**: the sign-in files, the sent log and saved attachments are read as they were written. An install on a version before 0.21.0 also follows *Updating to 0.21.0* below. A session that already runs 0.21.1 keeps the code it started with until it ends; nothing in this update depends on every session running 0.21.2.
@@ -344,8 +357,14 @@ Each entry quotes a message as the plugin words it; `…` stands for a detail th
 **`Not sent: an earlier send with this request_id may have gone out, or may still arrive; check Sent again after a few minutes, and send what is still missing with a new request_id.`** (tool error from `send_message`, `reply` or `forward`)
 → An earlier send under this `request_id` came back `sent_unconfirmed`, and its pending receipt refuses every send under that ID, whatever its recipients or subject, for at least 90 days or until an erase. Nothing reached Google. Check Sent, again after a few minutes if the earlier send was recent, and send what is still not there with a new `request_id`.
 
+**`… cannot be used as sender (from_address); nothing was sent. The addresses that can: …. To add or confirm one: Gmail, Settings, Accounts, "Send mail as".`** (tool error from `send_message` or `reply` with `from_address`)
+→ The address is not one the account can send from, or its owner has not confirmed it yet. Gmail would have sent the email from the default address without saying so. Send it from one of the addresses named, or add or confirm the address in Gmail first; the same `request_id` can be used.
+
+**`The sender (from_address) could not be checked (…); nothing was sent. Try again in a moment.`** (tool error from `send_message` or `reply` with `from_address`)
+→ The account's send-as list could not be read, and the bracket says why. Nothing was sent or recorded, so the same call can be made again.
+
 **`… If this does not say why Google refused it, check Sent before sending it again.`** (tool error from `send_message`, `reply` or `forward`)
-→ The send ended in an error that does not confirm it, and nothing was recorded. Every error that comes out of the send itself ends with this sentence, other than `sent_unconfirmed` and a confirmation the plugin cannot give; a refusal made before anything is sent (a `request_id` that is pending, no recipient, `htmlBody` with `from_address`, an attachment path, a sent log that cannot be read) does not carry it. When the words before it say why Google refused the email (an address, a size), correct it and send it again, under the same `request_id` or a new one. Otherwise, a request limit included, look in Sent first: Google may have failed after the email went out.
+→ The send ended in an error that does not confirm it, and nothing was recorded. Every error that comes out of the send itself ends with this sentence, other than `sent_unconfirmed` and a confirmation the plugin cannot give; a refusal made before anything is sent (a `request_id` that is pending, no recipient, `htmlBody` with `from_address`, a `from_address` that cannot be used or checked, an attachment path, a sent log that cannot be read) does not carry it. When the words before it say why Google refused the email (an address, a size), correct it and send it again, under the same `request_id` or a new one. Otherwise, a request limit included, look in Sent first: Google may have failed after the email went out.
 
 **`The sent log could not be written reliably (…); check Sent before any retry.`** (`note` beside `sent_unconfirmed`)
 → The pending receipt of a send Google did not confirm may not be in the sent log, so a send under the same `request_id` may not be refused. Check Sent before sending again; the bracket says why the write failed (a full disk, for one).
