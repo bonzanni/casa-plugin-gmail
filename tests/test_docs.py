@@ -1459,8 +1459,9 @@ def test_readme_names_the_changes_of_0_21_3():
                    "Gmail sent the email from the account's default address",
                    "When the list cannot be read, the send is refused too",
                    "A refused send leaves its `request_id` free",
-                   "a send already made under the same `request_id`, with the same recipients "
-                   "and subject (for a reply, to the same message), still answers `already_sent`",
+                   "The sent log answers first and by its own rules, which this version does "
+                   "not change",
+                   "The sender is checked only for a send that would go to Google",
                    "A send without `from_address` is unchanged, and does not read the list"):
         assert phrase in section, phrase
     readme = " ".join(_read(README).split())
